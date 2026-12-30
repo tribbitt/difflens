@@ -90,7 +90,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .prompts-head { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 6px; flex: none; padding: var(--s2) var(--s2) var(--s1); }
 .prompt-list { position: relative; flex: 1; min-height: 0; padding: var(--s1) var(--s2) var(--s3); overflow: auto; }
 .prompt-list:first-child { padding-top: var(--s2); }
-.prompt-row { display: grid; gap: 6px; width: 100%; padding: 8px 10px; border-radius: var(--r-control); transition: background-color var(--fast); }
+.prompt-row { content-visibility: auto; contain-intrinsic-size: auto 62px; display: grid; gap: 6px; width: 100%; padding: 8px 10px; border-radius: var(--r-control); transition: background-color var(--fast); }
 .prompt-row + .prompt-row { margin-top: 2px; }
 .prompt-row:hover { background: var(--bg-hover); }
 .prompt-row[aria-current="true"] { background: var(--bg-active); }

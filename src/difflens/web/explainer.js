@@ -116,7 +116,26 @@ FL.explain = (() => {
     if (from !== to && memos.has(from) && !memos.has(to)) memos.set(to, memos.get(from));
   }
 
-  const sameText = (p) => memo(p, "same", [p.text_a, p.text_b], () => p.text_a === p.text_b || clean(p.text_a) === clean(p.text_b));
+  const SPACE = /\s/;
+
+  /**
+   * Whether two texts are equal when each run of spaces counts as one space and the ends are trimmed, the same as
+   * `clean(a) === clean(b)`. It stops at the first difference and copies nothing, because answers can be long.
+   */
+  function sameWords(a, b) {
+    const [x, y] = [String(a ?? ""), String(b ?? "")];
+    const skip = (text, k) => { while (k < text.length && SPACE.test(text[k])) k++; return k; };
+    let [i, j] = [skip(x, 0), skip(y, 0)];
+    while (i < x.length && j < y.length) {
+      const [sx, sy] = [SPACE.test(x[i]), SPACE.test(y[j])];
+      if (sx !== sy) return skip(x, i) === x.length && skip(y, j) === y.length;
+      if (sx) [i, j] = [skip(x, i), skip(y, j)];
+      else if (x[i++] !== y[j++]) return false;
+    }
+    return skip(x, i) === x.length && skip(y, j) === y.length;
+  }
+
+  const sameText = (p) => memo(p, "same", [p.text_a, p.text_b], () => p.text_a === p.text_b || sameWords(p.text_a, p.text_b));
 
   /** Share of words that both answers have in the same order, from 0 to 1. */
   function overlap(p) {
@@ -587,6 +606,8 @@ FL.explain = (() => {
   /**
    * Level, tone, one-line headline, and two to four takeaways for a run. A takeaway with a `promptId` opens
    * that prompt. The first rule that fits sets the level. "good" is only for a check that was fixed.
+   * `takeaways` reads the whole text of every answer, so it is made when it is first read, and `hasTakeaways`
+   * says without it whether there are any.
    */
   function summarizeRun(run) {
     const prompts = run.prompts || [];
@@ -595,14 +616,17 @@ FL.explain = (() => {
     const by = Object.fromEntries(Object.keys(STATUS).map((key) => [key, []]));
     for (const p of prompts) by[promptStatus(p).key].push(p);
     const counts = Object.fromEntries(Object.entries(by).map(([key, list]) => [key, list.length]));
-    const done = (level, tone, headline, takeaways) => ({ level, tone, headline, takeaways, counts, names: n });
+    const done = (level, tone, headline, makeTakeaways = null) => {
+      let list = null;
+      return { level, tone, headline, counts, names: n, hasTakeaways: Boolean(makeTakeaways), get takeaways() { return makeTakeaways ? (list ??= makeTakeaways()) : []; } };
+    };
     const takeaway = (kind, text, p = null) => ({ kind, text, promptId: p?.prompt_id ?? null });
 
     if (run.status !== "completed" || !total) {
       // The run view shows the counts next to the headline, so it leaves them out here.
       const headline = unfinishedHeadline(run.status, total, run.progress?.total_prompts || run.coverage?.total_prompts, 0);
       const failed = run.status === "failed";
-      return done("unfinished", failed ? "bad" : "neutral", failed ? failureReason(run) : headline, []);
+      return done("unfinished", failed ? "bad" : "neutral", failed ? failureReason(run) : headline);
     }
 
     // An invalid prompt can also have a regression, so count those from the checks and not from the status.
@@ -633,45 +657,47 @@ FL.explain = (() => {
       [level, tone, headline] = ["identical", "neutral", `Same answers on ${every(total)}`];
     }
 
-    const list = [];
-    if (counts.unreliable) {
-      list.push(takeaway("unreliable", `${summarizePrompt(by.unreliable[0], run).text} Check for a faulty merge or a number overflow.`, by.unreliable[0]));
-      if (broke.length) list.push(takeaway("broke", `${n.b} also failed ${share(broke.length, passedA)} that ${n.a} passed.`, broke[0]));
-    } else {
-      for (const p of broke.slice(0, 2)) list.push(takeaway("broke", `"${promptTitle(p, 44)}": ${summarizePrompt(p, run).text}`, p));
-    }
-    if (!checked.length) {
-      list.push(takeaway("checks", "No checks ran, so this run cannot show which model is better."));
-    } else if (!broke.length) {
-      const failing = by.both_failed[0];
-      const reason = failing && checkRows(failing).find((r) => r.a === false && r.b === false);
-      const none = counts.fixed ? "" : "No regressions. ";
-      list.push(takeaway("checks", failing
-        ? `${none}Both failed ${counts.both_failed} of ${plural(checked.length, "checked prompt")}.${reason ? ` "${promptTitle(failing, 44)}": ${reason.bothFailed}.` : ""}`
-        : passedA ? `${none}${n.b} passed every prompt that ${n.a} passed.` : `${n.a} passed none of the checked prompts.`, failing));
-      const lost = prompts.find((p) => lostCheck(p));
-      if (lost) list.push(takeaway("lost_check", `"${promptTitle(lost, 44)}": only ${n.b} ${lostCheck(lost).failed}.`, lost));
-    }
-    const others = prompts.filter((p) => !broke.includes(p)).map((p) => ({ p, a: ending(p, "a"), b: ending(p, "b") }));
-    const ends = others.find((o) => o.b.kind === "loop" && o.a.kind !== "loop") || others.find((o) => [o.a.kind, o.b.kind].sort().join() === "cut,stopped");
-    if (ends) list.push(takeaway("ending", `"${promptTitle(ends.p, 44)}": ${n.a} ${ends.a.text}, and ${n.b} ${ends.b.text}.`, ends.p));
-    const setup = setupDifferences(run);
-    if (setup.length) list.push(takeaway("setup", `The models also differ in ${joined(setup)}. That alone can change answers.`));
-    if (level === "identical" && run.model_b?.is_lora && run.preflight?.model_b?.lora_b_max_abs > 0) {
-      const flips = prompts.some((p) => (p.lockstep_tokens || []).some((t) => t.is_rank1_flip));
-      list.push(takeaway("adapter", flips ? "The adapter is not empty. On these prompts its effect stays below the noise floor."
-        : "The adapter is not empty, but on these prompts it is too small to change any top choice."));
-    }
-    // From the stop reasons, so an answer that loops until the limit counts too.
-    const cut = count(prompts, (p) => p.stop_reason_a === "max_tokens" && p.stop_reason_b === "max_tokens");
-    if (cut) {
-      const limit = run.mode === "results_diff" || !run.sampling?.max_new_tokens ? "their token limit" : `the ${run.sampling.max_new_tokens}-token limit`;
-      list.push(takeaway("cut", `Both hit ${limit} on ${share(cut, total)}. Later differences are not shown.`));
-    }
-    // A small run always says so, so it never gets cut by the limit.
-    const few = total < FEW_PROMPTS && takeaway("coverage", `Based on ${plural(total, "prompt")}. Run more before you decide.`);
-    if (list.length + (few ? 1 : 0) < 2) list.push(takeaway("coverage", "Long conversations were not tested."));
-    return done(level, tone, headline, few ? [...list.slice(0, MAX_TAKEAWAYS - 1), few] : list.slice(0, MAX_TAKEAWAYS));
+    return done(level, tone, headline, () => {
+      const list = [];
+      if (counts.unreliable) {
+        list.push(takeaway("unreliable", `${summarizePrompt(by.unreliable[0], run).text} Check for a faulty merge or a number overflow.`, by.unreliable[0]));
+        if (broke.length) list.push(takeaway("broke", `${n.b} also failed ${share(broke.length, passedA)} that ${n.a} passed.`, broke[0]));
+      } else {
+        for (const p of broke.slice(0, 2)) list.push(takeaway("broke", `"${promptTitle(p, 44)}": ${summarizePrompt(p, run).text}`, p));
+      }
+      if (!checked.length) {
+        list.push(takeaway("checks", "No checks ran, so this run cannot show which model is better."));
+      } else if (!broke.length) {
+        const failing = by.both_failed[0];
+        const reason = failing && checkRows(failing).find((r) => r.a === false && r.b === false);
+        const none = counts.fixed ? "" : "No regressions. ";
+        list.push(takeaway("checks", failing
+          ? `${none}Both failed ${counts.both_failed} of ${plural(checked.length, "checked prompt")}.${reason ? ` "${promptTitle(failing, 44)}": ${reason.bothFailed}.` : ""}`
+          : passedA ? `${none}${n.b} passed every prompt that ${n.a} passed.` : `${n.a} passed none of the checked prompts.`, failing));
+        const lost = prompts.find((p) => lostCheck(p));
+        if (lost) list.push(takeaway("lost_check", `"${promptTitle(lost, 44)}": only ${n.b} ${lostCheck(lost).failed}.`, lost));
+      }
+      const others = prompts.filter((p) => !broke.includes(p)).map((p) => ({ p, a: ending(p, "a"), b: ending(p, "b") }));
+      const ends = others.find((o) => o.b.kind === "loop" && o.a.kind !== "loop") || others.find((o) => [o.a.kind, o.b.kind].sort().join() === "cut,stopped");
+      if (ends) list.push(takeaway("ending", `"${promptTitle(ends.p, 44)}": ${n.a} ${ends.a.text}, and ${n.b} ${ends.b.text}.`, ends.p));
+      const setup = setupDifferences(run);
+      if (setup.length) list.push(takeaway("setup", `The models also differ in ${joined(setup)}. That alone can change answers.`));
+      if (level === "identical" && run.model_b?.is_lora && run.preflight?.model_b?.lora_b_max_abs > 0) {
+        const flips = prompts.some((p) => (p.lockstep_tokens || []).some((t) => t.is_rank1_flip));
+        list.push(takeaway("adapter", flips ? "The adapter is not empty. On these prompts its effect stays below the noise floor."
+          : "The adapter is not empty, but on these prompts it is too small to change any top choice."));
+      }
+      // From the stop reasons, so an answer that loops until the limit counts too.
+      const cut = count(prompts, (p) => p.stop_reason_a === "max_tokens" && p.stop_reason_b === "max_tokens");
+      if (cut) {
+        const limit = run.mode === "results_diff" || !run.sampling?.max_new_tokens ? "their token limit" : `the ${run.sampling.max_new_tokens}-token limit`;
+        list.push(takeaway("cut", `Both hit ${limit} on ${share(cut, total)}. Later differences are not shown.`));
+      }
+      // A small run always says so, so it never gets cut by the limit.
+      const few = total < FEW_PROMPTS && takeaway("coverage", `Based on ${plural(total, "prompt")}. Run more before you decide.`);
+      if (list.length + (few ? 1 : 0) < 2) list.push(takeaway("coverage", "Long conversations were not tested."));
+      return few ? [...list.slice(0, MAX_TAKEAWAYS - 1), few] : list.slice(0, MAX_TAKEAWAYS);
+    });
   }
 
   /**

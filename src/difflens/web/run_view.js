@@ -153,7 +153,7 @@ FL.RunView = class RunView {
       ? h("button", { type: "button", class: "takeaway", title: text, onclick: () => this.selectPrompt(promptId) }, h("span", null, text), icon("chevron"))
       : h("span", { class: "takeaway" }, text));
     const remedies = run.status === "failed" && this.failure();
-    const hasSummary = story.takeaways.length > 0 || Boolean(remedies);
+    const hasSummary = story.hasTakeaways || Boolean(remedies);
     // A run that failed or that gave invalid numbers starts open, because its headline is not enough to act on.
     const panel = this.state.panel === undefined ? (run.status === "failed" || story.level === "unreliable" ? "summary" : null) : this.state.panel;
     // Only notes that stop a run or can change answers. Notes about loading or training are in the panel, without a count.
