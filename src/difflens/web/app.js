@@ -99,17 +99,39 @@
 
   // ---------------------------------------------------------------- toasts
 
+  const toasts = new Map(); // "error" or "message" to the toast on the page, `{ el, timer }`
+
+  /** Show a line under the page. A newer one of the same kind takes the place of the older one. */
   function notify(text, kind) {
     const look = { bad: ["alert", "is-bad"], good: ["check", "is-good"] }[kind] || ["info", "muted"];
-    const toast = h("div", { class: "toast" }, icon(...look), h("span", null, text));
-    byId("toasts").append(toast);
-    while (byId("toasts").children.length > 3) byId("toasts").firstChild.remove();
-    const leave = async () => {
-      if (toast.matches(":hover")) { setTimeout(leave, 1000); return; } // someone reads it
-      await FL.leave(toast);
-      toast.remove();
-    };
-    setTimeout(leave, kind === "bad" ? 9000 : 4000);
+    const slot = kind === "bad" ? "error" : "message";
+    const isNew = !toasts.has(slot);
+    if (isNew) toasts.set(slot, { el: h("div", { class: "toast" }), timer: null });
+    const toast = toasts.get(slot);
+    fill(toast.el, icon(...look), h("span", null, text));
+    if (isNew) moveFoot(() => byId("toasts").append(toast.el));
+    else if (toast.el.classList.contains("is-leaving")) FL.comeBack(toast.el);
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => dismiss(slot), kind === "bad" ? 9000 : 4000);
+  }
+
+  async function dismiss(slot) {
+    const toast = toasts.get(slot);
+    if (toast.el.matches(":hover")) { toast.timer = setTimeout(() => dismiss(slot), 1000); return; } // someone reads it
+    if (!await FL.leave(toast.el)) return; // a newer text took it over
+    toasts.delete(slot);
+    moveFoot(() => toast.el.remove());
+  }
+
+  /** A toast takes its line from the page, so it covers nothing. The buttons at the foot of the X-ray then move, and not jump. */
+  function moveFoot(change) {
+    const foot = workspace.querySelector(".xray-foot");
+    const before = foot?.getBoundingClientRect().top;
+    change();
+    if (!foot) return;
+    foot.getAnimations().forEach((motion) => motion.cancel());
+    const from = before - foot.getBoundingClientRect().top;
+    if (from) foot.animate([{ translate: `0 ${from}px` }, { translate: "0 0" }], FL.timing("--enter"));
   }
   const notifyError = (err) => { if (session === "ok") notify(err.message, "bad"); }; // the sidebar shows a lost session
 
@@ -734,6 +756,7 @@
       notifyError(err);
       if (page === null) showPage("new");
       else renderRuns(); // marks the page that stays
+      if (!runsLoaded && session === "ok") loadRuns().catch(notifyError); // the run of the address is gone, and the others are not
       // Without a session, keep the address, because `start` opens it after the user connects.
       if (session === "ok") history.replaceState(null, "", page === "run" ? runHash(current.run_id) : "#new");
     }
@@ -741,6 +764,7 @@
 
   // ---------------------------------------------------------------- command palette
 
+  /** `text` is what a command shows. `search` is a longer text to find it by, such as a whole prompt. */
   function commands() {
     const list = [];
     const add = (group, text, run, note, key) => list.push({ group, text, run, note, key });
@@ -768,7 +792,7 @@
     let all = commands();
     let shown = [];
     let at = 0;
-    const input = h("input", { class: "palette-input", placeholder: "Search runs, prompts, and commands", role: "combobox", "aria-expanded": "true", "aria-controls": "palette-list", "aria-label": "Search", autocomplete: "off", spellcheck: "false" });
+    const input = h("input", { class: "palette-input", placeholder: page === "run" ? "Search runs, commands, and the prompts of this run" : "Search runs and commands", role: "combobox", "aria-expanded": "true", "aria-controls": "palette-list", "aria-label": "Search", autocomplete: "off", spellcheck: "false" });
     const list = h("ul", { id: "palette-list", class: "palette-list", role: "listbox", "aria-label": "Results" });
     const choose = (item) => { dialog.close(); item?.run(); };
     const mark = () => {
@@ -779,7 +803,8 @@
     };
     const draw = () => {
       const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
-      shown = all.filter((c) => words.every((w) => `${c.group} ${c.text} ${c.note || ""}`.toLowerCase().includes(w))).slice(0, 80);
+      for (const c of all) c.words ??= `${c.group} ${c.text} ${c.note || ""} ${c.search || ""}`.toLowerCase();
+      shown = all.filter((c) => words.every((w) => c.words.includes(w))).slice(0, 80);
       at = Math.min(at, Math.max(0, shown.length - 1));
       fill(list, shown.length === 0 && h("li", { class: "empty" }, "Nothing matches."), shown.map((c, i) => [
         (i === 0 || shown[i - 1].group !== c.group) && h("li", { class: "palette-group", role: "presentation" }, c.group),

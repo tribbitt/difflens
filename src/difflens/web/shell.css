@@ -4,7 +4,7 @@
 html, body, .app { height: 100%; overflow: hidden; }
 /* `clip` also stops scrolling from code, such as scrollIntoView. */
 .app { position: relative; display: grid; grid-template-columns: var(--dock) minmax(0, 1fr); overflow: clip; background: var(--bg-window); }
-.workspace { position: relative; grid-column: 2; display: grid; grid-template-rows: var(--h-topbar) auto minmax(0, 1fr); min-width: 0; min-height: 0; background: var(--bg-window); box-shadow: -1px 0 var(--line); }
+.workspace { position: relative; grid-column: 2; display: grid; grid-template: var(--h-topbar) auto minmax(0, 1fr) auto / minmax(0, 1fr); min-width: 0; min-height: 0; background: var(--bg-window); box-shadow: -1px 0 var(--line); }
 .workspace-main { grid-row: 3; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); min-width: 0; min-height: 0; }
 .workspace-main > * { min-width: 0; min-height: 0; }
 
@@ -168,7 +168,10 @@ dialog.is-leaving { box-shadow: var(--shadow-pop), 0 0 0 200vmax var(--scrim); }
 
 /* ---- toasts */
 
-.toasts { position: fixed; z-index: 60; right: var(--s4); bottom: var(--s4); display: grid; gap: var(--s2); justify-items: end; pointer-events: none; }
-.toast { --rise: 4px; display: flex; gap: var(--s2); max-width: min(400px, calc(100vw - 32px)); padding: 10px var(--s4) 10px var(--s3); overflow-wrap: anywhere; pointer-events: auto; background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: var(--r-panel); box-shadow: var(--shadow-pop); transition: opacity var(--enter), translate var(--enter); }
-@starting-style { .toast { opacity: 0; translate: 0 8px; } }
+/* A line under the page, and not over it, so it covers no control at any size. */
+.toasts { grid-row: 4; min-width: 0; background: var(--bg-raised); }
+.app[data-drawer] .toasts { padding-left: var(--w-sidebar); }
+.toast { --rise: 0; display: flex; gap: var(--s2); padding: 7px var(--s4); border-top: 1px solid var(--line-strong); transition: opacity var(--enter); }
+@starting-style { .toast { opacity: 0; } }
+.toast span { min-width: 0; max-height: 60px; overflow: auto; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .toast .icon { margin-top: 2px; }
