@@ -180,9 +180,10 @@ FL.charts = (() => {
 
   /**
    * What each model would write next, on one 0 to 100% scale. `view` is from `insights.choices`.
-   * `action(row)` returns a button for the row. `isCompact` is for the hover card.
+   * `action(row)` returns a button for the row, and `restAction` is the element for the row of all others.
+   * `isCompact` is for the hover card.
    */
-  function choicesTable(view, { isCompact = false, action } = {}) {
+  function choicesTable(view, { isCompact = false, action, restAction } = {}) {
     if (!view.isValid) return null;
     // The engine rounds to six digits, so 0 means "very small".
     const small = (p) => (p < 1e-4 ? "<0.01%" : pct(p));
@@ -195,7 +196,7 @@ FL.charts = (() => {
       view.rows.map((r) => h("div", { class: `choice-row ${r.isTopA || r.isTopB ? "is-pick" : ""}`, role: "row" },
         h("span", { class: "choice-token", role: "cell" }, FL.tokenChip(r.text), r.isWritten && !r.isTopA && !r.isTopB && h("span", { class: "tag" }, "written")),
         odds("a", r.probA, view.limitA, r.isTopA), odds("b", r.probB, view.limitB, r.isTopB), action && action(r))),
-      h("div", { class: "choice-row is-rest", role: "row" }, h("span", { role: "cell" }, "All others"), odds("a", view.restA), odds("b", view.restB), action && h("span")));
+      h("div", { class: "choice-row is-rest", role: "row" }, h("span", { role: "cell" }, "All others"), odds("a", view.restA), odds("b", view.restB), action && (restAction || h("span"))));
   }
 
   // ---------------------------------------------------------------- layer charts
@@ -331,13 +332,14 @@ FL.charts = (() => {
   /** How each model leans between the two compared tokens, layer by layer. `view` is from `insights.leans`. */
   function leanChart(view, { scope }) {
     const { points } = view;
-    const [nameA, nameB] = tokenLabels(view.tokenA, view.tokenB);
-    const above = `↑ leans to ${nameB}`;
+    const [nameA, nameB] = tokenLabels(view.tokenA, view.tokenB, 14);
+    // A share between these two tokens only, not the odds of the token among all others.
+    const above = `↑ more ${nameB} than ${nameA}`;
     return layerPlot({
       layers: points.map((p) => p.layer), height: 208, domain: [0, 1], scope, above,
-      below: `↓ leans to ${nameA}`,
-      ticks: [{ value: 1, label: "100%" }, { value: 0.5, label: "even", isBase: true }, { value: 0, label: "100%" }],
-      label: `Lean of each model between two tokens, by layer. ${plainText(view.headline)}`,
+      below: `↓ more ${nameA} than ${nameB}`,
+      ticks: [{ value: 1, label: "all" }, { value: 0.5, label: "even", isBase: true }, { value: 0, label: "all" }],
+      label: `Share of each model between two tokens, by layer. ${plainText(view.headline)}`,
       draw: (plot) => {
         const { x, y, width, pad, signal } = plot;
         const isUnder = view.kind === "same"; // B covers A, so A shows as an edge around it
@@ -365,7 +367,7 @@ FL.charts = (() => {
   function deltaChart(view, { scope }) {
     const { points } = view;
     const values = points.map((p) => p.delta);
-    const domain = extent(values, 0.05);
+    const domain = extent([...values, 1, -1], 0.05); // at least ±1 logit, so a small gap does not fill the chart
     const [nameA, nameB] = tokenLabels(view.tokenA, view.tokenB, 16);
     // Do not name a direction that no layer takes.
     const above = domain[1] > 0 ? `↑ B leans more to ${nameB}` : "";
@@ -394,15 +396,15 @@ FL.charts = (() => {
     const { layers, top } = view;
     const [nameA, nameB] = tokenLabels(tokenA, tokenB);
     const sum = (l, sign) => [l.mixer, l.mlp].reduce((total, v) => total + (v * sign > 0 ? v : 0), 0);
-    const domain = extent([...layers.flatMap((l) => [sum(l, 1), sum(l, -1)]), 0.1, -0.1], 0.02);
+    const domain = extent([...layers.flatMap((l) => [sum(l, 1), sum(l, -1)]), 1, -1], 0.02); // at least ±1 logit, so a small push does not fill the chart
     // Room for the labels past the longest bars.
     const [lo, hi] = domain;
     const room = top.length ? (hi - lo) * 0.16 : 0;
     return layerPlot({
       layers: layers.map((l) => l.layer), height: 224, domain: [lo - room, hi + room], scope,
       ticks: niceTicks(lo - room, hi + room, 6),
-      above: `↑ pushes to ${nameB}`, below: `↓ pushes to ${nameA}`,
-      label: `Push of each layer, in logits. ${plainText(view.headline)}`,
+      above: `↑ B more toward ${nameB}`, below: `↓ B more toward ${nameA}`,
+      label: `How much more each part of each layer pushes B than A, in logits. ${plainText(view.headline)}`,
       draw: ({ x, y, band, width, pad }) => {
         const w = Math.max(2, Math.min(18, band - 2));
         const isTop = (i, slot) => top.some((p) => p.index === i && p.slot === slot);

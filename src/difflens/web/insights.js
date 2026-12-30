@@ -47,19 +47,29 @@ FL.insights = (() => {
     return unsure ? [...parts, " A had no clear favorite."] : parts;
   }
 
+  /** The first token where the models put different tokens first, as an entry of `rankedTokens`, or null. */
+  function firstDisagreement(prompt, run, { skipThink = false } = {}) {
+    return rankedTokens(prompt, run).filter((e) => e.isFlip && !(skipThink && e.token.segment === "think"))
+      .reduce((first, e) => (!first || e.token.pos < first.token.pos ? e : first), null);
+  }
+
   /**
-   * The tokens to open first, at most `limit`. Skips direct neighbors, so one event does not fill the list.
-   * Empty when the models are close everywhere.
+   * The tokens to open first, at most `limit`: the first disagreement, marked `isFirst`, then the largest
+   * differences by KL. Skips direct neighbors, so one event does not fill the list. Without a disagreement, empty
+   * when the models are close everywhere.
    */
   function moments(prompt, run, limit = 5, { skipThink = false } = {}) {
     const floor = Math.max(MOMENT_KL, 10 * (run?.noise_floor_kl || 0));
-    const picked = [];
-    for (const entry of rankedTokens(prompt, run)) {
+    const make = (entry, isFirst = false) => ({ ...entry, isFirst, change: change(entry.token), headline: tokenLine(entry.token, run, { side: entry.side }) });
+    const first = firstDisagreement(prompt, run, { skipThink });
+    const picked = first ? [make(first, true)] : [];
+    const byKl = rankedTokens(prompt, run).sort((x, y) => y.token.kl - x.token.kl || x.token.pos - y.token.pos);
+    for (const entry of byKl) {
       if (picked.length >= limit) break;
-      const { token, side } = entry;
+      const { token } = entry;
       if (token.kl < floor || (skipThink && token.segment === "think")) continue;
       if (picked.some((other) => Math.abs(other.token.pos - token.pos) <= 1)) continue;
-      picked.push({ ...entry, change: change(token), headline: tokenLine(token, run, { side }) });
+      picked.push(make(entry));
     }
     return picked;
   }
@@ -211,6 +221,20 @@ FL.insights = (() => {
         : [`No split. The models are furthest apart at layer ${points[widest].layer}.`]);
     }
 
+    // The engine's layer when it gives one, so the screen and the CLI name the same layer. Older runs have none.
+    const engineAt = isNum(internals.inflection_layer) ? points.findIndex((p) => p.layer === internals.inflection_layer) : -1;
+    if (engineAt >= 0) {
+      const at = { split: engineAt, splitLayer: points[engineAt].layer };
+      if (engineAt === 0) return view("split", [`Split at layer ${at.splitLayer}, the first layer.`], at);
+      // What each model did at that layer, in logits of the gap between the two tokens.
+      const [before, here] = [points[engineAt - 1], points[engineAt]];
+      const step = (key) => here[key] - before[key];
+      const move = (name, d) => [`${name} moves ${FL.num(Math.abs(d), 1)} logits toward `, d < 0 ? A : B];
+      const [dA, dB] = [step("gapA"), step("gapB")];
+      return view("split", [`Split at layer ${at.splitLayer}. There, `, ...move("A", dA), ", and ", ...move("B", dB), "."],
+        { ...at, mover: Math.abs(dA) >= Math.abs(dB) ? "a" : "b" });
+    }
+
     let split = points.length;
     while (split > 0 && points[split - 1].gapA < 0 && points[split - 1].gapB > 0) split--;
     if (split === points.length) return view("unclear", ["No clear split."]);
@@ -224,7 +248,8 @@ FL.insights = (() => {
   }
 
   /**
-   * What each part of each layer adds to the shift from A's token to B's token, in logits. Above zero is
+   * How much more each part of each layer pushes B toward B's token than the same part pushes A, in logits.
+   * It is B's push minus A's push, so it shows where the models differ, not what one model does. Above zero is
    * toward B's token.
    *
    * `kind` is "pushes", "small", "not_aligned", "unreliable", "unavailable" or "empty". Draw the chart by default
@@ -259,10 +284,12 @@ FL.insights = (() => {
     const toB = (p) => p.value > 0;
     const chip = (p) => ({ token: toB(p) ? internals.token_b_text : internals.token_a_text });
     const [first, second] = top;
-    const lead = `Layer ${first.layer} ${first.name}`;
-    const headline = !second ? [`${lead} pushes to `, chip(first), "."]
-      : toB(first) === toB(second) ? [`${lead} and layer ${second.layer} ${second.name} push to `, chip(first), "."]
-        : [`${lead} pushes to `, chip(first), `, layer ${second.layer} ${second.name} to `, chip(second), "."];
+    const part = (p) => `layer ${p.layer} ${p.name}`;
+    const size = (p) => `${FL.num(Math.abs(p.value), 1)} logits`;
+    const lead = `Largest difference: ${part(first)} pushes B ${size(first)} more toward `;
+    const headline = !second ? [lead, chip(first), " than it pushes A."]
+      : toB(first) === toB(second) ? [`Largest differences: ${part(first)} and ${part(second)} push B more toward `, chip(first), " than they push A."]
+        : [lead, chip(first), ` than it pushes A. ${part(second).replace(/^l/, "L")} pushes B more toward `, chip(second), "."];
     return view("pushes", headline, { top });
   }
 
@@ -340,7 +367,7 @@ FL.insights = (() => {
 
   return {
     KL_FULL, level, klFraction,
-    moments, segments, reasoningHeadline, tokenLine, choices,
+    moments, firstDisagreement, segments, reasoningHeadline, tokenLine, choices,
     leans, pushes, drift, summarizeInternals,
     // The same functions as in explainer.js, so chart code needs only this namespace.
     change, plainText, promptKl, tokenKl,

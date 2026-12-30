@@ -11,7 +11,6 @@ FL.XrayPanel = class XrayPanel {
   constructor(el, view) {
     this.el = el;
     this.view = view;
-    this.lensMode = "lean";
     this.openParts = new Set(); // the <details> that the user opened, kept when the token changes
     this.layerAt = null; // { ref, index }: the layer under the pointer, kept when the panel draws again
     this.rebranch = null; // { ref, forcedId, isCustom, max, status, result, error }
@@ -86,18 +85,16 @@ FL.XrayPanel = class XrayPanel {
       h("div", { class: "xray-body" }, this.snippetBlock(ref), this.oddsSection(odds), this.rebranchSection(ref, odds),
         data ? this.layerSections(data) : this.missingLayers(ref), this.technicalDetail(t, ref, data)),
       view.isLiveHost && h("div", { class: "xray-foot" },
-        view.canCompute && h("button", { type: "button", class: "btn", title: "Choose another token. Both models continue from it. (E)", onclick: () => this.startRebranch() }, icon("branch"), "Try another token", FL.kbd("E")),
         h("div", { class: "spacer" }),
         h("button", { type: "button", class: "btn btn-quiet", title: "Copy Python code that repeats this measurement", onclick: () => this.copySnippet(ref) }, icon("copy"), "Copy Python")));
     this.el.querySelector(".xray-body").scrollTop = scroll;
     if (!isSameToken) FL.RunView.fadeIn(this.el.querySelector(".xray-body"));
   }
 
-  section(title, { technical, help, note, control }, ...body) {
+  section(title, { technical, help, control }, ...body) {
     const { h } = FL;
     return h("section", { class: "xray-section" },
-      h("div", { class: "section-head" }, h("h3", { title: technical }, title), help && FL.helpButton(help), h("div", { class: "spacer" }), control),
-      typeof note === "string" ? FL.charts.guideNote(note) : note, body);
+      h("div", { class: "section-head" }, h("h3", { title: technical }, title), help && FL.helpButton(help), h("div", { class: "spacer" }), control), body);
   }
 
   /** A closed part of the panel. It stays open for the next token once the user opens it. */
@@ -109,12 +106,19 @@ FL.XrayPanel = class XrayPanel {
 
   oddsSection(odds) {
     const { h, charts, icon } = FL;
-    const action = this.view.canCompute && ((row) => h("button", {
-      type: "button", class: "btn btn-icon", title: "Force this token & continue", "aria-label": `Try ${FL.explain.tokenName(row.text)}`,
-      disabled: this.rebranch?.status === "running", onclick: () => this.tryToken(row.id),
+    const { view } = this;
+    const isRunning = this.rebranch?.status === "running";
+    const action = view.canCompute && ((row) => h("button", {
+      type: "button", class: "btn btn-icon", title: "Write this token, and let both models go on from it", "aria-label": `Try ${FL.explain.tokenName(row.text)}`,
+      disabled: isRunning, onclick: () => this.tryToken(row.id),
     }, icon("branch")));
-    return this.section("Top choices", { note: "odds" },
-      charts.headline(odds.headline), charts.choicesTable(odds, { action }));
+    const other = view.canCompute && h("button", {
+      type: "button", class: "btn btn-icon", title: "Other token… Write a token by its ID, and let both models go on from it (E)", "aria-label": "Other token",
+      disabled: isRunning, onclick: () => this.startRebranch(null, { isCustom: true }),
+    }, icon("branch"));
+    return this.section("Top choices", {},
+      view.formatNote && h("p", { class: "hint format-hint" }, view.formatNote),
+      charts.headline(odds.headline), charts.choicesTable(odds, { action, restAction: other }));
   }
 
   missingLayers(ref) {
@@ -149,14 +153,13 @@ FL.XrayPanel = class XrayPanel {
     const { run } = this.view;
     const lens = insights.leans(d, run);
     const last = this.layerAt?.ref === d.token_ref ? this.layerAt.index : null;
-    const scope = charts.layerScope(last ?? (lens.split >= 0 ? lens.split : lens.widest));
+    const scope = this.scope = charts.layerScope(last ?? (lens.split >= 0 ? lens.split : lens.widest));
     scope.subscribe((index) => { this.layerAt = { ref: d.token_ref, index }; });
     const push = insights.pushes(d, run);
     if (lens.kind === "not_aligned") return this.unalignedSection(d, lens, push, scope);
     return [
       this.lensSection(lens, scope),
       this.pushSection(d, push, scope),
-      this.driftSection(insights.drift(d, run), scope),
       FL.h("p", { class: "caveat" }, insights.summarizeInternals(d, run).caveat),
     ];
   }
@@ -193,23 +196,33 @@ FL.XrayPanel = class XrayPanel {
     return [h("p", { class: "notice is-info" }, icon("info"), h("span", null, FL.charts.parts(view.headline))), reason, anyway];
   }
 
+  /** Each model's share between the two compared tokens, by layer. */
   lensChart(view, scope) {
-    const { h, charts, pct, signed, tokenChip } = FL;
-    const isDelta = this.lensMode === "delta" && view.comparable; // the control that sets it only shows for aligned layers
-    const leaning = (key, value) => h("span", { class: "readout-side" }, charts.side(key), tokenChip(value >= 0.5 ? view.tokenB : view.tokenA), h("b", null, pct(Math.max(value, 1 - value))));
+    const { h, charts, tokenChip } = FL;
+    const { percent } = FL.explain;
+    const leaning = (key, value) => h("span", { class: "readout-side" }, charts.side(key), tokenChip(value >= 0.5 ? view.tokenB : view.tokenA), h("b", null, percent(Math.max(value, 1 - value))));
     return [
-      isDelta ? charts.deltaChart(view, { scope }) : charts.leanChart(view, { scope }),
-      this.readout(scope, view.points, (p) => (isDelta ? [h("span", null, "Gap ", h("b", null, `${signed(p.delta)} logits`))] : [leaning("a", p.leanA), leaning("b", p.leanB)])),
+      charts.leanChart(view, { scope }),
+      this.readout(scope, view.points, (p) => [leaning("a", p.leanA), leaning("b", p.leanB)]),
+      h("p", { class: "hint" }, "A share between these two tokens only, not the odds among all tokens. Early layers are a rough guide."),
     ];
   }
 
   lensSection(view, scope) {
-    const { h, charts, controls } = FL;
-    const isDelta = this.lensMode === "delta";
-    return this.section("Layer by layer", {
-      technical: "Logit lens, and Delta Logit Lens", help: "layers", note: view.comparable && (isDelta ? h("p", { class: "guide-note" }, "The gap between the two lines of the Lean view, in logits. A gap of 1 makes a token about 2.7 times as likely.") : "layers"),
-      control: view.comparable && controls.segmented("Layer view", [["lean", "Lean", "How each model splits 100% between the two tokens"], ["delta", "Gap", "The gap between the two lines, in logits (Δ logit)"]], this.lensMode, (mode) => { this.lensMode = mode; this.render(); }),
-    }, view.comparable && charts.headline(view.headline), this.chartOrReason("lens", view, view.points.length, () => this.lensChart(view, scope)));
+    const { charts } = FL;
+    return this.section("Layer by layer", { technical: "Logit lens", help: "layers" },
+      view.comparable && charts.headline(view.headline), this.chartOrReason("lens", view, view.points.length, () => this.lensChart(view, scope)));
+  }
+
+  /** Delta logit lens: the gap between the two lines of the layer chart, in logits. In Details. */
+  gapChart(view, scope) {
+    const { h, charts, signed } = FL;
+    return [
+      h("h4", null, "Gap between the models"),
+      charts.deltaChart(view, { scope }),
+      this.readout(scope, view.points, (p) => [h("span", null, "Gap ", h("b", null, `${signed(p.delta)} logits`))]),
+      h("p", { class: "hint" }, "B's logit gap between the two tokens minus A's. A gap of 1 makes a token about 2.7 times as likely."),
+    ];
   }
 
   pushChart(d, view, scope) {
@@ -226,54 +239,55 @@ FL.XrayPanel = class XrayPanel {
 
   pushSection(d, view, scope) {
     const { charts } = FL;
-    return this.section("Strongest layers", { technical: "Block-Level Attention vs MLP DLA (direct logit attribution), in logits", help: "blocks", note: view.comparable && "blocks" },
+    return this.section("Layer differences", { technical: "Block-level DLA (direct logit attribution), B minus A, in logits", help: "blocks" },
       view.comparable && charts.headline(view.headline), this.chartOrReason("push", view, view.layers.length, () => this.pushChart(d, view, scope)));
   }
 
-  /** The headline is always in sight, so most readers do not need to open the chart. */
-  driftSection(view, scope) {
+  /** Distance between the hidden states by layer. In Details. */
+  driftChart(view, scope) {
     const { h, charts, num, pct } = FL;
-    return this.section("Internal state", { technical: "Residual Stream Shift", help: "state", note: view.comparable && "state" },
-      charts.headline(view.headline),
-      view.comparable && this.fold("drift", "fold", "Show by layer",
+    return [
+      h("h4", null, "Internal state"), charts.headline(view.headline),
+      view.comparable && [
         charts.driftChart(view, { scope }),
         this.readout(scope, view.points, (p) => [
           h("span", null, "Distance ", h("b", null, p.distance === null ? "–" : pct(p.distance))),
           h("span", null, "L2 ", h("b", null, num(p.source.l2_delta))), h("span", null, "Cosine ", h("b", null, num(p.cosine, 4)))]),
-        h("p", { class: "guide-note" }, "Distance is the L2 distance as a share of the size of A's hidden state. Cosine is 1 when both point the same way.")));
+        h("p", { class: "hint" }, "Distance is the L2 distance between the hidden states as a share of the size of A's. Cosine is 1 when both point the same way."),
+      ],
+    ];
   }
 
   // ---------------------------------------------------------------- technical detail
 
+  /** Closed at first. Its charts and its table are built when it opens, so a token change stays fast. */
   technicalDetail(t, ref, d) {
-    const { h, kl, pct } = FL;
+    const { h, kl, pct, insights } = FL;
     const { run } = this.view;
-    const shape = d && FL.insights.leans(d, run).shape;
+    const shape = d && insights.leans(d, run).shape;
     const pair = (a, b) => `A ${a ?? "unknown"}, B ${b ?? "unknown"}`;
     const rows = [
       ["Token", `${ref}, ID ${t.token_id}`],
-      ["KL(A‖B)", `${kl(FL.insights.tokenKl(t))} (${this.view.levelOf(t).label.toLowerCase()}). Noise floor ${kl(run.noise_floor_kl)}.`],
+      ["KL(A‖B)", `${kl(insights.tokenKl(t))} (${this.view.levelOf(t).label.toLowerCase()}). Noise floor ${kl(run.noise_floor_kl)}.`],
       ["Margin in A", `${pct(t.margin_a)} between its first and second choice`],
       t.is_rank1_flip && ["Rank", `A's first choice is ${t.rank_of_a_top1_in_b ?? "–"} in B. B's is ${t.rank_of_b_top1_in_a ?? "–"} in A.`],
       shape && ["Layers", pair(shape.layersA, shape.layersB)],
       shape && ["Hidden size", pair(shape.hiddenA, shape.hiddenB)],
       d?.dla_available !== false && FL.isNum(d?.dla_residual_rel_error) && ["Block split error", pct(d.dla_residual_rel_error)],
-      d && ["Evidence", `evidence_type: ${d.evidence_type}`],
-      run.verdict && ["Engine verdict", FL.arrows(run.verdict)],
     ].filter(Boolean);
-    const tableSlot = d && h("div");
-    let tableBuilt = false;
-    const ensureTable = () => {
-      if (!tableSlot || tableBuilt) return;
-      tableBuilt = true;
-      const tbl = this.rawTable(d);
-      if (tbl) tableSlot.append(tbl);
+    const slot = d && h("div", { class: "detail-charts" });
+    const { scope } = this;
+    const build = () => {
+      if (!slot || slot.childElementCount) return;
+      const lens = insights.leans(d, run);
+      const table = this.rawTable(d);
+      slot.append(...[lens.comparable && h("div", { class: "detail-chart" }, this.gapChart(lens, scope)),
+        h("div", { class: "detail-chart" }, this.driftChart(insights.drift(d, run), scope)), table].filter(Boolean).flat());
     };
-    if (this.openParts.has("technical")) ensureTable();
+    if (this.openParts.has("technical")) build();
     const details = this.fold("technical", "xray-section fold-section", h("h3", null, "Details"),
-      h("dl", { class: "facts" }, rows.map(([name, value]) => [h("dt", null, name), h("dd", null, value)])),
-      tableSlot);
-    details.addEventListener("toggle", () => { if (details.open) ensureTable(); });
+      h("dl", { class: "facts" }, rows.map(([name, value]) => [h("dt", null, name), h("dd", null, value)])), slot);
+    details.addEventListener("toggle", () => { if (details.open) build(); });
     return details;
   }
 
@@ -317,14 +331,14 @@ FL.XrayPanel = class XrayPanel {
 
   // ---------------------------------------------------------------- edit and re-branch
 
-  /** Open the form for one token, or for the most likely token that was not written. */
-  startRebranch(tokenId) {
+  /** Open the form for one token, for the most likely token that was not written, or for a token ID to type. */
+  startRebranch(tokenId, { isCustom = false } = {}) {
     const { view } = this;
     if (!view.canCompute || !view.token) return;
     const ref = view.refOf(view.token);
     const { rows } = FL.insights.choices(view.token, view.internalsOf(ref), view.run);
     const forcedId = tokenId ?? (rows.find((r) => !r.isWritten) || rows[0])?.id ?? view.token.token_id;
-    this.rebranch = { ref, forcedId, isCustom: !rows.some((r) => r.id === forcedId), max: this.rebranch?.max || 64, status: "edit" };
+    this.rebranch = { ref, forcedId, isCustom: isCustom || !rows.some((r) => r.id === forcedId), max: this.rebranch?.max || 64, status: "edit" };
     this.render();
     const form = this.el.querySelector(".branch-form");
     if (form) view.reveal(form, this.el.querySelector(".xray-body"));
