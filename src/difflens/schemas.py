@@ -464,7 +464,9 @@ class RunBundle(BaseModel):
     mode: Literal["gpu_diff", "results_diff"] = "gpu_diff"
     fingerprint: str
     created_at: str = Field(default_factory=utcnow_iso)
+    started_at: str | None = None
     updated_at: str = Field(default_factory=utcnow_iso)
+    duration_sec: float | None = None
     status: Literal["queued", "running", "completed", "failed", "cancelled"] = "queued"
     progress: RunProgress = Field(default_factory=RunProgress)
     model_a: ModelRef

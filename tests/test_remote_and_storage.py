@@ -2213,3 +2213,53 @@ def test_save_token_internals_does_not_bless_stale_status_sidecar(tmp_path: Path
     st = store.run_file("run_fresh_status").stat()
     fresh_sidecar = json.loads(store.status_file("run_fresh_status").read_text(encoding="utf-8"))
     assert fresh_sidecar["run_version"] == [st.st_ino, st.st_mtime_ns]
+
+
+def test_run_records_started_at_and_duration_sec_while_old_runs_stay_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """New runs persist started_at and duration_sec (in run.json, index, and status); legacy runs default to None."""
+    from difflens.jobs import execute_job
+    from difflens.results_diff import run_results_diff
+
+    store = RunStore(home=tmp_path / "store")
+
+    # 1. Old run.json without started_at / duration_sec loads cleanly with None
+    old_bundle = _make_sample_bundle(run_id="run_old_no_time", fingerprint="fp_old_time")
+    store.save_run(old_bundle)
+    raw_old = json.loads(store.run_file("run_old_no_time").read_text(encoding="utf-8"))
+    raw_old.pop("started_at", None)
+    raw_old.pop("duration_sec", None)
+    store.run_file("run_old_no_time").write_text(json.dumps(raw_old), encoding="utf-8")
+    loaded_old = store.load_run("run_old_no_time")
+    assert loaded_old.started_at is None
+    assert loaded_old.duration_sec is None
+
+    # 2. results_diff populates started_at and duration_sec
+    fa = tmp_path / "a.jsonl"
+    fb = tmp_path / "b.jsonl"
+    fa.write_text('{"id": "p1", "output": "ok"}\n', encoding="utf-8")
+    fb.write_text('{"id": "p1", "output": "ok!"}\n', encoding="utf-8")
+    rb = run_results_diff(fa, fb)
+    assert isinstance(rb.started_at, str) and rb.started_at
+    assert isinstance(rb.duration_sec, float) and rb.duration_sec >= 0.0
+    store.save_run(rb)
+    summary = next(e for e in store.list_run_summaries() if e["run_id"] == rb.run_id)
+    assert summary["started_at"] == rb.started_at
+    assert summary["duration_sec"] == rb.duration_sec
+    status = store.read_status(rb.run_id)
+    assert status["started_at"] == rb.started_at
+    assert status["duration_sec"] == rb.duration_sec
+
+    # 3. execute_job (0-prompt fast path) records started_at and duration_sec
+    queued = _make_sample_bundle(run_id="run_job_time", fingerprint="fp_job_time")
+    queued.status = "queued"
+    store.save_run(queued)
+    (store.run_dir("run_job_time") / "job_params.json").write_text(
+        json.dumps({"model_a": str(tmp_path / "a"), "model_b": str(tmp_path / "b"), "prompts": []}),
+        encoding="utf-8",
+    )
+    done = execute_job("run_job_time", home=store.home)
+    assert done.status == "completed"
+    assert isinstance(done.started_at, str) and done.started_at
+    assert isinstance(done.duration_sec, float) and done.duration_sec >= 0.0

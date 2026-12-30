@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Literal
@@ -27,6 +28,7 @@ from difflens.schemas import (
     RunProgress,
     SamplingConfig,
     ThresholdConfig,
+    utcnow_iso,
 )
 from difflens.specs import compute_run_fingerprint
 
@@ -442,6 +444,8 @@ def run_results_diff(
     run_id: str | None = None,
 ) -> RunBundle:
     """Diff two saved JSONL evaluation/rollout result files without requiring any GPU."""
+    t_start = time.monotonic()
+    started_at = utcnow_iso()
     path_a = Path(results_a_path).expanduser().resolve()
     path_b = Path(results_b_path).expanduser().resolve()
 
@@ -602,6 +606,8 @@ def run_results_diff(
         run_id=resolved_run_id,
         mode="results_diff",
         fingerprint=fp,
+        started_at=started_at,
+        duration_sec=round(max(0.0, time.monotonic() - t_start), 2),
         status="completed",
         progress=RunProgress(
             stage="completed",

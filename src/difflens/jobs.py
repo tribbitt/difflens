@@ -38,6 +38,7 @@ from difflens.schemas import (
     SamplingConfig,
     StructuredError,
     ThresholdConfig,
+    utcnow_iso,
 )
 from difflens.specs import (
     absolute_if_local_dir,
@@ -516,8 +517,15 @@ def _mark_failed(
     bundle: RunBundle,
     error: StructuredError,
     preflight: PreflightReport | None = None,
+    *,
+    started_at: str | None = None,
+    t_exec_start: float | None = None,
 ) -> RunBundle:
     bundle.status = "failed"
+    if started_at is not None and bundle.started_at is None:
+        bundle.started_at = started_at
+    if t_exec_start is not None:
+        bundle.duration_sec = round(max(0.0, time.monotonic() - t_exec_start), 2)
     if preflight is not None:
         bundle.preflight = preflight
     bundle.progress = RunProgress(
@@ -538,7 +546,10 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
     params_path = rdir / "job_params.json"
     params = json.loads(params_path.read_text(encoding="utf-8"))
     bundle = store.load_run(run_id)
+    t_exec_start = time.monotonic()
+    started_at = bundle.started_at or utcnow_iso()
     bundle.worker_pid = os.getpid()
+    bundle.started_at = started_at
     bundle.status = "running"
     store.save_run(bundle)
 
@@ -561,6 +572,8 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
             else "0 prompts matched selection (no prompts to evaluate)"
         )
         bundle.status = "completed"
+        bundle.started_at = started_at
+        bundle.duration_sec = round(max(0.0, time.monotonic() - t_exec_start), 2)
         bundle.prompts = []
         bundle.verdict = verdict
         bundle.coverage = CoverageSummary(
@@ -839,6 +852,8 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
             final_bundle.preflight = preflight_report
         if latest_anns and not final_bundle.annotations:
             final_bundle.annotations = latest_anns
+        final_bundle.started_at = started_at
+        final_bundle.duration_sec = round(max(0.0, time.monotonic() - t_exec_start), 2)
         final_bundle.status = "completed"
         final_bundle.metadata = {
             **bundle.metadata,
@@ -863,7 +878,14 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
             message=str(exc),
             recoverable=True,
         )
-        return _mark_failed(store, store.load_run(run_id), err, preflight=preflight_report)
+        return _mark_failed(
+            store,
+            store.load_run(run_id),
+            err,
+            preflight=preflight_report,
+            started_at=started_at,
+            t_exec_start=t_exec_start,
+        )
     except Exception as exc:
         is_oom = isinstance(exc, MemoryError) or "out of memory" in str(exc).lower()
         if not is_oom:
@@ -902,7 +924,14 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
                 recoverable=False,
                 details={"exception_type": type(exc).__name__},
             )
-        return _mark_failed(store, store.load_run(run_id), err, preflight=preflight_report)
+        return _mark_failed(
+            store,
+            store.load_run(run_id),
+            err,
+            preflight=preflight_report,
+            started_at=started_at,
+            t_exec_start=t_exec_start,
+        )
 
 
 def _cli_main() -> int:

@@ -2377,6 +2377,7 @@ class DiffEngine:
         rid = run_id or uuid.uuid4().hex[:12]
         total = len(prompts)
         t_start = time.monotonic()
+        started_at = utcnow_iso()
 
         self._emit_progress(
             on_progress,
@@ -2583,7 +2584,9 @@ class DiffEngine:
             mode="gpu_diff",
             fingerprint=run_fp,
             created_at=now,
+            started_at=started_at,
             updated_at=now,
+            duration_sec=round(max(0.0, time.monotonic() - t_start), 2),
             status="completed",
             progress=done_progress,
             model_a=self.ref_a,

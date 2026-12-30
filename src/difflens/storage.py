@@ -271,7 +271,9 @@ class RunStore:
             "fingerprint": bundle.fingerprint,
             "status": bundle.status,
             "created_at": bundle.created_at,
+            "started_at": bundle.started_at,
             "updated_at": bundle.updated_at,
+            "duration_sec": bundle.duration_sec,
             "verdict": bundle.verdict,
             "model_a": bundle.model_a.raw,
             "model_b": bundle.model_b.raw,
@@ -339,7 +341,9 @@ class RunStore:
             "verdict": bundle.verdict,
             "error": bundle.error.model_dump(mode="json") if bundle.error else None,
             "worker_pid": bundle.worker_pid,
+            "started_at": bundle.started_at,
             "updated_at": bundle.updated_at,
+            "duration_sec": bundle.duration_sec,
             "run_version": [run_version[0], run_version[1]],
         }
 
@@ -491,7 +495,9 @@ class RunStore:
                     "verdict": raw.get("verdict", ""),
                     "error": raw.get("error"),
                     "worker_pid": raw.get("worker_pid"),
+                    "started_at": raw.get("started_at"),
                     "updated_at": raw.get("updated_at"),
+                    "duration_sec": raw.get("duration_sec"),
                 }
 
             status = str(base_info.get("status") or "queued")
@@ -521,7 +527,9 @@ class RunStore:
                     "verdict": str(base_info.get("verdict") or ""),
                     "error": base_info.get("error"),
                     "worker_pid": base_info.get("worker_pid"),
+                    "started_at": base_info.get("started_at"),
                     "updated_at": updated_at,
+                    "duration_sec": base_info.get("duration_sec"),
                     "prompt_summaries": prompt_summaries,
                 }
 
@@ -535,7 +543,9 @@ class RunStore:
                 "verdict": bundle.verdict,
                 "error": bundle.error.model_dump(mode="json") if bundle.error else None,
                 "worker_pid": bundle.worker_pid,
+                "started_at": bundle.started_at,
                 "updated_at": bundle.updated_at,
+                "duration_sec": bundle.duration_sec,
                 "prompt_summaries": [self._live_prompt_entry(p, "") for p in bundle.prompts],
             }
 
