@@ -1,0 +1,840 @@
+"""Detached async diff job runner so agents (--async --json) and the GUI never block or time out."""
+
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from difflens.checks import load_suite
+from difflens.remote.leases import (
+    Lease,
+    LeaseConflictError,
+    _pid_is_alive,
+    acquire_lease,
+    release_lease,
+    resolve_gpu_lease_key,
+)
+from difflens.remote.ssh import RemoteWorkerError, probe_remote_checkpoint, run_remote_diff_job
+from difflens.remote.worker import _invoke_diff_engine
+from difflens.schemas import (
+    CoverageSummary,
+    DiffLensConfig,
+    ModelRef,
+    PreflightReport,
+    PromptDiffResult,
+    PromptItem,
+    RemedyOption,
+    RunBundle,
+    RunProgress,
+    SamplingConfig,
+    StructuredError,
+    ThresholdConfig,
+)
+from difflens.specs import (
+    compute_run_fingerprint,
+    fingerprint_local_checkpoint,
+    parse_model_ref,
+    validate_same_host,
+)
+from difflens.storage import RunStore, _atomic_write_json, get_store
+
+# Track detached worker Popen handles spawned by this process so get_job_status
+# immediately reaps exited children instead of leaving zombies behind.
+_SPAWNED_PROCS: dict[str, subprocess.Popen[Any]] = {}
+
+
+def _coerce_model_ref(raw: Any, base_model: str | None = None) -> ModelRef:
+    if isinstance(raw, ModelRef):
+        return raw
+    if isinstance(raw, dict):
+        return ModelRef.model_validate(raw)
+    return parse_model_ref(str(raw), base_model=base_model)
+
+
+def _coerce_prompts_source_and_config(
+    params: dict[str, Any],
+    store: RunStore | None = None,
+) -> tuple[list[PromptItem], str, DiffLensConfig | None]:
+    if "prompts" in params and params["prompts"] is not None:
+        raw_prompts = params["prompts"]
+        prompts: list[PromptItem] = []
+        for idx, item in enumerate(raw_prompts, start=1):
+            if isinstance(item, PromptItem):
+                prompts.append(item)
+            elif isinstance(item, dict):
+                prompts.append(PromptItem.model_validate(item))
+            else:
+                prompts.append(PromptItem(id=f"p{idx}", prompt=str(item)))
+        source = str(params.get("suite_source") or params.get("suite") or "inline")
+        return prompts, source, None
+
+    from_run = params.get("from_run")
+    if from_run and store is not None:
+        prev = store.load_run(str(from_run))
+        only_reg = bool(params.get("only_regressions", False))
+        selected = [
+            p for p in prev.prompts if (not only_reg or p.check_delta == "pass->fail")
+        ]
+        prompts = [
+            p.original_prompt.model_copy(deep=True)
+            if p.original_prompt is not None
+            else PromptItem(
+                id=p.prompt_id,
+                prompt=p.prompt_text,
+                tag=p.tag,
+                category=p.category,
+            )
+            for p in selected
+        ]
+        label = f"from_run:{from_run}" + (" (regressions)" if only_reg else "")
+        return prompts, str(params.get("suite_source") or label), None
+
+    suite_path = params.get("suite")
+    prompts, cfg, source = load_suite(suite_path)
+    return prompts, str(params.get("suite_source") or source), cfg
+
+
+def _coerce_prompts_and_source(
+    params: dict[str, Any],
+    store: RunStore | None = None,
+) -> tuple[list[PromptItem], str]:
+    prompts, source, _cfg = _coerce_prompts_source_and_config(params, store=store)
+    return prompts, source
+
+
+def _merge_sampling_config(raw: Any, suite_cfg: DiffLensConfig | None) -> SamplingConfig:
+    if isinstance(raw, SamplingConfig):
+        return raw
+    base = suite_cfg.sampling.model_dump() if suite_cfg is not None else {}
+    if isinstance(raw, dict):
+        merged = {**base, **{k: v for k, v in raw.items() if v is not None}}
+    else:
+        merged = base
+    return SamplingConfig.model_validate(merged)
+
+
+def _merge_threshold_config(raw: Any, suite_cfg: DiffLensConfig | None) -> ThresholdConfig:
+    if isinstance(raw, ThresholdConfig):
+        return raw
+    base = suite_cfg.thresholds.model_dump() if suite_cfg is not None else {}
+    if isinstance(raw, dict):
+        merged = {**base, **{k: v for k, v in raw.items() if v is not None}}
+    else:
+        merged = base
+    return ThresholdConfig.model_validate(merged)
+
+
+def _quick_ref_fingerprint(ref: ModelRef, *, dtype: str = "bf16") -> tuple[str, bool]:
+    """Return `(fingerprint, cacheable)` for a model reference.
+
+    For SSH checkpoints without precomputed fingerprints, probes the remote host
+    for the real content fingerprint; if probing fails, returns a unique non-cacheable
+    fallback so stale runs are never erroneously reused by `host:path` alone.
+    """
+    if ref.kind == "local":
+        return fingerprint_local_checkpoint(Path(ref.path), base_model=ref.base_model), True
+    if ref.kind == "ssh":
+        if ref.host:
+            try:
+                info = probe_remote_checkpoint(ref.host, ref, dtype=dtype, timeout=15)
+                if info.fingerprint:
+                    return info.fingerprint, True
+            except Exception:
+                pass
+        return f"ssh_unprobed:{ref.host or ''}:{ref.path}:{uuid.uuid4().hex[:8]}", False
+    return f"{ref.kind}:{ref.host or ''}:{ref.path}:{ref.revision or ''}", True
+
+
+def _compute_job_fingerprint(
+    params: dict[str, Any],
+    ref_a: ModelRef,
+    ref_b: ModelRef,
+    prompts: list[PromptItem],
+    sampling: SamplingConfig,
+    thresholds: ThresholdConfig | None = None,
+    *,
+    fp_a_override: str | None = None,
+    fp_b_override: str | None = None,
+    ignore_explicit: bool = False,
+) -> str:
+    if not ignore_explicit:
+        explicit = params.get("fingerprint")
+        if explicit:
+            return str(explicit)
+
+    dtype = str(params.get("dtype") or "bf16")
+    if fp_a_override:
+        fp_a = str(fp_a_override)
+    elif params.get("fp_a"):
+        fp_a = str(params["fp_a"])
+    else:
+        fp_a, _ = _quick_ref_fingerprint(ref_a, dtype=dtype)
+
+    if fp_b_override:
+        fp_b = str(fp_b_override)
+    elif params.get("fp_b"):
+        fp_b = str(params["fp_b"])
+    else:
+        fp_b, _ = _quick_ref_fingerprint(ref_b, dtype=dtype)
+
+    eff_thresholds = (
+        thresholds
+        if thresholds is not None
+        else ThresholdConfig.model_validate(params.get("thresholds") or {})
+    )
+    prompts_payload = [p.model_dump(mode="json") for p in prompts]
+    extra = {
+        "sequential": bool(params.get("sequential", False)),
+        "top_n_internals": int(params.get("top_n_internals", 5)),
+        "trust_remote_code": bool(params.get("trust_remote_code", False)),
+        "base_model": params.get("base_model"),
+        "base_model_a": ref_a.base_model,
+        "base_model_b": ref_b.base_model,
+        "thresholds": eff_thresholds.model_dump(mode="json"),
+    }
+    return compute_run_fingerprint(
+        fp_a=fp_a,
+        fp_b=fp_b,
+        prompts_payload=prompts_payload,
+        sampling=sampling.model_dump(mode="json"),
+        dtype=dtype,
+        extra=extra,
+    )
+
+
+def start_async_diff_job(params: dict[str, Any], store: RunStore | None = None) -> RunBundle:
+    """Enqueue and start a detached diff job, returning the initial (or cached idempotent) RunBundle immediately."""
+    active_store = store or get_store(params.get("home"))
+
+    ref_a = _coerce_model_ref(params["model_a"], base_model=params.get("base_model_a") or params.get("base_model"))
+    ref_b = _coerce_model_ref(params["model_b"], base_model=params.get("base_model_b") or params.get("base_model"))
+    prompts, suite_source, suite_cfg = _coerce_prompts_source_and_config(params, store=active_store)
+
+    sampling = _merge_sampling_config(params.get("sampling"), suite_cfg)
+    thresholds = _merge_threshold_config(params.get("thresholds"), suite_cfg)
+
+    fingerprint = _compute_job_fingerprint(params, ref_a, ref_b, prompts, sampling, thresholds=thresholds)
+
+    if not params.get("force", False):
+        existing = active_store.find_by_fingerprint(fingerprint)
+        if existing is not None:
+            if existing.status == "completed":
+                return existing
+            if existing.status in {"running", "queued"}:
+                status_info = get_job_status(existing.run_id, store=active_store)
+                if status_info["status"] in {"running", "queued", "completed"}:
+                    return active_store.load_run(existing.run_id)
+
+    run_id = str(params.get("run_id") or active_store.generate_run_id())
+    bundle = RunBundle(
+        run_id=run_id,
+        fingerprint=fingerprint,
+        status="running",
+        progress=RunProgress(
+            stage="queued",
+            message="Queued detached diff job",
+            completed_prompts=0,
+            total_prompts=len(prompts),
+        ),
+        model_a=ref_a,
+        model_b=ref_b,
+        sampling=sampling,
+        thresholds=thresholds,
+        metadata={
+            "dtype": str(params.get("dtype") or "bf16"),
+            "gpu_index": params.get("gpu_index"),
+            "sequential": bool(params.get("sequential", False)),
+            "trust_remote_code": bool(params.get("trust_remote_code", False)),
+            "suite_source": suite_source,
+        },
+    )
+    active_store.save_run(bundle)
+
+    rdir = active_store.run_dir(run_id)
+    serialized_params: dict[str, Any] = {
+        "run_id": run_id,
+        "fingerprint": fingerprint,
+        "model_a": ref_a.model_dump(mode="json"),
+        "model_b": ref_b.model_dump(mode="json"),
+        "prompts": [p.model_dump(mode="json") for p in prompts],
+        "suite_source": suite_source,
+        "sampling": sampling.model_dump(mode="json"),
+        "thresholds": thresholds.model_dump(mode="json"),
+        "base_model": params.get("base_model"),
+        "dtype": str(params.get("dtype") or "bf16"),
+        "gpu_index": params.get("gpu_index"),
+        "sequential": bool(params.get("sequential", False)),
+        "trust_remote_code": bool(params.get("trust_remote_code", False)),
+        "top_n_internals": int(params.get("top_n_internals", 5)),
+        "skip_preflight": bool(params.get("skip_preflight", False)),
+        "python_path": params.get("python_path"),
+    }
+    _atomic_write_json(rdir / "job_params.json", serialized_params)
+
+    log_path = rdir / "worker.log"
+    cmd = [
+        sys.executable,
+        "-m",
+        "difflens.jobs",
+        "--run-id",
+        run_id,
+        "--home",
+        str(active_store.home),
+    ]
+    with log_path.open("ab") as log_file:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=log_file,
+            start_new_session=True,
+            close_fds=True,
+        )
+
+    _SPAWNED_PROCS[run_id] = proc
+    bundle.worker_pid = proc.pid
+    active_store.save_run(bundle)
+    return bundle
+
+
+def get_job_status(run_id: str, store: RunStore | None = None) -> dict[str, Any]:
+    """Return compact status for a job, detecting unexpected local worker termination."""
+    active_store = store or get_store()
+
+    # Reap any locally spawned child process immediately so zombies don't fool liveness checks
+    proc = _SPAWNED_PROCS.get(run_id)
+    if proc is not None and proc.poll() is not None:
+        _SPAWNED_PROCS.pop(run_id, None)
+
+    bundle = active_store.load_run(run_id)
+
+    if bundle.status in {"running", "queued"} and bundle.worker_pid:
+        if not _pid_is_alive(bundle.worker_pid):
+            # Re-read once in case the worker transitioned to terminal state right before exit
+            bundle = active_store.load_run(run_id)
+            if bundle.status in {"running", "queued"}:
+                bundle.status = "failed"
+                bundle.progress = RunProgress(
+                    stage="failed",
+                    message="Background worker process exited unexpectedly",
+                    completed_prompts=len(bundle.prompts),
+                    total_prompts=bundle.progress.total_prompts,
+                )
+                bundle.error = StructuredError(
+                    error_code="WORKER_EXITED_UNEXPECTEDLY",
+                    message=f"Worker process (pid={bundle.worker_pid}) terminated before completing run '{run_id}'.",
+                    recoverable=True,
+                    details={"worker_pid": bundle.worker_pid, "run_id": run_id},
+                )
+                active_store.save_run(bundle)
+
+    return {
+        "run_id": bundle.run_id,
+        "status": bundle.status,
+        "progress": bundle.progress.model_dump(mode="json"),
+        "verdict": bundle.verdict,
+        "error": bundle.error.model_dump(mode="json") if bundle.error else None,
+    }
+
+
+def wait_for_job(
+    run_id: str,
+    timeout_sec: float = 300.0,
+    poll_interval: float = 0.25,
+    store: RunStore | None = None,
+) -> RunBundle:
+    """Poll a job until it reaches a terminal status (`completed`, `failed`, `cancelled`) or raises TimeoutError."""
+    active_store = store or get_store()
+    deadline = time.monotonic() + timeout_sec
+
+    while True:
+        status_info = get_job_status(run_id, store=active_store)
+        if status_info["status"] in {"completed", "failed", "cancelled"}:
+            return active_store.load_run(run_id)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"Job '{run_id}' did not reach terminal state within {timeout_sec}s "
+                f"(last status: {status_info['status']})."
+            )
+        time.sleep(min(poll_interval, remaining))
+
+
+def cancel_job(run_id: str, store: RunStore | None = None) -> bool:
+    """Send SIGTERM to the detached worker if alive and mark the run as `cancelled`."""
+    active_store = store or get_store()
+    bundle = active_store.load_run(run_id)
+    if bundle.status in {"completed", "failed", "cancelled"}:
+        return False
+
+    pid = bundle.worker_pid
+    if pid and _pid_is_alive(pid):
+        try:
+            # Worker was launched with start_new_session=True, so pid is the process group leader;
+            # signaling the group also terminates child processes (e.g. ssh remote workers).
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, OSError):
+                pass
+
+    proc = _SPAWNED_PROCS.get(run_id)
+    if proc is not None and proc.poll() is not None:
+        _SPAWNED_PROCS.pop(run_id, None)
+
+    bundle.status = "cancelled"
+    bundle.progress = RunProgress(
+        stage="cancelled",
+        message="Job cancelled by user",
+        completed_prompts=len(bundle.prompts),
+        total_prompts=bundle.progress.total_prompts,
+    )
+    active_store.save_run(bundle)
+    return True
+
+
+def _run_preflight_if_available(
+    ref_a: ModelRef,
+    ref_b: ModelRef,
+    params: dict[str, Any],
+) -> PreflightReport | None:
+    try:
+        from difflens.preflight import run_preflight
+    except ImportError:
+        return None
+
+    sig = inspect.signature(run_preflight)
+    candidates: dict[str, Any] = {
+        "model_a": ref_a,
+        "model_b": ref_b,
+        "ref_a": ref_a,
+        "ref_b": ref_b,
+        "base_model": params.get("base_model"),
+        "dtype": str(params.get("dtype") or "bf16"),
+        "gpu_index": params.get("gpu_index"),
+        "sequential": bool(params.get("sequential", False)),
+        "trust_remote_code": bool(params.get("trust_remote_code", False)),
+    }
+    accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if accepts_varkw:
+        kwargs = {
+            k: v
+            for k, v in candidates.items()
+            if k in {"model_a", "model_b", "dtype", "gpu_index", "sequential", "trust_remote_code"}
+        }
+    else:
+        kwargs = {k: v for k, v in candidates.items() if k in sig.parameters}
+        # Avoid passing both model_a/ref_a if only positional or one pair matches
+        if "model_a" in kwargs and "ref_a" in kwargs:
+            kwargs.pop("ref_a", None)
+            kwargs.pop("ref_b", None)
+
+    report = run_preflight(**kwargs)
+    if isinstance(report, PreflightReport):
+        return report
+    return None
+
+
+def _mark_failed(
+    store: RunStore,
+    bundle: RunBundle,
+    error: StructuredError,
+    preflight: PreflightReport | None = None,
+) -> RunBundle:
+    bundle.status = "failed"
+    if preflight is not None:
+        bundle.preflight = preflight
+    bundle.progress = RunProgress(
+        stage="failed",
+        message=error.message,
+        completed_prompts=len(bundle.prompts),
+        total_prompts=bundle.progress.total_prompts,
+    )
+    bundle.error = error
+    store.save_run(bundle)
+    return bundle
+
+
+def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
+    """Execute a queued diff job synchronously (called inside the detached worker process)."""
+    store = get_store(home)
+    rdir = store.run_dir(run_id)
+    params_path = rdir / "job_params.json"
+    params = json.loads(params_path.read_text(encoding="utf-8"))
+    bundle = store.load_run(run_id)
+    bundle.worker_pid = os.getpid()
+    bundle.status = "running"
+    store.save_run(bundle)
+
+    ref_a = _coerce_model_ref(params["model_a"])
+    ref_b = _coerce_model_ref(params["model_b"])
+    prompts, suite_source, suite_cfg = _coerce_prompts_source_and_config(params, store=store)
+    sampling = _merge_sampling_config(params.get("sampling"), suite_cfg)
+    thresholds = _merge_threshold_config(params.get("thresholds"), suite_cfg)
+    dtype = str(params.get("dtype") or "bf16")
+    gpu_index = params.get("gpu_index")
+    sequential = bool(params.get("sequential", False))
+    trust_remote_code = bool(params.get("trust_remote_code", False))
+    top_n_internals = int(params.get("top_n_internals", 5))
+
+    # Empty prompt selection: complete cleanly instead of silently falling back to smoke pack
+    if len(prompts) == 0:
+        verdict = (
+            "0 prompts matched selection (no regressions to drill down)"
+            if "regressions" in suite_source
+            else "0 prompts matched selection (no prompts to evaluate)"
+        )
+        bundle.status = "completed"
+        bundle.prompts = []
+        bundle.verdict = verdict
+        bundle.coverage = CoverageSummary(
+            total_prompts=0,
+            suite_source=suite_source,
+            untested_note=f"Evaluated 0 prompts from {suite_source}.",
+        )
+        bundle.progress = RunProgress(
+            stage="completed",
+            message=verdict,
+            completed_prompts=0,
+            total_prompts=0,
+        )
+        bundle.worker_pid = os.getpid()
+        store.save_run(bundle)
+        return bundle
+
+    # Validate same-host execution constraint
+    ok_host, exec_host, host_err = validate_same_host(ref_a, ref_b)
+    if not ok_host:
+        return _mark_failed(
+            store,
+            bundle,
+            StructuredError(
+                error_code="CROSS_HOST_REFUSED",
+                message=host_err or "Cross-host diff refused",
+                recoverable=True,
+            ),
+        )
+
+    # Step 1: Preflight
+    preflight_report: PreflightReport | None = None
+    if not params.get("skip_preflight", False):
+        store.update_progress(
+            run_id,
+            RunProgress(
+                stage="preflight",
+                message="Running preflight checks",
+                completed_prompts=0,
+                total_prompts=len(prompts),
+            ),
+        )
+        try:
+            preflight_report = _run_preflight_if_available(ref_a, ref_b, params)
+        except Exception as exc:
+            return _mark_failed(
+                store,
+                bundle,
+                StructuredError(
+                    error_code="PREFLIGHT_ERROR",
+                    message=f"Preflight failed: {exc}",
+                    recoverable=True,
+                    details={"exception_type": type(exc).__name__},
+                ),
+            )
+
+        if preflight_report is not None:
+            bundle = store.load_run(run_id)
+            bundle.preflight = preflight_report
+
+            # Always update bundle.fingerprint from actual preflight checkpoint fingerprints
+            pf_fp_a = preflight_report.model_a.fingerprint
+            pf_fp_b = preflight_report.model_b.fingerprint
+            if pf_fp_a or pf_fp_b:
+                bundle.fingerprint = _compute_job_fingerprint(
+                    params,
+                    ref_a,
+                    ref_b,
+                    prompts,
+                    sampling,
+                    thresholds=thresholds,
+                    fp_a_override=pf_fp_a,
+                    fp_b_override=pf_fp_b,
+                    ignore_explicit=True,
+                )
+
+            # Adopt resolved execution_plan gpu_index and sequential mode from preflight
+            plan = preflight_report.execution_plan
+            if plan is not None:
+                if gpu_index is None and plan.gpu_index is not None:
+                    gpu_index = plan.gpu_index
+                if plan.strategy == "sequential":
+                    sequential = True
+
+            store.save_run(bundle)
+            if preflight_report.vram_error is not None:
+                return _mark_failed(store, bundle, preflight_report.vram_error, preflight=preflight_report)
+            if not preflight_report.ok or preflight_report.has_fatal:
+                fatal_msgs = [f.message for f in preflight_report.findings if f.severity == "fatal"]
+                return _mark_failed(
+                    store,
+                    bundle,
+                    StructuredError(
+                        error_code="PREFLIGHT_FAILED",
+                        message="; ".join(fatal_msgs) or "Preflight failed with fatal findings",
+                        recoverable=True,
+                        details={"findings": [f.model_dump(mode="json") for f in preflight_report.findings]},
+                    ),
+                    preflight=preflight_report,
+                )
+
+    # Step 2: Execute remotely over SSH or locally via DiffEngine
+    try:
+        if exec_host is not None:
+            store.update_progress(
+                run_id,
+                RunProgress(
+                    stage="loading",
+                    message=f"Launching remote worker on '{exec_host}'",
+                    completed_prompts=0,
+                    total_prompts=len(prompts),
+                ),
+            )
+
+            def _handle_remote_event(evt: dict[str, Any]) -> None:
+                etype = evt.get("event")
+                if etype == "progress" and isinstance(evt.get("progress"), dict):
+                    prog = RunProgress.model_validate(evt["progress"])
+                    store.update_progress(run_id, prog)
+                elif etype == "prompt_done" and isinstance(evt.get("prompt_result"), dict):
+                    pres = PromptDiffResult.model_validate(evt["prompt_result"])
+                    raw_prog = evt.get("progress")
+                    if isinstance(raw_prog, dict):
+                        prog = RunProgress.model_validate(raw_prog)
+                    else:
+                        cur = store.load_run(run_id)
+                        prog = RunProgress(
+                            stage="running",
+                            message=f"Completed prompt {pres.prompt_id}",
+                            completed_prompts=len(cur.prompts) + 1,
+                            total_prompts=len(prompts),
+                        )
+                    store.update_progress(run_id, prog, prompt_result=pres)
+
+            worker_payload = {
+                "run_id": run_id,
+                "fingerprint": bundle.fingerprint,
+                "model_a": ref_a.model_dump(mode="json"),
+                "model_b": ref_b.model_dump(mode="json"),
+                "prompts": [p.model_dump(mode="json") for p in prompts],
+                "sampling": sampling.model_dump(mode="json"),
+                "thresholds": thresholds.model_dump(mode="json"),
+                "dtype": dtype,
+                "gpu_index": gpu_index,
+                "sequential": sequential,
+                "trust_remote_code": trust_remote_code,
+                "top_n_internals": top_n_internals,
+                "suite_source": suite_source,
+            }
+            final_bundle = run_remote_diff_job(
+                exec_host,
+                worker_payload,
+                on_event=_handle_remote_event,
+                python_path=params.get("python_path"),
+            )
+        else:
+            # Local execution with GPU lease
+            lease: Lease | None = None
+            gpu_key = resolve_gpu_lease_key(gpu_index)
+            try:
+                lease = acquire_lease(
+                    gpu_key=gpu_key,
+                    run_id=run_id,
+                    owner="local_job",
+                    lease_dir=store.home / "leases",
+                )
+            except LeaseConflictError as exc:
+                return _mark_failed(
+                    store,
+                    bundle,
+                    StructuredError(
+                        error_code="GPU_LEASE_CONFLICT",
+                        message=str(exc),
+                        recoverable=True,
+                        details={"gpu_key": exc.gpu_key, "holder": exc.holder},
+                        remedies=[
+                            RemedyOption(
+                                flag="POST /api/worker/unload",
+                                preserves_measurement=True,
+                                note="Unload any cached live GUI/API model holding the GPU lease",
+                            ),
+                            RemedyOption(
+                                flag="--gpu <other_index>",
+                                preserves_measurement=True,
+                                note="Run on another free GPU if available",
+                            ),
+                        ],
+                    ),
+                    preflight=preflight_report,
+                )
+
+            try:
+                store.update_progress(
+                    run_id,
+                    RunProgress(
+                        stage="loading",
+                        message="Loading models locally",
+                        completed_prompts=0,
+                        total_prompts=len(prompts),
+                    ),
+                )
+                from difflens.engine.diff_engine import DiffEngine
+
+                def _on_progress(
+                    prog: RunProgress | dict[str, Any],
+                    pres: PromptDiffResult | dict[str, Any] | None = None,
+                ) -> None:
+                    p = prog if isinstance(prog, RunProgress) else RunProgress.model_validate(prog)
+                    res = (
+                        None
+                        if pres is None
+                        else (pres if isinstance(pres, PromptDiffResult) else PromptDiffResult.model_validate(pres))
+                    )
+                    store.update_progress(run_id, p, prompt_result=res)
+
+                def _on_prompt_done(
+                    pres: PromptDiffResult | dict[str, Any],
+                    prog: RunProgress | dict[str, Any] | None = None,
+                ) -> None:
+                    res = pres if isinstance(pres, PromptDiffResult) else PromptDiffResult.model_validate(pres)
+                    if prog is not None:
+                        p = prog if isinstance(prog, RunProgress) else RunProgress.model_validate(prog)
+                    else:
+                        cur = store.load_run(run_id)
+                        p = RunProgress(
+                            stage="running",
+                            message=f"Completed prompt {res.prompt_id}",
+                            completed_prompts=len(cur.prompts) + 1,
+                            total_prompts=len(prompts),
+                        )
+                    store.update_progress(run_id, p, prompt_result=res)
+
+                final_bundle = _invoke_diff_engine(
+                    DiffEngine,
+                    model_a=ref_a,
+                    model_b=ref_b,
+                    prompts=prompts,
+                    sampling=sampling,
+                    thresholds=thresholds,
+                    dtype=dtype,
+                    gpu_index=gpu_index,
+                    sequential=sequential,
+                    trust_remote_code=trust_remote_code,
+                    top_n_internals=top_n_internals,
+                    run_id=run_id,
+                    suite_source=suite_source,
+                    fingerprint=bundle.fingerprint,
+                    preflight=preflight_report,
+                    on_progress=_on_progress,
+                    on_prompt_done=_on_prompt_done,
+                )
+            finally:
+                if lease is not None:
+                    release_lease(lease)
+
+        # Preserve run identity, original ModelRefs, preflight, and any live annotations
+        latest = store.load_run(run_id)
+        final_bundle.run_id = run_id
+        final_bundle.fingerprint = bundle.fingerprint
+        final_bundle.model_a = ref_a
+        final_bundle.model_b = ref_b
+        if preflight_report is not None and final_bundle.preflight is None:
+            final_bundle.preflight = preflight_report
+        if latest.annotations and not final_bundle.annotations:
+            final_bundle.annotations = latest.annotations
+        final_bundle.status = "completed"
+        final_bundle.metadata = {
+            **(final_bundle.metadata or {}),
+            "trust_remote_code": trust_remote_code,
+        }
+        final_bundle.progress = RunProgress(
+            stage="completed",
+            message="Diff completed",
+            completed_prompts=len(final_bundle.prompts),
+            total_prompts=len(prompts) or len(final_bundle.prompts),
+        )
+        final_bundle.worker_pid = os.getpid()
+        store.save_run(final_bundle)
+        return final_bundle
+
+    except RemoteWorkerError as exc:
+        err = exc.structured or StructuredError(
+            error_code="REMOTE_WORKER_ERROR",
+            message=str(exc),
+            recoverable=True,
+        )
+        return _mark_failed(store, store.load_run(run_id), err, preflight=preflight_report)
+    except Exception as exc:
+        is_oom = isinstance(exc, MemoryError) or "out of memory" in str(exc).lower()
+        if not is_oom:
+            try:
+                import torch
+
+                oom_cls = getattr(torch, "OutOfMemoryError", None)
+                cuda_oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+                if (oom_cls and isinstance(exc, oom_cls)) or (cuda_oom_cls and isinstance(exc, cuda_oom_cls)):
+                    is_oom = True
+            except Exception:
+                pass
+        if is_oom:
+            err = StructuredError(
+                error_code="OUT_OF_MEMORY",
+                message=str(exc),
+                recoverable=True,
+                details={"exception_type": type(exc).__name__},
+                remedies=[
+                    RemedyOption(
+                        flag="--sequential",
+                        preserves_measurement=True,
+                        note="Load Model A then Model B sequentially to halve peak VRAM",
+                    ),
+                    RemedyOption(
+                        flag="--gpu <other_index>",
+                        preserves_measurement=True,
+                        note="Select another GPU with more free VRAM",
+                    ),
+                ],
+            )
+        else:
+            err = StructuredError(
+                error_code="JOB_EXECUTION_ERROR",
+                message=str(exc),
+                recoverable=False,
+                details={"exception_type": type(exc).__name__},
+            )
+        return _mark_failed(store, store.load_run(run_id), err, preflight=preflight_report)
+
+
+def _cli_main() -> int:
+    parser = argparse.ArgumentParser(description="DiffLens detached diff job runner")
+    parser.add_argument("--run-id", required=True, help="Run ID to execute")
+    parser.add_argument("--home", default=None, help="DiffLens home directory")
+    args = parser.parse_args()
+
+    result = execute_job(args.run_id, home=args.home)
+    return 0 if result.status == "completed" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

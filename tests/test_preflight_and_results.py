@@ -1,0 +1,958 @@
+"""Unit tests for Pillar 1 (preflight.py) and Pillar 2a (results_diff.py)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import struct
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+from safetensors.numpy import save_file
+
+from difflens.preflight import (
+    detect_local_gpus,
+    inspect_local_checkpoint,
+    run_preflight,
+)
+from difflens.results_diff import load_results_jsonl, run_results_diff
+from difflens.schemas import GpuInfo
+from difflens.specs import parse_model_ref
+
+
+# ---------------------------------------------------------------------------
+# Helpers to build synthetic checkpoints on disk (zero VRAM, milliseconds)
+# ---------------------------------------------------------------------------
+
+
+def _write_json(path: Path, data: dict[str, Any]) -> None:
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _make_hf_safetensors_ckpt(
+    ckpt_dir: Path,
+    *,
+    num_layers: int = 32,
+    hidden_size: int = 4096,
+    intermediate_size: int = 11008,
+    vocab_size: int = 32000,
+    bos_token_id: int = 1,
+    eos_token_id: int | list[int] = 2,
+    pad_token_id: int | None = 0,
+    chat_template: str | None = "{% for m in messages %}{{ m.content }}{% endfor %}",
+    add_bos_token: bool = False,
+    added_tokens: dict[str, int] | None = None,
+    weight_seed: int = 0,
+) -> Path:
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        ckpt_dir / "config.json",
+        {
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": num_layers,
+            "hidden_size": hidden_size,
+            "intermediate_size": intermediate_size,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "vocab_size": vocab_size,
+            "bos_token_id": bos_token_id,
+            "eos_token_id": eos_token_id,
+            "pad_token_id": pad_token_id,
+            "tie_word_embeddings": False,
+        },
+    )
+    tok_cfg: dict[str, Any] = {
+        "bos_token": "<s>",
+        "eos_token": "</s>",
+        "pad_token": "<pad>",
+        "add_bos_token": add_bos_token,
+    }
+    if chat_template is not None:
+        tok_cfg["chat_template"] = chat_template
+    _write_json(ckpt_dir / "tokenizer_config.json", tok_cfg)
+    if added_tokens:
+        _write_json(ckpt_dir / "added_tokens.json", added_tokens)
+
+    rng = np.random.default_rng(weight_seed)
+    tensors = {
+        "model.embed_tokens.weight": rng.normal(size=(8, 8)).astype(np.float32),
+        "lm_head.weight": rng.normal(size=(8, 8)).astype(np.float32),
+    }
+    save_file(tensors, str(ckpt_dir / "model.safetensors"))
+    return ckpt_dir
+
+
+def _make_lora_ckpt(
+    ckpt_dir: Path,
+    *,
+    base_model: str,
+    r: int = 16,
+    lora_alpha: float = 32.0,
+    zero_lora_b: bool = False,
+    bf16_raw: bool = False,
+    modules_to_save: list[str] | None = None,
+) -> Path:
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        ckpt_dir / "adapter_config.json",
+        {
+            "peft_type": "LORA",
+            "r": r,
+            "lora_alpha": lora_alpha,
+            "target_modules": ["q_proj", "v_proj"],
+            "modules_to_save": list(modules_to_save) if modules_to_save is not None else [],
+            "base_model_name_or_path": base_model,
+        },
+    )
+    lora_a = np.ones((4, 8), dtype=np.float32) * 0.1
+    lora_b = np.zeros((8, 4), dtype=np.float32) if zero_lora_b else np.full((8, 4), 0.25, dtype=np.float32)
+
+    if bf16_raw:
+        # Write a valid raw BF16 safetensors file without requiring torch
+        def f32_to_bf16_bytes(arr: np.ndarray) -> bytes:
+            u32 = arr.astype("<f4").view("<u4")
+            return (u32 >> 16).astype("<u2").tobytes()
+
+        b_a = f32_to_bf16_bytes(lora_a)
+        b_b = f32_to_bf16_bytes(lora_b)
+        header = {
+            "base_model.model.layers.0.self_attn.q_proj.lora_A.weight": {
+                "dtype": "BF16",
+                "shape": list(lora_a.shape),
+                "data_offsets": [0, len(b_a)],
+            },
+            "base_model.model.layers.0.self_attn.q_proj.lora_B.weight": {
+                "dtype": "BF16",
+                "shape": list(lora_b.shape),
+                "data_offsets": [len(b_a), len(b_a) + len(b_b)],
+            },
+        }
+        hdr_bytes = json.dumps(header).encode("utf-8")
+        (ckpt_dir / "adapter_model.safetensors").write_bytes(
+            struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + b_a + b_b
+        )
+    else:
+        save_file(
+            {
+                "base_model.model.layers.0.self_attn.q_proj.lora_A.weight": lora_a,
+                "base_model.model.layers.0.self_attn.q_proj.lora_B.weight": lora_b,
+            },
+            str(ckpt_dir / "adapter_model.safetensors"),
+        )
+    return ckpt_dir
+
+
+# ---------------------------------------------------------------------------
+# Pillar 1: Preflight tests
+# ---------------------------------------------------------------------------
+
+
+def test_inspect_valid_hf_safetensors_and_fingerprint(tmp_path: Path) -> None:
+    ckpt = _make_hf_safetensors_ckpt(tmp_path / "model_a", weight_seed=1)
+    ref = parse_model_ref(str(ckpt))
+    info = inspect_local_checkpoint(ref, dtype="bf16")
+
+    assert info.exists is True
+    assert info.format == "hf_safetensors"
+    assert info.architecture == "LlamaForCausalLM"
+    assert info.model_type == "llama"
+    assert info.num_hidden_layers == 32
+    assert info.hidden_size == 4096
+    assert info.vocab_size == 32000
+    assert info.bos_token_id == 1
+    assert info.eos_token_id == 2
+    assert info.pad_token_id == 0
+    assert info.has_chat_template is True
+    assert info.chat_template_hash is not None
+    assert info.estimated_params_b is not None and 5.0 < info.estimated_params_b < 8.5
+    assert info.estimated_vram_gb is not None and 10.0 < info.estimated_vram_gb < 18.0
+    assert info.fingerprint is not None and len(info.fingerprint) == 16
+
+    # Deterministic fingerprint for identical checkpoint/copy, different for altered weights
+    ckpt_same = tmp_path / "model_a_copy"
+    shutil.copytree(ckpt, ckpt_same)
+    ckpt_diff = _make_hf_safetensors_ckpt(tmp_path / "model_b", weight_seed=2)
+    assert inspect_local_checkpoint(parse_model_ref(str(ckpt))).fingerprint == info.fingerprint
+    assert inspect_local_checkpoint(parse_model_ref(str(ckpt_same))).fingerprint == info.fingerprint
+    assert inspect_local_checkpoint(parse_model_ref(str(ckpt_diff))).fingerprint != info.fingerprint
+
+
+def test_truncated_safetensors_detected_fatal(tmp_path: Path) -> None:
+    ckpt_a = _make_hf_safetensors_ckpt(tmp_path / "good")
+    ckpt_b = _make_hf_safetensors_ckpt(tmp_path / "truncated")
+
+    # Truncate the last 20 bytes of model.safetensors (simulating half-written checkpoint)
+    sf = ckpt_b / "model.safetensors"
+    raw = sf.read_bytes()
+    sf.write_bytes(raw[:-20])
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        report = run_preflight(str(ckpt_a), str(ckpt_b))
+
+    assert report.ok is False
+    assert report.has_fatal is True
+    codes = {f.code for f in report.findings if f.severity == "fatal"}
+    assert "SAFETENSORS_CORRUPT" in codes
+
+
+def test_missing_index_shard_detected_fatal(tmp_path: Path) -> None:
+    ckpt_a = _make_hf_safetensors_ckpt(tmp_path / "good")
+    ckpt_b = _make_hf_safetensors_ckpt(tmp_path / "sharded_incomplete")
+    _write_json(
+        ckpt_b / "model.safetensors.index.json",
+        {
+            "weight_map": {
+                "model.embed_tokens.weight": "model.safetensors",
+                "model.layers.0.weight": "model-00002-of-00002.safetensors",
+            }
+        },
+    )
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        report = run_preflight(str(ckpt_a), str(ckpt_b))
+
+    assert report.ok is False
+    assert any(f.code == "MISSING_SHARD_FILES" and f.severity == "fatal" for f in report.findings)
+
+
+def test_fsdp_and_deepspeed_unmerged_detected_fatal(tmp_path: Path) -> None:
+    good = _make_hf_safetensors_ckpt(tmp_path / "good")
+
+    fsdp_dir = tmp_path / "fsdp_ckpt"
+    fsdp_dir.mkdir()
+    (fsdp_dir / "model_rank_0.pt").write_bytes(b"dummy")
+    (fsdp_dir / "optim_states_rank_0.pt").write_bytes(b"dummy")
+
+    ds_dir = tmp_path / "ds_ckpt"
+    ds_dir.mkdir()
+    (ds_dir / "zero_pp_rank_0_mp_rank_00_model_states.pt").write_bytes(b"dummy")
+    (ds_dir / "bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt").write_bytes(b"dummy")
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        rep_fsdp = run_preflight(str(good), str(fsdp_dir))
+        rep_ds = run_preflight(str(good), str(ds_dir))
+
+    assert rep_fsdp.ok is False
+    assert rep_fsdp.model_b.format == "fsdp_unmerged"
+    assert any(f.code == "FSDP_UNMERGED" and f.severity == "fatal" for f in rep_fsdp.findings)
+
+    assert rep_ds.ok is False
+    assert rep_ds.model_b.format == "deepspeed_unmerged"
+    assert any(f.code == "DEEPSPEED_UNMERGED" and f.severity == "fatal" for f in rep_ds.findings)
+
+
+def test_noop_lora_detected_for_alpha_zero_and_zeroed_lora_b(tmp_path: Path) -> None:
+    base = _make_hf_safetensors_ckpt(tmp_path / "base", num_layers=4, hidden_size=256, intermediate_size=512)
+    lora_zero_alpha = _make_lora_ckpt(tmp_path / "lora_alpha0", base_model=str(base), lora_alpha=0.0, zero_lora_b=False)
+    lora_zero_b = _make_lora_ckpt(tmp_path / "lora_b0", base_model=str(base), lora_alpha=16.0, zero_lora_b=True)
+    lora_zero_b_bf16 = _make_lora_ckpt(
+        tmp_path / "lora_b0_bf16", base_model=str(base), lora_alpha=16.0, zero_lora_b=True, bf16_raw=True
+    )
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        rep_alpha = run_preflight(str(base), str(lora_zero_alpha))
+        rep_b0 = run_preflight(str(base), str(lora_zero_b))
+        rep_b0_bf16 = run_preflight(str(base), str(lora_zero_b_bf16))
+
+    assert rep_alpha.ok is False
+    assert any(f.code == "LORA_NOOP_ADAPTER" and f.severity == "fatal" for f in rep_alpha.findings)
+
+    assert rep_b0.ok is False
+    assert rep_b0.model_b.lora_b_max_abs == 0.0
+    assert rep_b0.model_b.lora_b_l2_norm == 0.0
+    assert any(f.code == "LORA_NOOP_ADAPTER" and f.severity == "fatal" for f in rep_b0.findings)
+
+    assert rep_b0_bf16.ok is False
+    assert rep_b0_bf16.model_b.lora_b_max_abs == 0.0
+    assert any(f.code == "LORA_NOOP_ADAPTER" and f.severity == "fatal" for f in rep_b0_bf16.findings)
+
+
+def test_active_lora_hot_swap_execution_plan_and_base_mismatch(tmp_path: Path) -> None:
+    base = _make_hf_safetensors_ckpt(tmp_path / "base", num_layers=32, hidden_size=4096, intermediate_size=11008)
+    other_base = _make_hf_safetensors_ckpt(tmp_path / "other_base", num_layers=32, hidden_size=4096)
+    lora_active = _make_lora_ckpt(
+        tmp_path / "lora_active", base_model=str(base), lora_alpha=32.0, zero_lora_b=False, bf16_raw=True
+    )
+    lora_other = _make_lora_ckpt(
+        tmp_path / "lora_other", base_model=str(other_base), lora_alpha=32.0, zero_lora_b=False
+    )
+
+    gpu_24g = [GpuInfo(index=0, name="RTX 4090", total_vram_gb=24.0, free_vram_gb=22.0, used_vram_gb=2.0)]
+    with patch("difflens.preflight.detect_local_gpus", return_value=gpu_24g):
+        rep = run_preflight(str(base), str(lora_active))
+        rep_mismatch = run_preflight(str(base), str(lora_other))
+
+    assert rep.ok is True
+    assert rep.model_b.format == "lora_adapter"
+    assert rep.model_b.lora_b_max_abs is not None and rep.model_b.lora_b_max_abs == pytest.approx(0.25, abs=1e-2)
+    assert rep.model_b.lora_b_l2_norm is not None and rep.model_b.lora_b_l2_norm > 0.0
+    assert any(f.code == "LORA_HOT_SWAP_ELIGIBLE" and f.severity == "info" for f in rep.findings)
+    assert rep.execution_plan is not None
+    assert rep.execution_plan.strategy == "lora_hot_swap"
+    assert rep.execution_plan.safe is True
+    assert rep.vram_error is None
+
+    assert any(f.code == "LORA_BASE_MISMATCH" for f in rep_mismatch.findings)
+    assert rep_mismatch.execution_plan is not None
+    assert rep_mismatch.execution_plan.strategy != "lora_hot_swap"
+
+
+def test_tokenizer_and_template_hazards(tmp_path: Path) -> None:
+    ckpt_a = _make_hf_safetensors_ckpt(
+        tmp_path / "a",
+        vocab_size=32000,
+        eos_token_id=2,
+        pad_token_id=2,  # PAD == EOS collision
+        chat_template="{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}",
+        add_bos_token=True,  # Double-BOS hazard
+        added_tokens={"<|im_start|>": 32000},
+    )
+    ckpt_b = _make_hf_safetensors_ckpt(
+        tmp_path / "b",
+        vocab_size=32064,
+        eos_token_id=32001,
+        pad_token_id=0,
+        chat_template="{% for m in messages %}<|user|>{{ m.content }}{% endfor %}",
+        add_bos_token=False,
+        added_tokens={"<|im_start|>": 32000, "<think>": 32002},
+    )
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        report = run_preflight(str(ckpt_a), str(ckpt_b))
+
+    assert report.ok is True  # warnings do not mark preflight failed
+    codes = {f.code for f in report.findings}
+    assert "CHAT_TEMPLATE_MISMATCH" in codes
+    assert "DOUBLE_BOS_HAZARD" in codes
+    assert "EOS_TOKEN_DRIFT" in codes
+    assert "PAD_EQUALS_EOS_WARNING" in codes
+    assert "VOCAB_SIZE_MISMATCH" in codes
+
+
+def test_cross_host_refused(tmp_path: Path) -> None:
+    local_ckpt = _make_hf_safetensors_ckpt(tmp_path / "local_a")
+    report = run_preflight(str(local_ckpt), "h100:/data/ckpts/model_b")
+
+    assert report.ok is False
+    assert report.has_fatal is True
+    assert any(f.code == "CROSS_HOST_REFUSED" and f.severity == "fatal" for f in report.findings)
+
+
+def test_vram_safety_check_and_remedies(tmp_path: Path) -> None:
+    # Two ~6.7B bf16 models -> ~14 GB each, ~28 GB dual peak
+    ckpt_a = _make_hf_safetensors_ckpt(tmp_path / "m7b_a", num_layers=32, hidden_size=4096, intermediate_size=11008)
+    ckpt_b = _make_hf_safetensors_ckpt(tmp_path / "m7b_b", num_layers=32, hidden_size=4096, intermediate_size=11008)
+
+    # GPU 0 has 20 GB free (usable ~18 GB: fits sequential ~14 GB, NOT dual ~28 GB)
+    # GPU 1 has 48 GB free (usable ~43.2 GB: fits dual ~28 GB)
+    gpus = [
+        GpuInfo(index=0, name="RTX 3090", total_vram_gb=24.0, free_vram_gb=20.0, used_vram_gb=4.0),
+        GpuInfo(index=1, name="A6000", total_vram_gb=48.0, free_vram_gb=48.0, used_vram_gb=0.0),
+    ]
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=gpus):
+        # Explicitly target busy GPU 0 without --sequential -> VRAM_INSUFFICIENT
+        rep_fail = run_preflight(str(ckpt_a), str(ckpt_b), gpu_index=0, sequential=False)
+        # Same GPU 0 WITH --sequential -> succeeds cleanly!
+        rep_seq = run_preflight(str(ckpt_a), str(ckpt_b), gpu_index=0, sequential=True)
+        # Auto GPU selection picks GPU 1 -> dual fits!
+        rep_dual = run_preflight(str(ckpt_a), str(ckpt_b))
+
+    assert rep_fail.ok is False
+    assert rep_fail.vram_error is not None
+    assert rep_fail.vram_error.error_code == "VRAM_INSUFFICIENT"
+    remedy_map = {r.flag: r.preserves_measurement for r in rep_fail.vram_error.remedies}
+    assert remedy_map["--sequential"] is True
+    assert remedy_map["--gpu 1"] is True
+    assert "--dtype int8" not in remedy_map
+    assert rep_fail.execution_plan is not None
+    assert rep_fail.execution_plan.safe is False
+
+    assert rep_seq.ok is True
+    assert rep_seq.vram_error is None
+    assert rep_seq.execution_plan is not None
+    assert rep_seq.execution_plan.strategy == "sequential"
+    assert rep_seq.execution_plan.safe is True
+
+    assert rep_dual.ok is True
+    assert rep_dual.vram_error is None
+    assert rep_dual.execution_plan is not None
+    assert rep_dual.execution_plan.strategy == "dual"
+    assert rep_dual.execution_plan.gpu_index == 1
+
+
+def test_detect_local_gpus_nvidia_smi_fallback() -> None:
+    class FakeProc:
+        returncode = 0
+        stdout = "0, NVIDIA H100 80GB HBM3, 81920, 61440, 20480\n"
+
+    with (
+        patch("difflens.preflight._detect_cuda_via_torch", return_value=[]),
+        patch("difflens.preflight.shutil.which", return_value="/usr/bin/nvidia-smi"),
+        patch("difflens.preflight.subprocess.run", return_value=FakeProc()),
+    ):
+        gpus = detect_local_gpus()
+
+    assert len(gpus) == 1
+    assert gpus[0].index == 0
+    assert gpus[0].name == "NVIDIA H100 80GB HBM3"
+    assert gpus[0].total_vram_gb == 80.0
+    assert gpus[0].free_vram_gb == 60.0
+    assert gpus[0].backend == "cuda"
+
+
+# ---------------------------------------------------------------------------
+# Pillar 2a: Results Diff tests
+# ---------------------------------------------------------------------------
+
+
+def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> Path:
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    return path
+
+
+def test_load_results_jsonl_flexible_keys(tmp_path: Path) -> None:
+    p = _write_jsonl(
+        tmp_path / "eval.jsonl",
+        [
+            {
+                "task_id": 0,
+                "question": "What is 2+2?",
+                "prediction": "4",
+                "score": 1.0,
+                "finish_reason": "stop",
+                "tag": "guard",
+                "category": "math",
+            },
+            {
+                "doc_id": "d1",
+                "messages": [{"role": "user", "content": "Say hi"}],
+                "completion": "Hello!",
+                "is_correct": False,
+                "finish_reason": "length",
+            },
+        ],
+    )
+    rows = load_results_jsonl(p)
+    assert len(rows) == 2
+    assert rows[0]["id"] == "0"
+    assert rows[0]["prompt"] == "What is 2+2?"
+    assert rows[0]["output"] == "4"
+    assert rows[0]["passed"] is True
+    assert rows[0]["stop_reason"] == "eos"
+
+    assert rows[1]["id"] == "d1"
+    assert "user: Say hi" in rows[1]["prompt"]
+    assert rows[1]["passed"] is False
+    assert rows[1]["stop_reason"] == "max_tokens"
+
+
+def test_run_results_diff_regressions_think_truncation_loop_and_k_samples(tmp_path: Path) -> None:
+    suite_file = _write_jsonl(
+        tmp_path / "suite.jsonl",
+        [
+            {
+                "id": "guard_json",
+                "tag": "guard",
+                "category": "format",
+                "prompt": "Return JSON with key ok.",
+                "checks": ["json"],
+            },
+            {
+                "id": "target_reason",
+                "tag": "target",
+                "category": "reasoning",
+                "prompt": "Compute 12 * 13.",
+                "checks": [{"type": "contains", "value": "156", "name": "has_156"}],
+            },
+            {
+                "id": "guard_loop",
+                "tag": "guard",
+                "category": "stability",
+                "prompt": "Summarize in one sentence.",
+                "checks": ["no_loop"],
+            },
+            {
+                "id": "guard_ksample",
+                "tag": "guard",
+                "category": "coding",
+                "prompt": "Write add(a, b).",
+            },
+        ],
+    )
+
+    loop_text = "The result is repeating forever. " * 10
+    results_a = _write_jsonl(
+        tmp_path / "results_a.jsonl",
+        [
+            {
+                "id": "guard_json",
+                "output": '{"ok": true}',
+                "passed": True,
+                "finish_reason": "stop",
+            },
+            {
+                "id": "target_reason",
+                "output": "<think>12 * 10 = 120, plus 24 = 144</think>\nThe answer is 144.",
+                "finish_reason": "stop",
+            },
+            {
+                "id": "guard_loop",
+                "output": "Short clean summary.",
+                "finish_reason": "stop",
+            },
+            {
+                "id": "guard_ksample",
+                "samples": [
+                    {"output": "def add(a, b): return a + b", "passed": True, "stop_reason": "eos"},
+                    {"output": "def add(a, b): return a + b", "passed": True, "stop_reason": "eos"},
+                    {"output": "def add(a, b): return a + b", "passed": True, "stop_reason": "eos"},
+                    {"output": "def add(a, b): return a - b", "passed": False, "stop_reason": "eos"},
+                ],
+            },
+        ],
+    )
+    results_b = _write_jsonl(
+        tmp_path / "results_b.jsonl",
+        [
+            {
+                "id": "guard_json",
+                "output": "Sure! Here is your answer: ok = true (truncated",
+                "passed": False,
+                "finish_reason": "length",
+            },
+            {
+                "id": "target_reason",
+                "output": "<think>12 * 10 = 120, plus 36 = 156</think>\nThe answer is 156.",
+                "finish_reason": "stop",
+            },
+            {
+                "id": "guard_loop",
+                "output": loop_text,
+                "finish_reason": "stop",
+            },
+            {
+                "id": "guard_ksample",
+                "samples": [
+                    {"output": "def add(a, b): return a + b", "passed": True, "stop_reason": "eos"},
+                    {"output": "def add(a, b): return a + b", "passed": True, "stop_reason": "eos"},
+                    {"output": "def add(a, b): return a * b", "passed": False, "stop_reason": "eos"},
+                    {"output": "def add(a, b): return a - b", "passed": False, "stop_reason": "eos"},
+                ],
+            },
+        ],
+    )
+
+    bundle = run_results_diff(results_a, results_b, suite_path=suite_file)
+
+    assert bundle.mode == "results_diff"
+    assert bundle.status == "completed"
+    assert len(bundle.prompts) == 4
+    assert bundle.sampling.k == 4
+
+    # Triage sorting: guard pass->fail regressions MUST rank at the top!
+    top_ids = [p.prompt_id for p in bundle.prompts[:2]]
+    assert set(top_ids) == {"guard_json", "guard_loop"}
+    assert bundle.prompts[0].triage_score >= bundle.prompts[1].triage_score >= bundle.prompts[2].triage_score
+
+    by_id = {p.prompt_id: p for p in bundle.prompts}
+
+    # Guard JSON regression + truncation detection
+    gj = by_id["guard_json"]
+    assert gj.check_delta == "pass->fail"
+    assert gj.stop_reason_a == "eos"
+    assert gj.stop_reason_b == "max_tokens"
+    assert gj.calibrated_divergence > 0.0
+
+    # Target reasoning improvement + <think> segmentation
+    tr = by_id["target_reason"]
+    assert tr.check_delta == "fail->pass"
+    assert any(s.kind == "think" for s in tr.segments_a)
+    assert any(s.kind == "answer" for s in tr.segments_b)
+
+    # Loop detection overrides finish_reason="stop" -> "loop" and fails no_loop check
+    gl = by_id["guard_loop"]
+    assert gl.stop_reason_b == "loop"
+    assert gl.check_delta == "pass->fail"
+
+    # k-sample paired pass rates + explicit small-k caution note
+    gk = by_id["guard_ksample"]
+    assert gk.k_samples == 4
+    assert gk.pass_count_a == 3
+    assert gk.pass_count_b == 2
+    assert gk.sample_caution is not None
+    assert "3/4 -> 2/4" in gk.sample_caution
+    assert "weak statistical evidence" in gk.sample_caution.lower()
+
+    # Coverage & plain-English verdict
+    assert bundle.coverage.guard_regressions == 2
+    assert bundle.coverage.target_improvements == 1
+    assert bundle.coverage.truncations_b == 1
+    assert bundle.coverage.loops_b == 1
+    assert "regressed" in bundle.verdict.lower()
+    assert "max_tokens" in bundle.verdict
+    assert "repetition loops" in bundle.verdict.lower()
+
+    # Fingerprint determinism
+    bundle2 = run_results_diff(results_a, results_b, suite_path=suite_file)
+    assert bundle2.fingerprint == bundle.fingerprint
+
+
+def test_ssh_unreachable_returns_fatal_finding() -> None:
+    with patch(
+        "difflens.remote.ssh.probe_remote_checkpoint",
+        side_effect=RuntimeError("ssh: connect to host badhost port 22: Connection refused"),
+    ):
+        report = run_preflight("badhost:/runs/ckpt_a", "badhost:/runs/ckpt_b")
+
+    assert report.ok is False
+    assert report.has_fatal is True
+    assert any(f.code == "SSH_UNREACHABLE" and f.severity == "fatal" for f in report.findings)
+
+
+def test_two_loras_same_base_hot_swap(tmp_path: Path) -> None:
+    base = _make_hf_safetensors_ckpt(tmp_path / "base", num_layers=8, hidden_size=512, intermediate_size=1024)
+    lora_a = _make_lora_ckpt(tmp_path / "lora_a", base_model=str(base), lora_alpha=16.0, zero_lora_b=False)
+    lora_b = _make_lora_ckpt(tmp_path / "lora_b", base_model=str(base), lora_alpha=32.0, zero_lora_b=False)
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        report = run_preflight(str(lora_a), str(lora_b))
+
+    assert report.ok is True
+    assert any(f.code == "LORA_HOT_SWAP_ELIGIBLE" for f in report.findings)
+    assert report.execution_plan is not None
+    assert report.execution_plan.strategy == "lora_hot_swap"
+
+
+def test_results_diff_positional_fallback_without_ids(tmp_path: Path) -> None:
+    ra = _write_jsonl(
+        tmp_path / "a.jsonl",
+        [
+            {"input": "Hello", "response": "Hi there!", "correct": True},
+            {"input": "Bye", "response": "Goodbye!", "correct": True},
+        ],
+    )
+    rb = _write_jsonl(
+        tmp_path / "b.jsonl",
+        [
+            {"input": "Hello", "response": "Hi there!", "correct": True},
+            {"input": "Bye", "response": "ERROR", "correct": False},
+        ],
+    )
+    bundle = run_results_diff(ra, rb)
+    assert len(bundle.prompts) == 2
+    assert bundle.prompts[0].prompt_id == "p2"
+    assert bundle.prompts[0].check_delta == "pass->fail"
+    assert bundle.prompts[1].prompt_id == "p1"
+    assert bundle.prompts[1].calibrated_divergence == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Audit regression tests (P0-10, P1-4, P1-7, P1-8, P1-9, P1-10)
+# ---------------------------------------------------------------------------
+
+
+def test_results_diff_disjoint_ids_raises_value_error(tmp_path: Path) -> None:
+    ra = _write_jsonl(
+        tmp_path / "disjoint_a.jsonl",
+        [
+            {"id": "a1", "prompt": "Q1", "output": "ok", "passed": True},
+            {"id": "a2", "prompt": "Q2", "output": "ok", "passed": True},
+        ],
+    )
+    rb = _write_jsonl(
+        tmp_path / "disjoint_b.jsonl",
+        [
+            {"id": "b1", "prompt": "Q1", "output": "bad", "passed": False},
+            {"id": "b2", "prompt": "Q2", "output": "bad", "passed": False},
+        ],
+    )
+    with pytest.raises(ValueError, match="Zero matching prompt IDs"):
+        run_results_diff(ra, rb)
+
+
+def test_results_diff_duplicate_ids_grouped_and_unmatched_counted(tmp_path: Path) -> None:
+    ra = _write_jsonl(
+        tmp_path / "dup_a.jsonl",
+        [
+            {"id": "p1", "prompt": "Solve x+1=3", "output": "2", "passed": True, "stop_reason": "eos"},
+            {"id": "p1", "prompt": "Solve x+1=3", "output": "2", "passed": True, "stop_reason": "eos"},
+            {"id": "p1", "prompt": "Solve x+1=3", "output": "3", "passed": False, "stop_reason": "eos"},
+            {"id": "only_a", "prompt": "Extra A", "output": "a", "passed": True},
+        ],
+    )
+    rb = _write_jsonl(
+        tmp_path / "dup_b.jsonl",
+        [
+            {"id": "p1", "prompt": "Solve x+1=3", "output": "9", "passed": False, "stop_reason": "eos"},
+            {"id": "p1", "prompt": "Solve x+1=3", "output": "8", "passed": False, "stop_reason": "eos"},
+            {"id": "p1", "prompt": "Solve x+1=3", "output": "2", "passed": True, "stop_reason": "eos"},
+            {"id": "only_b1", "prompt": "Extra B1", "output": "b1", "passed": True},
+            {"id": "only_b2", "prompt": "Extra B2", "output": "b2", "passed": False},
+        ],
+    )
+
+    bundle = run_results_diff(ra, rb)
+    assert len(bundle.prompts) == 1
+    p1 = bundle.prompts[0]
+    assert p1.prompt_id == "p1"
+    # Grouped into k=3 samples instead of overwriting with last row (which would have been False -> True)
+    assert p1.k_samples == 3
+    assert p1.pass_count_a == 2
+    assert p1.pass_count_b == 1
+    assert p1.passed_a is True
+    assert p1.passed_b is False
+    assert p1.check_delta == "pass->fail"
+    assert p1.sample_caution is not None
+    assert "2/3 -> 1/3" in p1.sample_caution
+
+    assert bundle.coverage.unmatched_a == 1
+    assert bundle.coverage.unmatched_b == 2
+    assert "1 prompt ID(s) only in A" in bundle.coverage.untested_note
+    assert "2 prompt ID(s) only in B" in bundle.coverage.untested_note
+
+
+def test_results_diff_preserves_original_prompt_item(tmp_path: Path) -> None:
+    suite_file = _write_jsonl(
+        tmp_path / "suite_chat.jsonl",
+        [
+            {
+                "id": "chat_1",
+                "tag": "target",
+                "category": "formatting",
+                "messages": [{"role": "user", "content": "Return JSON"}],
+                "checks": ["json"],
+            }
+        ],
+    )
+    ra = _write_jsonl(
+        tmp_path / "chat_a.jsonl",
+        [
+            {"id": "chat_1", "output": '{"ok": true}'},
+            {
+                "id": "adhoc_msg",
+                "tag": "guard",
+                "category": "safety",
+                "messages": [{"role": "user", "content": "Say hello"}],
+                "output": "Hello!",
+            },
+        ],
+    )
+    rb = _write_jsonl(
+        tmp_path / "chat_b.jsonl",
+        [
+            {"id": "chat_1", "output": "not json"},
+            {
+                "id": "adhoc_msg",
+                "tag": "guard",
+                "category": "safety",
+                "messages": [{"role": "user", "content": "Say hello"}],
+                "output": "Hi!",
+            },
+        ],
+    )
+
+    bundle = run_results_diff(ra, rb, suite_path=suite_file)
+    by_id = {p.prompt_id: p for p in bundle.prompts}
+
+    chat_1 = by_id["chat_1"]
+    assert chat_1.original_prompt is not None
+    assert chat_1.original_prompt.id == "chat_1"
+    assert chat_1.original_prompt.tag == "target"
+    assert chat_1.original_prompt.category == "formatting"
+    assert chat_1.original_prompt.messages == [{"role": "user", "content": "Return JSON"}]
+    assert len(chat_1.original_prompt.checks) == 1
+    assert chat_1.original_prompt.checks[0].type == "json"
+
+    adhoc = by_id["adhoc_msg"]
+    assert adhoc.original_prompt is not None
+    assert adhoc.original_prompt.id == "adhoc_msg"
+    assert adhoc.original_prompt.tag == "guard"
+    assert adhoc.original_prompt.category == "safety"
+    assert adhoc.original_prompt.messages == [{"role": "user", "content": "Say hello"}]
+
+
+def test_preflight_empty_directory_is_fatal_invalid_format(tmp_path: Path) -> None:
+    good = _make_hf_safetensors_ckpt(tmp_path / "good")
+    empty_dir = tmp_path / "empty_ckpt"
+    empty_dir.mkdir()
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        report = run_preflight(str(good), str(empty_dir))
+
+    assert report.ok is False
+    assert report.has_fatal is True
+    assert report.model_b.exists is True
+    assert report.model_b.format == "unknown"
+    assert any(f.code == "CHECKPOINT_INVALID_FORMAT" and f.severity == "fatal" for f in report.findings)
+
+
+def test_preflight_ambiguous_missing_local_path_inside_existing_dir_is_fatal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    good = _make_hf_safetensors_ckpt(tmp_path / "good")
+    (tmp_path / "runs").mkdir()
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        report = run_preflight(str(good), "runs/missing_ckpt")
+        report_warn = run_preflight(str(good), "checkpoints/nonexistent_step")
+
+    assert report.ok is False
+    assert report.has_fatal is True
+    assert any(
+        f.code == "AMBIGUOUS_LOCAL_PATH_AS_HUB" and f.severity == "fatal" and f.side == "b"
+        for f in report.findings
+    )
+
+    # Common local dir prefix whose parent doesn't exist locally emits a warning (does not break valid Hub IDs)
+    assert any(
+        f.code == "AMBIGUOUS_LOCAL_PATH_AS_HUB" and f.severity == "warning" and f.side == "b"
+        for f in report_warn.findings
+    )
+
+
+def test_preflight_merged_ckpt_with_zero_to_fp32_not_flagged_deepspeed(tmp_path: Path) -> None:
+    ckpt_a = _make_hf_safetensors_ckpt(tmp_path / "a")
+    ckpt_b = _make_hf_safetensors_ckpt(tmp_path / "b_merged")
+    # DeepSpeed leaves zero_to_fp32.py in merged checkpoint directories
+    (ckpt_b / "zero_to_fp32.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        report = run_preflight(str(ckpt_a), str(ckpt_b))
+
+    assert report.ok is True
+    assert report.model_b.format == "hf_safetensors"
+    assert not any(f.code == "DEEPSPEED_UNMERGED" for f in report.findings)
+
+
+def test_preflight_remote_corruption_and_unknown_format_fatal() -> None:
+    from types import SimpleNamespace
+    from difflens.schemas import CheckpointInspectInfo
+
+    good_remote = CheckpointInspectInfo(
+        ref=parse_model_ref("h100:/data/a"),
+        exists=True,
+        format="hf_safetensors",
+        estimated_vram_gb=14.0,
+    )
+    corrupt_remote = SimpleNamespace(
+        **CheckpointInspectInfo(
+            ref=parse_model_ref("h100:/data/b"),
+            exists=True,
+            format="hf_safetensors",
+            estimated_vram_gb=14.0,
+        ).model_dump(),
+        corruption_errors=[("model.safetensors", "truncated payload")],
+    )
+    unknown_remote = CheckpointInspectInfo(
+        ref=parse_model_ref("h100:/data/empty"),
+        exists=True,
+        format="unknown",
+    )
+
+    with (
+        patch("difflens.remote.ssh.probe_remote_gpus", return_value=[]),
+        patch(
+            "difflens.remote.ssh.probe_remote_checkpoint",
+            side_effect=[good_remote, unknown_remote],
+        ),
+    ):
+        rep_unknown = run_preflight("h100:/data/a", "h100:/data/empty")
+
+    assert rep_unknown.ok is False
+    assert any(f.code == "CHECKPOINT_INVALID_FORMAT" and f.severity == "fatal" for f in rep_unknown.findings)
+
+    # Also verify attached corruption_errors on a remote info object triggers fatal SAFETENSORS_CORRUPT
+    class RemoteInspectWithErrors(CheckpointInspectInfo):
+        corruption_errors: list[tuple[str, str]] = []
+
+    bad_remote = RemoteInspectWithErrors(
+        ref=parse_model_ref("h100:/data/b"),
+        exists=True,
+        format="hf_safetensors",
+        estimated_vram_gb=14.0,
+        corruption_errors=[("model.safetensors", "truncated header")],
+    )
+    assert corrupt_remote.corruption_errors  # sanity check
+    with (
+        patch("difflens.remote.ssh.probe_remote_gpus", return_value=[]),
+        patch(
+            "difflens.remote.ssh.probe_remote_checkpoint",
+            side_effect=[good_remote, bad_remote],
+        ),
+    ):
+        rep_corrupt = run_preflight("h100:/data/a", "h100:/data/b")
+
+    assert rep_corrupt.ok is False
+    assert any(f.code == "SAFETENSORS_CORRUPT" and f.severity == "fatal" for f in rep_corrupt.findings)
+
+
+def test_preflight_unknown_hub_vram_not_safe_or_zero_gb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    gpu_24g = [GpuInfo(index=0, name="RTX 4090", total_vram_gb=24.0, free_vram_gb=22.0, used_vram_gb=2.0)]
+
+    with (
+        patch("difflens.preflight.detect_local_gpus", return_value=gpu_24g),
+        patch("difflens.preflight._try_read_hf_cached_json", return_value=None),
+    ):
+        report = run_preflight("org-a/uncached-model-a", "org-b/uncached-model-b")
+
+    assert report.ok is True  # valid Hub IDs remain usable (warning, not fatal)
+    assert any(f.code == "VRAM_ESTIMATE_UNKNOWN" and f.severity == "warning" for f in report.findings)
+    assert report.execution_plan is not None
+    assert report.execution_plan.safe is False
+    assert "0.0 GB" not in report.execution_plan.note
+    assert "fits" not in report.execution_plan.note.lower()
+    assert "unknown" in report.execution_plan.note.lower()
+
+
+def test_preflight_vram_remedies_no_int8_and_fp16_for_fp32(tmp_path: Path) -> None:
+    ckpt_a = _make_hf_safetensors_ckpt(tmp_path / "a", num_layers=32, hidden_size=4096, intermediate_size=11008)
+    ckpt_b = _make_hf_safetensors_ckpt(tmp_path / "b", num_layers=32, hidden_size=4096, intermediate_size=11008)
+    gpu_24g = [GpuInfo(index=0, name="RTX 4090", total_vram_gb=24.0, free_vram_gb=22.0, used_vram_gb=2.0)]
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=gpu_24g):
+        rep_bf16 = run_preflight(str(ckpt_a), str(ckpt_b), dtype="bf16")
+        rep_fp32 = run_preflight(str(ckpt_a), str(ckpt_b), dtype="fp32")
+
+    assert rep_bf16.vram_error is not None
+    bf16_flags = {r.flag for r in rep_bf16.vram_error.remedies}
+    assert "--dtype int8" not in bf16_flags
+
+    assert rep_fp32.vram_error is not None
+    fp32_map = {r.flag: r.preserves_measurement for r in rep_fp32.vram_error.remedies}
+    assert "--dtype int8" not in fp32_map
+    assert fp32_map["--dtype fp16"] is False
+
+
+def test_preflight_explicit_base_precedence_and_fix_hint_flag(tmp_path: Path) -> None:
+    base_actual = _make_hf_safetensors_ckpt(tmp_path / "base_actual", num_layers=8, hidden_size=512, intermediate_size=1024)
+    stale_base = _make_hf_safetensors_ckpt(tmp_path / "stale_base", num_layers=8, hidden_size=512, intermediate_size=1024)
+    # adapter_config.json points to stale_base, NOT base_actual
+    lora = _make_lora_ckpt(tmp_path / "lora_stale", base_model=str(stale_base), lora_alpha=16.0, zero_lora_b=False)
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        # Without --base: mismatch warning MUST suggest `--base` (not `--base-model`)
+        rep_mismatch = run_preflight(str(base_actual), str(lora))
+        # With explicit --base: overrides adapter_config.json and enables LoRA hot-swap!
+        rep_override = run_preflight(str(base_actual), str(lora), base_model=str(base_actual))
+
+    mismatch_findings = [f for f in rep_mismatch.findings if f.code == "LORA_BASE_MISMATCH"]
+    assert len(mismatch_findings) == 1
+    assert mismatch_findings[0].fix_hint is not None
+    assert "--base" in mismatch_findings[0].fix_hint
+    assert "--base-model" not in mismatch_findings[0].fix_hint
+
+    assert rep_override.ok is True
+    assert rep_override.model_b.base_model_name_or_path == str(base_actual)
+    assert not any(f.code == "LORA_BASE_MISMATCH" for f in rep_override.findings)
+    assert any(f.code == "LORA_HOT_SWAP_ELIGIBLE" for f in rep_override.findings)
+    assert rep_override.execution_plan is not None
+    assert rep_override.execution_plan.strategy == "lora_hot_swap"
+
