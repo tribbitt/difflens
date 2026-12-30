@@ -1757,3 +1757,83 @@ def test_read_status_and_get_job_status_avoid_full_run_parse(
     store.add_annotation("run_done_status", Annotation(prompt_id="p1", label="regression", note="checked"))
     anns = store.read_annotations("run_done_status")
     assert [a.note for a in anns] == ["checked"]
+
+
+def test_model_load_errors_map_to_stable_codes_with_short_messages_and_raw_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing, gated, and offline Hub load failures emit stable codes, short messages, and raw text in details."""
+    from difflens.specs import classify_model_load_error
+
+    class RepositoryNotFoundError(Exception):
+        pass
+
+    class GatedRepoError(Exception):
+        pass
+
+    class LocalEntryNotFoundError(Exception):
+        pass
+
+    # Wrapped cause (as transformers does when raising OSError from huggingface_hub errors)
+    try:
+        try:
+            raise RepositoryNotFoundError("404 Client Error: Repository Not Found for url: https://huggingface.co/bad/repo")
+        except RepositoryNotFoundError as cause:
+            raise OSError("bad/repo is not a local folder and is not a valid model identifier") from cause
+    except OSError as exc:
+        err = classify_model_load_error(exc)
+        assert err is not None
+        assert err.error_code == "MODEL_NOT_FOUND"
+        assert "not found" in err.message.lower()
+        assert "bad/repo" in err.details["raw_error"]
+
+    err_gated = classify_model_load_error(GatedRepoError("403 Client Error: Cannot access gated repo"))
+    assert err_gated is not None
+    assert err_gated.error_code == "MODEL_ACCESS_DENIED"
+    assert "HF_TOKEN" in err_gated.message
+    assert "gated repo" in err_gated.details["raw_error"]
+
+    err_net = classify_model_load_error(
+        LocalEntryNotFoundError("Cannot find the requested files in the disk cache and outgoing traffic has been disabled.")
+    )
+    assert err_net is not None
+    assert err_net.error_code == "MODEL_NETWORK_UNAVAILABLE"
+    assert "network" in err_net.message.lower()
+    assert "outgoing traffic" in err_net.details["raw_error"]
+
+    assert classify_model_load_error(RuntimeError("unrelated internal bug")) is None
+
+    # End-to-end through execute_job
+    store = RunStore(home=tmp_path / "store")
+    bundle = _make_sample_bundle(run_id="run_missing_repo", status="running")
+    bundle.prompts = []
+    store.save_run(bundle)
+    (store.run_dir("run_missing_repo") / "job_params.json").write_text(
+        json.dumps(
+            {
+                "run_id": "run_missing_repo",
+                "model_a": "org/does-not-exist",
+                "model_b": "org/other",
+                "prompts": [{"id": "p1", "prompt": "hi"}],
+                "skip_preflight": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _MissingRepoEngine:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def run_diff(self, *args: Any, **kwargs: Any) -> Any:
+            raise OSError("org/does-not-exist is not a local folder and is not a valid model identifier")
+
+        def unload(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "difflens.engine.diff_engine", MagicMock(DiffEngine=_MissingRepoEngine))
+    failed = execute_job("run_missing_repo", home=store.home)
+    assert failed.status == "failed"
+    assert failed.error is not None
+    assert failed.error.error_code == "MODEL_NOT_FOUND"
+    assert "raw_error" in failed.error.details

@@ -41,6 +41,7 @@ from difflens.schemas import (
 )
 from difflens.specs import (
     absolute_if_local_dir,
+    classify_model_load_error,
     compute_run_fingerprint,
     fingerprint_model_ref,
     parse_model_ref,
@@ -895,7 +896,7 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
                 ],
             )
         else:
-            err = StructuredError(
+            err = classify_model_load_error(exc) or StructuredError(
                 error_code="JOB_EXECUTION_ERROR",
                 message=str(exc),
                 recoverable=False,

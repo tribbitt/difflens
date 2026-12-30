@@ -262,6 +262,9 @@ _INFRA_ERROR_KEYWORDS = (
     "REMOTE_WORKER",
     "CROSS_HOST",
     "INFRA",
+    "MODEL_NOT_FOUND",
+    "MODEL_ACCESS_DENIED",
+    "MODEL_NETWORK_UNAVAILABLE",
 )
 
 
@@ -340,6 +343,13 @@ def _classify_exception(exc: BaseException) -> tuple[StructuredError, int]:
             ),
             EXIT_INFRA_OR_PREFLIGHT,
         )
+
+    # Check Hub/model lookup, access-denied, and offline/network load failures
+    from difflens.specs import classify_model_load_error
+
+    model_err = classify_model_load_error(exc)
+    if model_err is not None:
+        return model_err, EXIT_INFRA_OR_PREFLIGHT
 
     # Check SSH / RemoteWorkerError
     structured = getattr(exc, "structured", None)

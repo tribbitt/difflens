@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from difflens.schemas import ModelRef, RunBundle
+from difflens.schemas import ModelRef, RemedyOption, RunBundle, StructuredError
 
 _SSH_URL_RE = re.compile(r"^ssh://([^/]+)/(.+)$")
 # [user@]host:path (avoid Windows drive letters or URLs with ://)
@@ -413,6 +413,123 @@ def check_checkpoints_unchanged(bundle: RunBundle) -> None:
             expected = getattr(bundle.preflight, f"model_{side}").fingerprint
         if expected and fingerprint_model_ref(ref) != expected:
             raise checkpoint_changed_error(ref, side)
+
+
+def classify_model_load_error(
+    exc: BaseException,
+    *,
+    details: dict[str, Any] | None = None,
+) -> StructuredError | None:
+    """Map HuggingFace / transformers model load failures to stable error codes with short messages.
+
+    Returns `None` if `exc` does not look like a model-lookup, auth, or network failure.
+    Preserves the full raw exception text in `details["raw_error"]`.
+    """
+    class_names: set[str] = set()
+    messages: list[str] = []
+    pending: list[BaseException | None] = [exc]
+    seen: set[int] = set()
+    while pending:
+        cur = pending.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        class_names.add(type(cur).__name__)
+        msg = str(cur)
+        if msg:
+            messages.append(msg.lower())
+        pending.extend((cur.__cause__, cur.__context__))
+
+    combined = "\n".join(messages)
+    base_details: dict[str, Any] = {
+        **(details or {}),
+        "exception_type": type(exc).__name__,
+        "raw_error": str(exc),
+    }
+
+    if (
+        class_names & {"GatedRepoError", "LocalTokenNotFoundError", "DisabledRepoError"}
+        or any(
+            marker in combined
+            for marker in (
+                "401 client error",
+                "403 client error",
+                "gated repo",
+                "cannot access gated repo",
+                "restricted and you are not in the authorized list",
+                "invalid username or password",
+            )
+        )
+    ):
+        return StructuredError(
+            error_code="MODEL_ACCESS_DENIED",
+            message="Access denied: this model is gated or requires a Hugging Face token (HF_TOKEN).",
+            recoverable=True,
+            details=base_details,
+            remedies=[
+                RemedyOption(
+                    flag="HF_TOKEN=<token>",
+                    preserves_measurement=True,
+                    note="Sign in with `hf auth login` or set HF_TOKEN for gated/private repos.",
+                )
+            ],
+        )
+
+    if (
+        class_names & {"RepositoryNotFoundError", "RevisionNotFoundError", "EntryNotFoundError", "RemoteEntryNotFoundError", "HFValidationError"}
+        or any(
+            marker in combined
+            for marker in (
+                "404 client error",
+                "repository not found",
+                "is not a local folder and is not a valid model identifier",
+                "does not appear to have a file named",
+                "is not a valid git identifier",
+                "revision not found",
+            )
+        )
+    ):
+        return StructuredError(
+            error_code="MODEL_NOT_FOUND",
+            message="Model not found: check the local path, Hugging Face repo ID, or revision.",
+            recoverable=True,
+            details=base_details,
+        )
+
+    if (
+        class_names
+        & {
+            "OfflineModeIsEnabled",
+            "LocalEntryNotFoundError",
+            "ConnectionError",
+            "ConnectTimeout",
+            "ReadTimeout",
+            "NewConnectionError",
+            "NameResolutionError",
+            "MaxRetryError",
+        }
+        or any(
+            marker in combined
+            for marker in (
+                "outgoing traffic has been disabled",
+                "offline mode",
+                "we couldn't connect to",
+                "failed to establish a new connection",
+                "name or service not known",
+                "could not resolve host",
+                "temporary failure in name resolution",
+                "max retries exceeded",
+            )
+        )
+    ):
+        return StructuredError(
+            error_code="MODEL_NETWORK_UNAVAILABLE",
+            message="Model is not cached locally and cannot be downloaded without network access.",
+            recoverable=True,
+            details=base_details,
+        )
+
+    return None
 
 
 def compute_run_fingerprint(

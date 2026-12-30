@@ -30,7 +30,7 @@ from difflens.schemas import (
     StructuredError,
     ThresholdConfig,
 )
-from difflens.specs import parse_model_ref
+from difflens.specs import classify_model_load_error, parse_model_ref
 
 
 def emit_event(event: dict[str, Any], stream: TextIO | None = None) -> None:
@@ -333,7 +333,7 @@ def run_worker_payload(
                 ],
             )
         else:
-            err = StructuredError(
+            err = classify_model_load_error(exc, details={"run_id": run_id}) or StructuredError(
                 error_code="WORKER_EXECUTION_ERROR",
                 message=str(exc),
                 recoverable=False,
