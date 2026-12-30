@@ -317,6 +317,7 @@ class PositionTrace:
     lens_unavailable_reason: str | None = None
     lens_last_layer_error: float = 0.0
     component_kinds: list[str | None] = None  # type: ignore[assignment]
+    last_layer_logits: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         if self.component_kinds is None:
@@ -347,7 +348,7 @@ def _extract_hidden_tensor(output: Any) -> torch.Tensor | None:
     return None
 
 
-def _slice_position_cpu(tensor: torch.Tensor, pos: int) -> torch.Tensor:
+def _slice_position_device(tensor: torch.Tensor, pos: int) -> torch.Tensor:
     if tensor.ndim == 3:
         vec = tensor[0, pos, :]
     elif tensor.ndim == 2:
@@ -356,7 +357,35 @@ def _slice_position_cpu(tensor: torch.Tensor, pos: int) -> torch.Tensor:
         vec = tensor
     else:
         vec = tensor.reshape(-1, tensor.shape[-1])[pos]
-    return vec.detach().to(device="cpu", dtype=torch.float32).clone()
+    return vec.detach().clone()
+
+
+def _slice_position_cpu(tensor: torch.Tensor, pos: int) -> torch.Tensor:
+    return _slice_position_device(tensor, pos).to(device="cpu", dtype=torch.float32)
+
+
+def _transfer_captured_to_cpu(
+    slots: list[torch.Tensor | None],
+) -> list[torch.Tensor | None]:
+    """Transfer captured 1D device vectors to float32 CPU in one batched transfer per (device, dtype, shape)."""
+    groups: dict[tuple[torch.device, torch.dtype, tuple[int, ...]], list[int]] = {}
+    for i, t in enumerate(slots):
+        if t is not None:
+            key = (t.device, t.dtype, tuple(t.shape))
+            groups.setdefault(key, []).append(i)
+
+    out: list[torch.Tensor | None] = [None] * len(slots)
+    for idxs in groups.values():
+        if len(idxs) == 1:
+            t = slots[idxs[0]]
+            assert t is not None
+            out[idxs[0]] = t.to(device="cpu", dtype=torch.float32)
+        else:
+            stacked = torch.stack([slots[i] for i in idxs], dim=0)  # type: ignore[arg-type]
+            cpu_batch = stacked.to(device="cpu", dtype=torch.float32)
+            for row, slot_idx in enumerate(idxs):
+                out[slot_idx] = cpu_batch[row]
+    return out
 
 
 def _estimate_frozen_norm_params(
@@ -475,27 +504,26 @@ def capture_position_trace(
         if t is None and kwargs:
             t = _extract_hidden_tensor(kwargs.get("hidden_states"))
         if t is not None:
-            embed_residual_box[0] = _slice_position_cpu(t, pos)
+            embed_residual_box[0] = _slice_position_device(t, pos)
 
     def _make_layer_hook(idx: int):
         def _hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
             t = _extract_hidden_tensor(out)
             if t is not None:
-                layer_residuals[idx] = _slice_position_cpu(t, pos)
+                layer_residuals[idx] = _slice_position_device(t, pos)
         return _hook
 
-    def _make_sub_hook(store: list[torch.Tensor | None], idx: int, scale: float):
+    def _make_sub_hook(store: list[torch.Tensor | None], idx: int):
         def _hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
             t = _extract_hidden_tensor(out)
             if t is not None:
-                vec = _slice_position_cpu(t, pos)
-                store[idx] = vec * scale if scale != 1.0 else vec
+                store[idx] = _slice_position_device(t, pos)
         return _hook
 
     def _final_norm_hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
         t = _extract_hidden_tensor(out)
         if t is not None:
-            final_hidden_box[0] = _slice_position_cpu(t, pos)
+            final_hidden_box[0] = _slice_position_device(t, pos)
 
     try:
         if acc.layers:
@@ -503,13 +531,12 @@ def capture_position_trace(
 
         for idx, layer in enumerate(acc.layers):
             handles.append(layer.register_forward_hook(_make_layer_hook(idx)))
-            scale = acc.residual_multipliers[idx]
             attn_target = acc.attn_post_norms[idx] or acc.attn_modules[idx]
             if attn_target is not None:
-                handles.append(attn_target.register_forward_hook(_make_sub_hook(attn_deltas, idx, scale)))
+                handles.append(attn_target.register_forward_hook(_make_sub_hook(attn_deltas, idx)))
             mlp_target = acc.mlp_post_norms[idx] or acc.mlp_modules[idx]
             if mlp_target is not None:
-                handles.append(mlp_target.register_forward_hook(_make_sub_hook(mlp_deltas, idx, scale)))
+                handles.append(mlp_target.register_forward_hook(_make_sub_hook(mlp_deltas, idx)))
 
         if acc.final_norm is not None:
             handles.append(acc.final_norm.register_forward_hook(_final_norm_hook))
@@ -522,37 +549,60 @@ def capture_position_trace(
             except TypeError:
                 outputs = model(input_ids=inp)
             logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
-            final_logits = _slice_position_cpu(logits, pos)
+            final_logits_dev = _slice_position_device(logits, pos)
     finally:
         for h in handles:
             h.remove()
 
+    # Single batched transfer to float32 CPU after hooks finish (avoids 3L+2 device syncs per forward)
+    packed = [embed_residual_box[0], final_hidden_box[0], *layer_residuals, *attn_deltas, *mlp_deltas]
+    cpu_packed = _transfer_captured_to_cpu(packed)
+    embed_residual_cpu = cpu_packed[0]
+    final_hidden_cpu = cpu_packed[1]
+    off = 2
+    layer_residuals_cpu = cpu_packed[off : off + num_layers]
+    off += num_layers
+    attn_deltas_cpu = cpu_packed[off : off + num_layers]
+    off += num_layers
+    mlp_deltas_cpu = cpu_packed[off : off + num_layers]
+    final_logits = final_logits_dev.to(device="cpu", dtype=torch.float32)
+
+    for idx in range(num_layers):
+        scale = acc.residual_multipliers[idx]
+        if scale != 1.0:
+            if attn_deltas_cpu[idx] is not None:
+                attn_deltas_cpu[idx] = attn_deltas_cpu[idx] * scale  # type: ignore[operator]
+            if mlp_deltas_cpu[idx] is not None:
+                mlp_deltas_cpu[idx] = mlp_deltas_cpu[idx] * scale  # type: ignore[operator]
+
     captured_residuals: list[torch.Tensor] = []
-    for idx, r in enumerate(layer_residuals):
+    for idx, r in enumerate(layer_residuals_cpu):
         if r is None:
             raise RuntimeError(f"Forward hook failed to capture residual stream at layer {idx}.")
         captured_residuals.append(r)
 
     pre_norm_final = captured_residuals[-1]
-    final_hidden = final_hidden_box[0] if final_hidden_box[0] is not None else pre_norm_final.clone()
+    final_hidden = final_hidden_cpu if final_hidden_cpu is not None else pre_norm_final.clone()
     norm_scale, norm_gain_vec, norm_center_mean = _estimate_frozen_norm_params(
         acc.final_norm, pre_norm_final, final_hidden
     )
     rel_err = _compute_residual_conservation_error(
-        embed_residual_box[0],
+        embed_residual_cpu,
         captured_residuals,
-        attn_deltas,
-        mlp_deltas,
+        attn_deltas_cpu,
+        mlp_deltas_cpu,
     )
 
     # Self-verify last-layer logit lens against true final_logits (P0-1 guard)
     lens_available = True
     lens_unavailable_reason: str | None = None
     lens_last_err = 0.0
+    last_layer_logits: torch.Tensor | None = None
     if captured_residuals and torch.isfinite(final_logits).all():
         try:
             last_proj = project_to_vocab(acc, captured_residuals[-1])
             if last_proj.shape == final_logits.shape and torch.isfinite(last_proj).all():
+                last_layer_logits = last_proj
                 lens_last_err = float((last_proj - final_logits).abs().max().item())
                 logit_range = float((final_logits.max() - final_logits.min()).item())
                 tol = max(0.05, 0.02 * logit_range)
@@ -575,20 +625,21 @@ def capture_position_trace(
     return PositionTrace(
         target_pos=pos,
         layer_residuals=captured_residuals,
-        attn_deltas=attn_deltas,
-        mlp_deltas=mlp_deltas,
+        attn_deltas=attn_deltas_cpu,
+        mlp_deltas=mlp_deltas_cpu,
         final_hidden=final_hidden,
         pre_norm_final=pre_norm_final,
         norm_scale=norm_scale,
         final_logits=final_logits,
         norm_gain_vec=norm_gain_vec,
         norm_center_mean=norm_center_mean,
-        embed_residual=embed_residual_box[0],
+        embed_residual=embed_residual_cpu,
         dla_residual_rel_error=rel_err,
         lens_available=lens_available,
         lens_unavailable_reason=lens_unavailable_reason,
         lens_last_layer_error=lens_last_err,
         component_kinds=list(acc.attn_component_kinds),
+        last_layer_logits=last_layer_logits,
     )
 
 
