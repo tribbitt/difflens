@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
 import re
 from pathlib import Path
@@ -14,15 +15,196 @@ from difflens.schemas import (
     CheckSpec,
     CoverageSummary,
     DiffLensConfig,
+    LayerLensPoint,
     PromptDiffResult,
     PromptItem,
+    RunBundle,
     SegmentSpan,
+    TokenInternals,
 )
 from difflens.storage import _atomic_write_text
 
 _THINK_RE = re.compile(r"<think>(.*?)(?:</think>|$)", re.DOTALL | re.IGNORECASE)
 _CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
 _TOOL_RE = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.DOTALL | re.IGNORECASE)
+
+INFLECTION_RULE_VERSION = 2
+_MIN_SPLIT_TOTAL_GAP = 0.25
+_MIN_SPLIT_SIDE_GAP = 0.10
+_LEGACY_INFLECTION_PREFIXES = (
+    "Flat L0",
+    "Not flat L0",
+    "Diverges at L0",
+    "Splits at L0",
+    "No meaningful split:",
+    "No lasting split:",
+)
+_MISSING_TOKEN_NOTE_RE = re.compile(r" \(Model [AB] has no logit for token ID \d+; it counts as 0\)")
+
+
+def summarize_inflection(
+    points: Sequence[LayerLensPoint],
+    *,
+    num_layers_a: int | None = None,
+    num_layers_b: int | None = None,
+    layer_count_mismatch: bool = False,
+) -> tuple[int | None, int | None, str]:
+    """Compute `(split_layer, largest_step_layer, summary)` from per-layer logit-lens points.
+
+    The split layer is the earliest layer from which Model A favors its token and Model B favors its
+    token continuously through the final layer (with at least a 0.25-logit total gap, ignoring
+    within-0.1-logit noise near zero). It is None when the models have different layer counts, agree
+    at the final layer, or end within 0.25 logit of a tie.
+    """
+    mismatch = bool(layer_count_mismatch) or (
+        num_layers_a is not None and num_layers_b is not None and num_layers_a != num_layers_b
+    )
+    if mismatch:
+        if num_layers_a is not None and num_layers_b is not None:
+            return None, None, f"No aligned split: Model A has {num_layers_a} layers and Model B has {num_layers_b} layers"
+        return None, None, "No aligned split: models have different layer counts"
+
+    if not points:
+        return None, None, ""
+
+    gaps_a = [pt.logit_a_token_b - pt.logit_a_token_a for pt in points]
+    gaps_b = [pt.logit_b_token_b - pt.logit_b_token_a for pt in points]
+    deltas = [gb - ga for ga, gb in zip(gaps_a, gaps_b)]
+
+    peak_idx = max(range(len(deltas)), key=lambda i: abs(deltas[i]))
+    peak = deltas[peak_idx]
+    if abs(peak) < 1e-5:
+        return None, None, "Identical logits across all layers (Δ=0.00)"
+
+    steps = [deltas[0], *(deltas[i] - deltas[i - 1] for i in range(1, len(deltas)))]
+    step_idx = max(range(len(steps)), key=lambda i: abs(steps[i]))
+    step_layer = points[step_idx].layer
+
+    last = len(points) - 1
+    last_layer = points[last].layer
+    end_a, end_b, final = gaps_a[last], gaps_b[last], deltas[last]
+
+    if end_a * end_b >= 0:
+        peak_layer = points[peak_idx].layer
+        if abs(peak) < _MIN_SPLIT_TOTAL_GAP:
+            return (
+                None,
+                step_layer,
+                f"No split: models favor the same token (largest gap {peak:+.2f} logit at L{peak_layer})",
+            )
+        return (
+            None,
+            step_layer,
+            f"No split: models favor the same token at L{last_layer} "
+            f"(gap {final:+.2f} logit, largest step {steps[step_idx]:+.2f} at L{step_layer})",
+        )
+
+    if abs(final) < _MIN_SPLIT_TOTAL_GAP:
+        return None, step_layer, f"No clear split: final gap is only {final:+.2f} logit at L{last_layer}"
+
+    side_floor_a = min(_MIN_SPLIT_SIDE_GAP, abs(end_a))
+    side_floor_b = min(_MIN_SPLIT_SIDE_GAP, abs(end_b))
+
+    def _is_split(ga: float, gb: float, d: float) -> bool:
+        if end_a < 0:
+            return ga <= -side_floor_a and gb >= side_floor_b and abs(d) >= _MIN_SPLIT_TOTAL_GAP
+        return ga >= side_floor_a and gb <= -side_floor_b and abs(d) >= _MIN_SPLIT_TOTAL_GAP
+
+    split = last
+    while split > 0 and _is_split(gaps_a[split - 1], gaps_b[split - 1], deltas[split - 1]):
+        split -= 1
+
+    split_layer = points[split].layer
+    prefix = f"Splits from L{split_layer}" if split == 0 else f"Splits at L{split_layer}"
+    details = [f"gap {deltas[split]:+.2f} logit"]
+    if split != last:
+        details.append(f"{final:+.2f} at L{last_layer}")
+    if step_layer != split_layer:
+        details.append(f"largest step {steps[step_idx]:+.2f} at L{step_layer}")
+    return split_layer, step_layer, f"{prefix} ({', '.join(details)})"
+
+
+def is_legacy_inflection(
+    internals: TokenInternals,
+    *,
+    layer_count_mismatch: bool = False,
+) -> bool:
+    """Return True when `internals` carries an inflection computed by an older rule version."""
+    if internals.inflection_rule_version == INFLECTION_RULE_VERSION:
+        return False
+    if not internals.lens_available or not internals.delta_logit_lens:
+        return False
+    if internals.inflection_rule_version is not None:
+        return True
+    if internals.inflection_summary.startswith(_LEGACY_INFLECTION_PREFIXES):
+        return True
+    if layer_count_mismatch and internals.inflection_layer is not None:
+        return True
+    return False
+
+
+def normalize_token_internals_inflection(
+    internals: TokenInternals,
+    *,
+    num_layers_a: int | None = None,
+    num_layers_b: int | None = None,
+) -> tuple[int | None, int | None, str]:
+    """Return `(inflection_layer, largest_step_layer, summary)`, upgrading legacy runs via `summarize_inflection`."""
+    eff_a = internals.num_layers_a if internals.num_layers_a is not None else num_layers_a
+    eff_b = internals.num_layers_b if internals.num_layers_b is not None else num_layers_b
+    mismatch = bool(internals.layer_count_mismatch) or (
+        eff_a is not None and eff_b is not None and eff_a != eff_b
+    )
+    if not is_legacy_inflection(internals, layer_count_mismatch=mismatch):
+        return internals.inflection_layer, internals.largest_step_layer, internals.inflection_summary
+
+    missing_notes = _MISSING_TOKEN_NOTE_RE.findall(internals.inflection_summary)
+    split, step_layer, summary = summarize_inflection(
+        internals.delta_logit_lens,
+        num_layers_a=eff_a,
+        num_layers_b=eff_b,
+        layer_count_mismatch=mismatch,
+    )
+    if summary and missing_notes:
+        summary += "".join(missing_notes)
+    return split, step_layer, summary
+
+
+def normalize_bundle_inflection(bundle: RunBundle) -> RunBundle:
+    """Upgrade legacy `TokenInternals` inflection fields on load so GUI, CLI, and old runs agree."""
+    preflight_a = (
+        bundle.preflight.model_a.num_hidden_layers
+        if (bundle.preflight and bundle.preflight.model_a)
+        else None
+    )
+    preflight_b = (
+        bundle.preflight.model_b.num_hidden_layers
+        if (bundle.preflight and bundle.preflight.model_b)
+        else None
+    )
+    for prompt in bundle.prompts:
+        for ti in prompt.internals.values():
+            eff_a = ti.num_layers_a if ti.num_layers_a is not None else preflight_a
+            eff_b = ti.num_layers_b if ti.num_layers_b is not None else preflight_b
+            mismatch = bool(ti.layer_count_mismatch) or (
+                eff_a is not None and eff_b is not None and eff_a != eff_b
+            )
+            if not is_legacy_inflection(ti, layer_count_mismatch=mismatch):
+                continue
+            if ti.num_layers_a is None and eff_a is not None:
+                ti.num_layers_a = eff_a
+            if ti.num_layers_b is None and eff_b is not None:
+                ti.num_layers_b = eff_b
+            if mismatch:
+                ti.layer_count_mismatch = True
+            split, step_layer, summary = normalize_token_internals_inflection(
+                ti, num_layers_a=eff_a, num_layers_b=eff_b
+            )
+            ti.inflection_layer = split
+            ti.largest_step_layer = step_layer
+            ti.inflection_summary = summary
+            ti.inflection_rule_version = INFLECTION_RULE_VERSION
+    return bundle
 
 
 def detect_loop(text: str, min_phrase_chars: int = 24, min_repeats: int = 4) -> bool:

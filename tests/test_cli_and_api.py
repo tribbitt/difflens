@@ -1917,8 +1917,13 @@ def test_cli_check_is_never_ok_and_unsafe(cli_store: RunStore, fake_gpu: None, t
     assert data["next_actions"] == [f"difflens diff {ckpt} {ckpt} --dtype fp32 --async --json"]
 
 
-def _make_deep_internals(gaps: list[float], *, summary: str, split: int) -> TokenInternals:
-    n = len(gaps)
+def _make_deep_internals(
+    pairs: list[tuple[float, float]],
+    *,
+    summary: str,
+    split: int,
+) -> TokenInternals:
+    n = len(pairs)
     totals = [0.1 * (i % 5) - 0.2 for i in range(n)]
     totals[-1] = -3.0
     return TokenInternals(
@@ -1932,11 +1937,17 @@ def _make_deep_internals(gaps: list[float], *, summary: str, split: int) -> Toke
         token_b_text="Sure!",
         delta_logit_lens=[
             LayerLensPoint(
-                layer=i, logit_a_token_a=1.0, logit_a_token_b=1.0, logit_b_token_a=1.0, logit_b_token_b=1.0 + g,
-                delta_logit_diff=g, top_promoted_token="Sure!", top_demoted_token='{"city":',
+                layer=i,
+                logit_a_token_a=1.0,
+                logit_a_token_b=1.0 + ga,
+                logit_b_token_a=1.0,
+                logit_b_token_b=1.0 + gb,
+                delta_logit_diff=round(gb - ga, 4),
+                top_promoted_token="Sure!",
+                top_demoted_token='{"city":',
             )
-            for i, g in enumerate(gaps)
-        ],  # fmt: skip
+            for i, (ga, gb) in enumerate(pairs)
+        ],
         inflection_layer=split,
         inflection_summary=summary,
         residual_shift=[LayerResidualPoint(layer=i, norm_a=1.0, norm_b=1.0, l2_delta=float(i)) for i in range(n)],
@@ -1948,10 +1959,14 @@ def _make_deep_internals(gaps: list[float], *, summary: str, split: int) -> Toke
 
 def test_cli_lens_json_is_bounded_and_full_is_complete(cli_store: RunStore) -> None:
     bundle = _make_rich_bundle("run_lens")
-    # The largest single step is at L21, but the gap grows long before it
-    gaps = [0.1 * i for i in range(14)] + [2.8, 2.9, 3.7, 3.8, 6.5, 5.5, 10.1, 15.6, 16.0, 14.1, 16.5, 17.9, 19.3, 16.7, 16.0, 11.9]
+    # Real SmolLM2 g2.b.t0 shape: both lean to B through L19, A switches to its own token at L20, largest step at L21
+    pairs = (
+        [(3.0, 3.0 + 0.1 * i) for i in range(14)]
+        + [(3.0, 5.8), (4.4, 7.3), (5.2, 8.9), (5.6, 9.4), (3.7, 10.2), (3.7, 9.2)]
+        + [(-1.3, 8.8), (-5.7, 9.9), (-6.8, 9.2), (-5.8, 8.4), (-7.3, 9.2), (-7.2, 10.7), (-7.8, 11.5), (-4.6, 12.1), (-4.9, 11.1), (-2.1, 9.8)]
+    )
     bundle.prompts[0].internals = {
-        "g1.b.t1": _make_deep_internals(gaps, summary="Flat L0-L20 -> Splits at L21 (+5.50 logit)", split=21)
+        "g1.b.t1": _make_deep_internals(pairs, summary="Flat L0-L20 -> Splits at L21 (+5.50 logit)", split=21)
     }
     bundle.prompts[0].lockstep_tokens[1].top_k_a = [
         TokenCandidate(token_id=i, token_text=f"tok{i}", prob=0.1 / (i + 1), rank=i + 1) for i in range(20)
@@ -1968,10 +1983,10 @@ def test_cli_lens_json_is_bounded_and_full_is_complete(cli_store: RunStore) -> N
     assert data["token_b"] == {"token_id": 202, "untrusted_model_output": "Sure!"}
     assert len(data["top_k_a"]) == 5 and data["top_k_a"][0]["untrusted_model_output"] == "tok0"
     assert data["kl"] == 2.45
-    # Old runs named the layer with the largest step (L21). The gap stays at its final scale from L20.
+    # Old runs named the layer with the largest step (L21). The models actually split at L20.
     assert data["inflection_layer"] == 20
     assert data["largest_step_layer"] == 21
-    assert data["inflection_summary"].startswith("Not flat L0-L19 (gap up to 6.50) -> Splits at L20 (gap +10.10 logit")
+    assert data["inflection_summary"].startswith("Splits at L20 (gap +10.10 logit")
     assert "-3.00" in data["dla_summary"] and "against token_b" in data["dla_summary"]
     assert [c["layer"] for c in data["layer_checkpoints"]] == [0, 19, 20, 26, 29]
     assert all(x["total"] > 0 for x in data["layers_toward_token_b"]) and len(data["layers_toward_token_b"]) == 3
@@ -1981,13 +1996,14 @@ def test_cli_lens_json_is_bounded_and_full_is_complete(cli_store: RunStore) -> N
 
     code, full = _invoke_json("show", "run_lens", "g1.b.t1", "--lens", "--full")
     assert code == EXIT_OK
-    assert all(len(full[key]) == len(gaps) for key in ("delta_logit_lens", "residual_shift", "block_dla"))
+    assert all(len(full[key]) == len(pairs) for key in ("delta_logit_lens", "residual_shift", "block_dla"))
     assert full["inflection_summary"] == data["inflection_summary"]
 
-    # Flat layers are still called flat, and a gap that is only noise is not a split
+    # Clean late split vs same-side agreement vs near-tie noise
     for values, expected_layer, expected_text in (
-        ([0.0, 0.1, 0.1, 9.0], 3, "Flat L0-L2 -> Splits at L3"),
-        ([0.0, 0.1, 0.1, 0.4], None, "No meaningful split"),
+        ([(1.0, 1.0), (1.0, 1.1), (1.0, 1.1), (-4.0, 5.0)], 3, "Splits at L3"),
+        ([(-1.0, -1.0), (-1.0, -1.1), (-1.0, -1.1), (-1.0, -1.4)], None, "No split"),
+        ([(0.0, 0.0), (0.0, 0.0), (-0.05, 0.05)], None, "No clear split"),
     ):
         bundle.prompts[0].internals = {
             "g1.b.t1": _make_deep_internals(values, summary="Flat L0-L2 -> Splits at L3 (+8.90 logit)", split=3)
@@ -1999,21 +2015,25 @@ def test_cli_lens_json_is_bounded_and_full_is_complete(cli_store: RunStore) -> N
 
 
 def test_old_runs_get_the_same_inflection_as_new_runs() -> None:
-    """`show` copies the rules of the engine for old runs, because the engine needs torch."""
+    """Old runs (Gen 1 and Gen 2) upgrade to the exact same split layer and summary as the engine."""
+    from difflens.checks import INFLECTION_RULE_VERSION, summarize_inflection
     from difflens.cli import _describe_inflection
-    from difflens.engine.diff_engine import _summarize_inflection
 
     rng = random.Random(7)
     for _ in range(300):
         scale = rng.choice([0.1, 1.0, 20.0])
-        gaps = [rng.uniform(-scale, scale) for _ in range(rng.randint(1, 12))]
-        cached = _make_deep_internals(gaps, summary="Flat L0 -> Splits at L1 (+1.00 logit)", split=0)
-        end = cached.delta_logit_lens[-1]
-        end.logit_a_token_a = rng.uniform(-2, 2)
-        differ = (end.logit_a_token_b - end.logit_a_token_a) * (end.logit_b_token_b - end.logit_b_token_a) < 0
-        assert _describe_inflection(cached) == _summarize_inflection(gaps, choices_differ_at_end=differ)
+        pairs = [(rng.uniform(-scale, scale), rng.uniform(-scale, scale)) for _ in range(rng.randint(1, 12))]
+        old_summary = rng.choice([
+            "Flat L0 -> Splits at L1 (+1.00 logit)",
+            "Not flat L0-L1 (gap up to 1.00) -> Splits at L2 (gap +2.00 logit)",
+            "No meaningful split: the largest gap is +0.20 logit at L0",
+        ])
+        cached = _make_deep_internals(pairs, summary=old_summary, split=0)
+        assert _describe_inflection(cached) == summarize_inflection(cached.delta_logit_lens)
 
-    cached.inflection_summary, cached.largest_step_layer = "Flat L0 -> Splits at L1 (gap +1.00 logit)", 1
+    # Current-version runs keep their stored summary untouched
+    cached.inflection_rule_version = INFLECTION_RULE_VERSION
+    cached.inflection_summary, cached.largest_step_layer = "Splits at L1 (gap +1.00 logit)", 1
     assert _describe_inflection(cached)[2] == cached.inflection_summary
 
 

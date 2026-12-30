@@ -311,9 +311,10 @@ class TokenInternals(BaseModel):
     lens_last_layer_error: float | None = None
     top_k_delta: list[TopKDeltaItem] = Field(default_factory=list)
     delta_logit_lens: list[LayerLensPoint] = Field(default_factory=list)
-    inflection_layer: int | None = None  # First layer from which the logit gap stays at its final side and scale
+    inflection_layer: int | None = None  # Earliest layer from which A and B continuously favor opposite tokens through the final layer
     largest_step_layer: int | None = None  # Layer with the largest one-layer change of the logit gap
     inflection_summary: str = ""
+    inflection_rule_version: int | None = None
     residual_shift: list[LayerResidualPoint] = Field(default_factory=list)
     block_dla: list[LayerDLAPoint] = Field(default_factory=list)
     dla_available: bool = True

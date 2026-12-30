@@ -1593,50 +1593,10 @@ def cmd_wait(
 
 
 def _describe_inflection(cached: TokenInternals) -> tuple[int | None, int | None, str]:
-    """Return `(inflection_layer, largest_step_layer, summary)` for one token.
+    """Return `(inflection_layer, largest_step_layer, summary)` for one token using the unified split rule."""
+    from difflens.checks import normalize_token_internals_inflection
 
-    Runs from older versions call the layer with the largest step the split, and say "Flat L0-L20" without
-    a test that these layers are flat. For them, this applies the rules of `_summarize_inflection` in
-    `engine/diff_engine.py` to the saved lens values. That module needs torch, and `show` must work without it.
-    """
-    is_old = cached.largest_step_layer is None and cached.inflection_summary.startswith(("Flat L0", "Diverges at L0"))
-    if not is_old or not cached.delta_logit_lens:
-        return cached.inflection_layer, cached.largest_step_layer, cached.inflection_summary
-
-    gaps = [pt.delta_logit_diff for pt in cached.delta_logit_lens]
-    end = cached.delta_logit_lens[-1]
-    last = len(gaps) - 1
-    note = re.search(r" \(truncated .*\)$", cached.inflection_summary)
-    suffix = note.group(0) if note else ""
-    peak_layer = max(range(len(gaps)), key=lambda x: abs(gaps[x]))
-    peak, final = gaps[peak_layer], gaps[last]
-    steps = [gaps[0], *(gaps[x] - gaps[x - 1] for x in range(1, len(gaps)))]
-    step_layer = max(range(len(steps)), key=lambda x: abs(steps[x]))
-    choices_differ_at_end = (end.logit_a_token_b - end.logit_a_token_a) * (end.logit_b_token_b - end.logit_b_token_a) < 0
-    if not choices_differ_at_end and abs(peak) < 0.5:
-        return None, step_layer, f"No meaningful split: the largest gap is {peak:+.2f} logit at L{peak_layer}{suffix}"
-    if not choices_differ_at_end and abs(final) < 0.25 * abs(peak):
-        return None, step_layer, (
-            f"No lasting split: the gap peaks at L{peak_layer} ({peak:+.2f} logit) and closes to {final:+.2f} at L{last}{suffix}"
-        )
-
-    split = last
-    while split > 0 and gaps[split - 1] * final > 0 and abs(gaps[split - 1]) >= 0.5 * abs(final):
-        split -= 1
-    before = "L0" if split == 1 else f"L0-L{split - 1}"
-    largest_before = max((abs(g) for g in gaps[:split]), default=0.0)
-    if split == 0:
-        prefix = "Splits at L0"
-    elif largest_before <= 0.1 * abs(final):
-        prefix = f"Flat {before} -> Splits at L{split}"
-    else:
-        prefix = f"Not flat {before} (gap up to {largest_before:.2f}) -> Splits at L{split}"
-    details = [f"gap {gaps[split]:+.2f} logit"]
-    if split != last:
-        details.append(f"{final:+.2f} at L{last}")
-    if step_layer != split:
-        details.append(f"largest step {steps[step_layer]:+.2f} at L{step_layer}")
-    return split, step_layer, f"{prefix} ({', '.join(details)}){suffix}"
+    return normalize_token_internals_inflection(cached)
 
 
 def _describe_dla(cached: TokenInternals) -> str:

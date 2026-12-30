@@ -1880,3 +1880,71 @@ def test_delete_run_uses_index_lock_and_removes_status_sidecar(tmp_path: Path) -
             store.read_status(f"run_del_{i}")
     summary_ids = {row["run_id"] for row in store.list_run_summaries(limit=100)}
     assert summary_ids == {f"run_keep_{i}" for i in range(15)}
+
+
+def test_load_run_normalizes_legacy_inflection_and_preflight_layer_mismatch(tmp_path: Path) -> None:
+    """Re-opening old runs through RunStore.load_run upgrades legacy split rules so GUI and CLI agree."""
+    from difflens.checks import INFLECTION_RULE_VERSION
+    from difflens.schemas import CheckpointInspectInfo, LayerLensPoint, PreflightReport, TokenInternals
+
+    store = RunStore(home=tmp_path / "store")
+
+    # 1. Old Gen-1/Gen-2 run with aligned layers where old rule named L19 instead of sign-split L2
+    b_aligned = _make_sample_bundle(run_id="run_old_aligned", fingerprint="fp_old_a")
+    b_aligned.prompts[0].internals["p1.b.t0"] = TokenInternals(
+        token_ref="p1.b.t0",
+        prompt_id="p1",
+        side="b",
+        token_pos=0,
+        token_a_id=1,
+        token_a_text="Write",
+        token_b_id=2,
+        token_b_text="Here",
+        delta_logit_lens=[
+            LayerLensPoint(layer=0, logit_a_token_a=0.0, logit_a_token_b=3.0, logit_b_token_a=0.0, logit_b_token_b=9.0, delta_logit_diff=6.0),
+            LayerLensPoint(layer=1, logit_a_token_a=0.0, logit_a_token_b=0.2, logit_b_token_a=0.0, logit_b_token_b=9.6, delta_logit_diff=9.4),
+            LayerLensPoint(layer=2, logit_a_token_a=0.0, logit_a_token_b=-2.8, logit_b_token_a=0.0, logit_b_token_b=9.3, delta_logit_diff=12.1),
+            LayerLensPoint(layer=3, logit_a_token_a=0.0, logit_a_token_b=-8.1, logit_b_token_a=0.0, logit_b_token_b=12.7, delta_logit_diff=20.8),
+        ],
+        inflection_layer=1,
+        largest_step_layer=3,
+        inflection_summary="Not flat L0 (gap up to 6.00) -> Splits at L1 (gap +9.40 logit, +20.80 at L3, largest step +8.70 at L3)",
+    )
+    store.save_run(b_aligned)
+    loaded = store.load_run("run_old_aligned")
+    ti = loaded.prompts[0].internals["p1.b.t0"]
+    assert ti.inflection_layer == 2
+    assert ti.largest_step_layer == 3
+    assert ti.inflection_rule_version == INFLECTION_RULE_VERSION
+    assert ti.inflection_summary.startswith("Splits at L2")
+
+    # 2. Old run with mismatched layer counts only recorded in preflight (like run_80d6df16)
+    b_mismatch = _make_sample_bundle(run_id="run_old_mismatch", fingerprint="fp_old_m")
+    b_mismatch.preflight = PreflightReport(
+        ok=True,
+        model_a=CheckpointInspectInfo(ref=b_mismatch.model_a, num_hidden_layers=24),
+        model_b=CheckpointInspectInfo(ref=b_mismatch.model_b, num_hidden_layers=32),
+    )
+    b_mismatch.prompts[0].internals["p1.b.t0"] = TokenInternals(
+        token_ref="p1.b.t0",
+        prompt_id="p1",
+        side="b",
+        token_pos=0,
+        token_a_id=1,
+        token_a_text="a",
+        token_b_id=2,
+        token_b_text="b",
+        delta_logit_lens=[
+            LayerLensPoint(layer=0, logit_a_token_a=0.0, logit_a_token_b=-6.0, logit_b_token_a=0.0, logit_b_token_b=11.0, delta_logit_diff=17.0),
+        ],
+        inflection_layer=0,
+        inflection_summary="Diverges at L0 (+17.00 logit)",
+    )
+    store.save_run(b_mismatch)
+    loaded_m = store.load_run("run_old_mismatch")
+    ti_m = loaded_m.prompts[0].internals["p1.b.t0"]
+    assert ti_m.layer_count_mismatch is True
+    assert (ti_m.num_layers_a, ti_m.num_layers_b) == (24, 32)
+    assert ti_m.inflection_layer is None
+    assert ti_m.largest_step_layer is None
+    assert "No aligned split" in ti_m.inflection_summary

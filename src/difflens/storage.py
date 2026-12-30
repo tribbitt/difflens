@@ -398,10 +398,12 @@ class RunStore:
         return self._bundle_with_annotations(run_id, raw)
 
     def _bundle_with_annotations(self, run_id: str, raw: dict[str, Any]) -> RunBundle:
+        from difflens.checks import normalize_bundle_inflection
+
         bundle = RunBundle.model_validate(raw)
         if self.annotations_file(run_id).is_file():
             bundle.annotations = self._read_annotations_unlocked(run_id)
-        return bundle
+        return normalize_bundle_inflection(bundle)
 
     def read_status(self, run_id: str) -> dict[str, Any]:
         """Read run status, progress, verdict, error, worker_pid, and live prompt summaries without parsing full run.json.

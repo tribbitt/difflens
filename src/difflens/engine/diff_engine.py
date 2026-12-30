@@ -18,12 +18,14 @@ import torch.nn.functional as F
 from transformers import GenerationConfig, PreTrainedTokenizerBase
 
 from difflens.checks import (
+    INFLECTION_RULE_VERSION,
     compute_check_delta,
     compute_triage_score,
     detect_loop,
     evaluate_checks,
     segment_completion,
     summarize_coverage_and_verdict,
+    summarize_inflection,
 )
 from difflens.engine.hooks import (
     ModelAccessor,
@@ -71,9 +73,6 @@ _NOISE_FLOOR_MIN = 1e-3
 _NON_FINITE_KL_SENTINEL = 100.0
 _NON_FINITE_JS_SENTINEL = 0.693147  # ln(2)
 _DLA_CONSERVATION_MAX_REL_ERR = 0.15
-_MIN_SPLIT_LOGIT_GAP = 0.5  # Below this, a logit gap is too small to call a split
-_FLAT_MAX_SHARE = 0.10  # Layers count as flat while the gap is at most this share of the final gap
-_LASTING_MIN_SHARE = 0.25  # A gap lasts when its final value is at least this share of its peak
 _LARGE_VOCAB_FP16_THRESHOLD = 32768
 _SEQ_LOGITS_RAM_BUDGET_BYTES = 256 * 1024 * 1024
 _TOKEN_DIFF_CHUNK_ROWS = 16
@@ -903,56 +902,7 @@ def _compute_lockstep_token_diffs(
     return diffs
 
 
-def _summarize_inflection(
-    gaps: list[float],
-    *,
-    choices_differ_at_end: bool,
-) -> tuple[int | None, int | None, str]:
-    """Describe where the A/B logit gap appears across layers.
-
-    `gaps[l]` is the Delta Logit Lens value at layer `l`. `choices_differ_at_end` says whether A and B
-    prefer different tokens at the last layer. Returns `(split_layer, largest_step_layer, summary)`.
-
-    The split layer is the first layer from which the gap keeps the sign of the final gap and at least
-    half of its size. It is None when the models do not split or when the gap closes again.
-    """
-    last = len(gaps) - 1
-    peak_layer = max(range(len(gaps)), key=lambda l: abs(gaps[l]))
-    peak, final = gaps[peak_layer], gaps[last]
-    if abs(peak) < 1e-5:
-        return None, None, "Identical logits across all layers (Δ=0.00)"
-
-    steps = [gaps[0]] + [gaps[l] - gaps[l - 1] for l in range(1, len(gaps))]
-    step_layer = max(range(len(steps)), key=lambda l: abs(steps[l]))
-    if not choices_differ_at_end:
-        if abs(peak) < _MIN_SPLIT_LOGIT_GAP:
-            return None, step_layer, f"No meaningful split: the largest gap is {peak:+.2f} logit at L{peak_layer}"
-        if abs(final) < _LASTING_MIN_SHARE * abs(peak):
-            return (
-                None,
-                step_layer,
-                f"No lasting split: the gap peaks at L{peak_layer} ({peak:+.2f} logit) "
-                f"and closes to {final:+.2f} at L{last}",
-            )
-
-    split = last
-    while split > 0 and gaps[split - 1] * final > 0 and abs(gaps[split - 1]) >= 0.5 * abs(final):
-        split -= 1
-
-    before = "L0" if split == 1 else f"L0-L{split - 1}"
-    largest_before = max((abs(g) for g in gaps[:split]), default=0.0)
-    if split == 0:
-        prefix = "Splits at L0"
-    elif largest_before <= _FLAT_MAX_SHARE * abs(final):
-        prefix = f"Flat {before} -> Splits at L{split}"
-    else:
-        prefix = f"Not flat {before} (gap up to {largest_before:.2f}) -> Splits at L{split}"
-    details = [f"gap {gaps[split]:+.2f} logit"]
-    if split != last:
-        details.append(f"{final:+.2f} at L{last}")
-    if step_layer != split:
-        details.append(f"largest step {steps[step_layer]:+.2f} at L{step_layer}")
-    return split, step_layer, f"{prefix} ({', '.join(details)})"
+_summarize_inflection = summarize_inflection
 
 
 def _dla_component_label(attn: float, mlp: float, direction: float, seq_label: str) -> str:
@@ -1296,16 +1246,13 @@ def _assemble_token_internals(
     if not lens_available:
         inflection_summary = lens_unavailable_reason or "Logit lens unavailable on this architecture"
     elif delta_logit_lens:
-        end = delta_logit_lens[-1]
-        inflection_layer, largest_step_layer, inflection_summary = _summarize_inflection(
-            [pt.delta_logit_diff for pt in delta_logit_lens],
-            choices_differ_at_end=(
-                (end.logit_a_token_b - end.logit_a_token_a) * (end.logit_b_token_b - end.logit_b_token_a) < 0
-            ),
+        inflection_layer, largest_step_layer, inflection_summary = summarize_inflection(
+            delta_logit_lens,
+            num_layers_a=num_layers_a,
+            num_layers_b=num_layers_b,
+            layer_count_mismatch=layer_count_mismatch,
         )
-        if largest_step_layer is not None:
-            if layer_count_mismatch:
-                inflection_summary += f" (truncated to shared L0-L{num_layers - 1}; A has {num_layers_a}L, B has {num_layers_b}L)"
+        if inflection_summary and missing_note and (largest_step_layer is not None or layer_count_mismatch):
             inflection_summary += missing_note
 
     # Residual stream shift (cosine_sim is None when hidden dimensions differ)
@@ -1364,6 +1311,7 @@ def _assemble_token_internals(
             inflection_layer=inflection_layer,
             largest_step_layer=largest_step_layer,
             inflection_summary=inflection_summary,
+            inflection_rule_version=INFLECTION_RULE_VERSION,
             residual_shift=residual_shift,
             block_dla=[],
             dla_available=False,
@@ -1453,6 +1401,7 @@ def _assemble_token_internals(
         inflection_layer=inflection_layer,
         largest_step_layer=largest_step_layer,
         inflection_summary=inflection_summary,
+        inflection_rule_version=INFLECTION_RULE_VERSION,
         residual_shift=residual_shift,
         block_dla=block_dla,
         dla_available=True,

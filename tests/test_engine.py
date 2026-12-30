@@ -44,6 +44,7 @@ from difflens.engine.hooks import clamp_token_ids, input_vocab_size
 from difflens.schemas import (
     CheckSpec,
     LayerDLAPoint,
+    LayerLensPoint,
     PromptItem,
     RunProgress,
     SamplingConfig,
@@ -1375,32 +1376,77 @@ def test_one_bad_prompt_does_not_stop_the_run(
         engine.unload()
 
 
+def _lens_points(pairs: list[tuple[float, float]]) -> list[LayerLensPoint]:
+    return [
+        LayerLensPoint(
+            layer=i,
+            logit_a_token_a=0.0,
+            logit_a_token_b=ga,
+            logit_b_token_a=0.0,
+            logit_b_token_b=gb,
+            delta_logit_diff=round(gb - ga, 4),
+        )
+        for i, (ga, gb) in enumerate(pairs)
+    ]
+
+
 def test_inflection_summary_is_true_for_the_layers_it_names() -> None:
-    # Shape of a real run: "Flat L0-L20 -> Splits at L21" was wrong, because the gap was +10.1 at L20
-    gaps = [0.0] * 13 + [1.5, 2.8, 3.5, 4.2, 5.2, 6.5, 8.0, 10.1, 15.6, 16.0, 16.5, 17.0, 18.0, 19.3, 16.0, 13.0, 11.9]
-    layer, step_layer, summary = _summarize_inflection(gaps, choices_differ_at_end=True)
-    assert (layer, step_layer) == (18, 21)
-    assert summary.startswith("Not flat L0-L17 (gap up to 5.20) -> Splits at L18 (gap +6.50 logit")
-    assert "+11.90 at L29" in summary and "largest step +5.50 at L21" in summary
+    # Real shape (t1.b.t0): both lean to B through L19, A crosses to its token at L20, biggest jump at L26
+    pairs = [(3.0, 8.0)] * 19 + [(0.17, 9.65), (-2.80, 9.29), (-1.25, 11.60), (-4.91, 10.62), (-8.12, 12.70), (-5.64, 10.25)]
+    layer, step_layer, summary = _summarize_inflection(_lens_points(pairs))
+    assert (layer, step_layer) == (20, 23)
+    assert summary == "Splits at L20 (gap +12.09 logit, +15.89 at L24, largest step +5.29 at L23)"
 
-    layer, step_layer, summary = _summarize_inflection([0.0, 0.01, 7.0], choices_differ_at_end=True)
-    assert (layer, step_layer) == (2, 2)
-    assert summary == "Flat L0-L1 -> Splits at L2 (gap +7.00 logit)"
+    # Multiple crossings: brief split at L1 re-converges at L2, permanent split starts at L3
+    crossing = _lens_points([(2.0, 5.0), (-0.7, 9.8), (0.6, 11.3), (-8.0, 12.1), (-5.5, 6.5)])
+    layer, step_layer, summary = _summarize_inflection(crossing)
+    assert (layer, step_layer) == (3, 3)
+    assert summary == "Splits at L3 (gap +20.10 logit, +12.00 at L4)"
 
-    assert _summarize_inflection([4.0, 4.2], choices_differ_at_end=True)[0] == 0
-    # An early gap with the other sign is not a part of the split
-    layer, _, summary = _summarize_inflection([3.0, -1.0, -4.0], choices_differ_at_end=True)
-    assert layer == 2 and "Flat" not in summary.replace("Not flat", "")
+    # Tiny wobble near zero (+0.04) is ignored as noise; split starts once both sides clear 0.1 logit
+    wobble = _lens_points([(-12.8, -0.16), (-12.6, 0.04), (-14.5, 0.83), (-8.0, 1.66)])
+    layer, _, summary = _summarize_inflection(wobble)
+    assert layer == 2 and summary.startswith("Splits at L2")
+
+    # Genuine split from L0
+    layer, _, summary = _summarize_inflection(_lens_points([(-2.0, 2.0), (-2.1, 2.1)]))
+    assert layer == 0 and summary.startswith("Splits from L0")
+
+    # Uncalibrated early layers with huge same-side logits do not trigger a false L0 split
+    early_giant = _lens_points([(-143.8, -5.6), (-120.0, -3.0), (-1.0, 1.6), (-1.6, 3.6)])
+    layer, _, _ = _summarize_inflection(early_giant)
+    assert layer == 2
 
 
 def test_inflection_summary_reports_no_split_when_there_is_none() -> None:
-    layer, _, summary = _summarize_inflection([0.0, 0.1, 0.3], choices_differ_at_end=False)
-    assert layer is None and "No meaningful split" in summary
-    # A small gap that changes the choice of the model is a real split
-    assert _summarize_inflection([0.0, 0.0, 0.3], choices_differ_at_end=True)[0] == 2
-    layer, _, summary = _summarize_inflection([0.0, 8.0, 0.2], choices_differ_at_end=False)
-    assert layer is None and "No lasting split" in summary
-    assert _summarize_inflection([0.0, 0.0], choices_differ_at_end=False) == (
+    # Both models favor the same token at the final layer (even with a large logit difference)
+    layer, step_layer, summary = _summarize_inflection(_lens_points([(-1.0, -1.0), (-3.5, -4.3)]))
+    assert layer is None and step_layer == 1 and "No split" in summary
+
+    # Transient mid-layer crossing that re-converges by the final layer -> no split
+    layer, _, summary = _summarize_inflection(_lens_points([(-1.0, -1.0), (-0.5, 0.6), (-0.2, -0.7)]))
+    assert layer is None and "No split" in summary
+
+    # Opposite signs at final layer, but within 0.25-logit tie noise -> no clear split
+    layer, _, summary = _summarize_inflection(_lens_points([(0.0, 0.0), (-0.05, 0.05)]))
+    assert layer is None and "No clear split" in summary
+
+    # Genuine small flip that clears 0.25-logit total gap (even if one side is narrow, e.g. +0.08)
+    layer, _, _ = _summarize_inflection(_lens_points([(-2.0, -1.0), (-2.0, 0.08)]))
+    assert layer == 1
+
+    # Different layer counts -> layers are unaligned, so no split layer is reported
+    layer, step_layer, summary = _summarize_inflection(
+        _lens_points([(-2.0, 2.0), (-3.0, 3.0)]),
+        num_layers_a=24,
+        num_layers_b=32,
+        layer_count_mismatch=True,
+    )
+    assert (layer, step_layer) == (None, None)
+    assert "No aligned split" in summary and "24" in summary and "32" in summary
+
+    # Identical logits across all layers
+    assert _summarize_inflection(_lens_points([(1.0, 1.0), (-2.0, -2.0)])) == (
         None,
         None,
         "Identical logits across all layers (Δ=0.00)",
