@@ -685,7 +685,7 @@ FL.explain = (() => {
     if (status === "cancelled") return `Cancelled · ${soFar}`;
     if (status === "completed") return "No results";
     if (done) return soFar;
-    return status === "queued" ? "Waiting to start" : "Starting";
+    return status === "queued" ? "Waiting to start" : "Running";
   }
 
   /**
