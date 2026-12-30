@@ -75,17 +75,13 @@ FL.explain = (() => {
     return parts.map((part) => (typeof part === "string" ? part : isShared(part.token) ? `"${tokenText(part.token)}"` : tokenName(part.token))).join("");
   }
 
-  /** Short names for the two models. Falls back to the full name, then to the role. */
+  /**
+   * Names for the two models, by the one rule of FL.modelName, so the picker, the sidebar and the run view agree.
+   * Falls back to the role when a model has no name.
+   */
   function names(run) {
-    const refs = [run?.model_a, run?.model_b];
-    const full = refs.map((ref) => modelName(ref?.raw));
-    // Rows of the run list have no `kind`, so read a Hugging Face name from its shape.
-    const isHub = (ref) => (ref?.kind ? ref.kind === "hf_hub" : /^[\w.-]+\/[\w.-]+$/.test(ref?.raw || "") && !/^[.~]/.test(ref.raw)) || /\/snapshots\//.test(ref?.raw || "");
-    const short = refs.map((ref, i) => (isHub(ref) ? full[i].split("/").pop() : full[i]));
-    const usable = (pair) => pair[0] && pair[1] && pair[0] !== pair[1];
-    // The same model or file on both sides keeps its name, so two such runs can be told apart.
-    const [a, b] = usable(short) ? short : usable(full) ? full : short[0] && short[1] ? short : ["Model A", "Model B"];
-    return { a, b };
+    const [a, b] = [run?.model_a, run?.model_b].map((ref) => modelName(ref?.raw));
+    return a && b ? { a, b } : { a: "Model A", b: "Model B" };
   }
 
   /** Names for sentences: those of `names`, or "Model A" and "Model B" when both sides have the same name. */
