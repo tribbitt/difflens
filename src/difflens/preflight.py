@@ -35,6 +35,10 @@ from difflens.specs import (
     fingerprint_hub_model,
     fingerprint_local_checkpoint,
     parse_model_ref,
+    safe_path_exists,
+    safe_path_is_dir,
+    safe_path_is_file,
+    safe_path_resolve,
     validate_same_host,
 )
 
@@ -364,7 +368,7 @@ def detect_local_gpus() -> list[GpuInfo]:
 
 
 def _read_json_with_error(path: Path) -> tuple[dict[str, Any] | None, str | None]:
-    if not path.is_file():
+    if not safe_path_is_file(path):
         return None, None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -689,8 +693,8 @@ def _resolve_local_base_dir(ref: ModelRef, adapter_cfg: dict[str, Any] | None) -
 
     for cand in candidates:
         p = Path(os.path.expanduser(cand))
-        if p.is_dir():
-            return p.resolve()
+        if safe_path_is_dir(p):
+            return safe_path_resolve(p)
     return None
 
 
@@ -855,7 +859,7 @@ def _inspect_local_checkpoint_detailed(
         )
 
     p = Path(os.path.expanduser(ref.path))
-    if not p.exists():
+    if not safe_path_exists(p):
         return (
             CheckpointInspectInfo(
                 ref=ref,
@@ -866,7 +870,7 @@ def _inspect_local_checkpoint_detailed(
             extras,
         )
 
-    if p.is_file():
+    if safe_path_is_file(p):
         extras.path_is_file = True
         return (
             CheckpointInspectInfo(
@@ -878,17 +882,21 @@ def _inspect_local_checkpoint_detailed(
             extras,
         )
 
-    entries = list(p.iterdir()) if p.is_dir() else [p]
+    p_is_dir = safe_path_is_dir(p)
+    try:
+        entries = list(p.iterdir()) if p_is_dir else [p]
+    except (OSError, ValueError):
+        entries = []
     entry_names = [e.name for e in entries]
-    file_entries = [e for e in entries if e.is_file()]
+    file_entries = [e for e in entries if safe_path_is_file(e)]
 
-    is_lora = p.is_dir() and (p / "adapter_config.json").is_file()
+    is_lora = p_is_dir and safe_path_is_file(p / "adapter_config.json")
     has_deepspeed = any(_DEEPSPEED_RE.search(name) for name in entry_names)
     has_fsdp = any(_FSDP_RE.search(name) for name in entry_names)
     sf_paths = sorted(e for e in file_entries if e.suffix == ".safetensors")
-    has_safetensors = bool(sf_paths) or (p.is_dir() and (p / "model.safetensors.index.json").is_file())
+    has_safetensors = bool(sf_paths) or (p_is_dir and safe_path_is_file(p / "model.safetensors.index.json"))
     has_pytorch = any(e.suffix == ".bin" for e in file_entries) or (
-        p.is_dir() and (p / "pytorch_model.bin.index.json").is_file()
+        p_is_dir and safe_path_is_file(p / "pytorch_model.bin.index.json")
     )
 
     if is_lora:
@@ -943,7 +951,7 @@ def _inspect_local_checkpoint_detailed(
         base_candidate = ref.base_model or (
             adapter_cfg.get("base_model_name_or_path") if adapter_cfg else None
         )
-        if isinstance(base_candidate, str) and "/" in base_candidate and not Path(os.path.expanduser(base_candidate)).exists():
+        if isinstance(base_candidate, str) and "/" in base_candidate and not safe_path_exists(Path(os.path.expanduser(base_candidate))):
             cfg = _try_read_hf_cached_json(base_candidate, "config.json")
 
     gen_cfg = _read_json_if_exists(p / "generation_config.json") if p.is_dir() else None
@@ -1468,7 +1476,7 @@ def run_preflight(
         if info.ref.kind == "hf_hub" and not extras.hf_hub_cached:
             first_seg = info.ref.path.split("/", 1)[0].lower()
             parent_dir = Path(info.ref.path).parent
-            parent_exists_locally = str(parent_dir) not in {"", "."} and parent_dir.is_dir()
+            parent_exists_locally = str(parent_dir) not in {"", "."} and safe_path_is_dir(parent_dir)
             if parent_exists_locally:
                 findings.append(
                     PreflightFinding(

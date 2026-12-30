@@ -1518,3 +1518,46 @@ def test_preflight_invalid_format_distinguishes_corrupt_config_missing_weights_a
         ff = [f for f in rep.findings if f.code == "CHECKPOINT_INVALID_FORMAT"]
         assert len(ff) == 1
         assert "is a file, not a checkpoint directory" in ff[0].message
+
+
+def test_preflight_handles_long_names_null_bytes_and_symlink_loops_without_500(
+    tmp_path: Path,
+) -> None:
+    """500-char paths (ENAMETOOLONG), embedded null bytes, and symlink loops report CHECKPOINT_NOT_FOUND, never crash."""
+    from fastapi.testclient import TestClient
+    from difflens.api import create_app
+
+    good = _make_hf_safetensors_ckpt(tmp_path / "good")
+    long_name = "a" * 500
+    long_path = str(tmp_path / ("x" * 500))
+    null_path = str(tmp_path / "bad\x00ckpt")
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        for bad in (long_name, long_path, null_path, str(loop_a)):
+            rep = run_preflight(str(good), bad)
+            assert rep.ok is False
+            assert rep.has_fatal is True
+            assert rep.model_b.exists is False
+            assert any(f.code == "CHECKPOINT_NOT_FOUND" and f.side == "b" for f in rep.findings), (
+                f"Expected CHECKPOINT_NOT_FOUND for {bad!r}, got {rep.findings}"
+            )
+
+        # Also verify via POST /api/preflight that 500-char names and null bytes return 200, not 500
+        from difflens.storage import RunStore
+
+        app = create_app(store=RunStore(home=tmp_path / "home"), auth_token="tok")
+        client = TestClient(app)
+        for bad in (long_name, null_path, str(loop_a)):
+            resp = client.post(
+                "/api/preflight",
+                json={"model_a": str(good), "model_b": bad},
+                headers={"X-DiffLens-Token": "tok"},
+            )
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert body["ok"] is False
+            assert any(f["code"] == "CHECKPOINT_NOT_FOUND" for f in body["findings"])

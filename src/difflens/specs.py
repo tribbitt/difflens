@@ -27,14 +27,46 @@ def validate_ssh_host(host: str) -> str:
     return h
 
 
+def safe_path_exists(path: Path) -> bool:
+    """Like `Path.exists()`, returning False on OS/path errors (ENAMETOOLONG, null byte, symlink loop)."""
+    try:
+        return path.exists()
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def safe_path_is_dir(path: Path) -> bool:
+    """Like `Path.is_dir()`, returning False on OS/path errors."""
+    try:
+        return path.is_dir()
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def safe_path_is_file(path: Path) -> bool:
+    """Like `Path.is_file()`, returning False on OS/path errors."""
+    try:
+        return path.is_file()
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def safe_path_resolve(path: Path) -> Path:
+    """Like `Path.resolve()`, returning `path` unchanged on OS/path errors (ENAMETOOLONG, null byte, symlink loop)."""
+    try:
+        return path.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return path
+
+
 def absolute_if_local_dir(path_or_id: str | None) -> str | None:
     """Make a relative local directory absolute so a stored run does not depend on the working directory."""
     if not path_or_id:
         return path_or_id
     p = Path(os.path.expanduser(path_or_id))
-    if Path(path_or_id).is_absolute() or not p.is_dir():
+    if Path(path_or_id).is_absolute() or not safe_path_is_dir(p):
         return path_or_id
-    return str(p.resolve())
+    return str(safe_path_resolve(p))
 
 
 def parse_model_ref(raw: str, base_model: str | None = None) -> ModelRef:
@@ -58,9 +90,9 @@ def parse_model_ref(raw: str, base_model: str | None = None) -> ModelRef:
 
     # Local filesystem path check BEFORE host:path so existing local dirs win
     expanded = os.path.expanduser(s)
-    if s.startswith(("/", "./", "../", "~")) or Path(expanded).exists():
-        p = Path(expanded).resolve()
-        is_lora = (p / "adapter_config.json").exists()
+    if s.startswith(("/", "./", "../", "~")) or safe_path_exists(Path(expanded)):
+        p = safe_path_resolve(Path(expanded))
+        is_lora = safe_path_is_file(p / "adapter_config.json")
         detected_base = local_base
         if is_lora and not detected_base:
             try:
@@ -141,17 +173,20 @@ def fingerprint_local_checkpoint(
     For LoRA adapters whose base model is a local directory, folds the base model's fingerprint as well.
     """
     h = hashlib.sha256()
-    if not path.exists():
+    if not safe_path_exists(path):
         h.update(f"missing:{path}".encode())
         return h.hexdigest()[:16]
 
-    resolved = path.resolve()
+    resolved = safe_path_resolve(path)
     seen = set(_seen or set())
     seen.add(resolved)
 
-    if path.is_file():
-        st = path.stat()
-        h.update(f"file:{path.name}:{st.st_size}:{int(st.st_mtime)}".encode())
+    if safe_path_is_file(path):
+        try:
+            st = path.stat()
+            h.update(f"file:{path.name}:{st.st_size}:{int(st.st_mtime)}".encode())
+        except (OSError, ValueError):
+            h.update(f"file:{path.name}".encode())
         return h.hexdigest()[:16]
 
     key_files = [
@@ -172,20 +207,30 @@ def fingerprint_local_checkpoint(
     ]
     for name in key_files:
         fp = path / name
-        if fp.is_file():
+        if safe_path_is_file(fp):
+            try:
+                st = fp.stat()
+                data = fp.read_bytes()
+            except (OSError, ValueError):
+                continue
             h.update(name.encode())
-            st = fp.stat()
             h.update(f":{st.st_size}:{st.st_mtime_ns}:".encode())
-            h.update(fp.read_bytes())
+            h.update(data)
 
     # Hash safetensors headers, mtime/size, and full-file / per-tensor stride samples so
     # modifying weights anywhere in the file invalidates the fingerprint.
-    weight_files = sorted(
-        p for p in path.iterdir()
-        if p.is_file() and p.suffix in {".safetensors", ".bin", ".pt"}
-    )
+    try:
+        weight_files = sorted(
+            p for p in path.iterdir()
+            if safe_path_is_file(p) and p.suffix in {".safetensors", ".bin", ".pt"}
+        )
+    except (OSError, ValueError):
+        weight_files = []
     for wf in weight_files:
-        st = wf.stat()
+        try:
+            st = wf.stat()
+        except (OSError, ValueError):
+            continue
         h.update(f"{wf.name}:{st.st_size}:{st.st_mtime_ns}:".encode())
         try:
             with wf.open("rb") as f:
@@ -242,7 +287,7 @@ def fingerprint_local_checkpoint(
     # For LoRA adapters, fold in the base checkpoint fingerprint when local so changing base weights
     # invalidates cached runs.
     adapter_cfg_path = path / "adapter_config.json"
-    if adapter_cfg_path.is_file():
+    if safe_path_is_file(adapter_cfg_path):
         effective_base = base_model
         if not effective_base:
             try:
@@ -253,8 +298,8 @@ def fingerprint_local_checkpoint(
         if effective_base:
             h.update(f"base_ref:{effective_base}:".encode())
             bp = Path(os.path.expanduser(str(effective_base)))
-            if bp.exists():
-                bp_res = bp.resolve()
+            if safe_path_exists(bp):
+                bp_res = safe_path_resolve(bp)
                 if bp_res not in seen:
                     h.update(f"base_fp:{fingerprint_local_checkpoint(bp_res, _seen=seen)}:".encode())
 
@@ -289,13 +334,10 @@ def parse_hub_snapshot_path(path_or_id: str | None) -> tuple[str, str] | None:
         return None
     p = Path(os.path.expanduser(raw))
     candidates = [p]
-    try:
-        if p.exists():
-            resolved = p.resolve()
-            if resolved != p:
-                candidates.append(resolved)
-    except OSError:
-        pass
+    if safe_path_exists(p):
+        resolved = safe_path_resolve(p)
+        if resolved != p:
+            candidates.append(resolved)
     for cand in candidates:
         parts = cand.parts
         if len(parts) >= 3 and parts[-2] == "snapshots" and parts[-3].startswith("models--"):
@@ -358,12 +400,9 @@ def compare_model_identities(
 
     pa = Path(os.path.expanduser(sa))
     pb = Path(os.path.expanduser(sb))
-    if pa.exists() and pb.exists():
-        try:
-            if pa.resolve() == pb.resolve():
-                return "same"
-        except OSError:
-            pass
+    if safe_path_exists(pa) and safe_path_exists(pb):
+        if safe_path_resolve(pa) == safe_path_resolve(pb):
+            return "same"
 
     if hub_a is not None and hub_b is not None and hub_a[0].lower() == hub_b[0].lower():
         if hub_a[1] is not None and hub_b[1] is not None and hub_a[1] != hub_b[1]:
