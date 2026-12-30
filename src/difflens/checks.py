@@ -27,6 +27,7 @@ from difflens.storage import _atomic_write_text
 _THINK_RE = re.compile(r"<think>(.*?)(?:</think>|$)", re.DOTALL | re.IGNORECASE)
 _CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
 _TOOL_RE = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.DOTALL | re.IGNORECASE)
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$", re.MULTILINE)
 
 INFLECTION_RULE_VERSION = 2
 _MIN_SPLIT_TOTAL_GAP = 0.25
@@ -208,31 +209,80 @@ def normalize_bundle_inflection(bundle: RunBundle) -> RunBundle:
 
 
 def detect_loop(text: str, min_phrase_chars: int = 24, min_repeats: int = 4) -> bool:
-    """Detect degenerate repetitive generation loops (e.g., repeated lines/phrases at the tail)."""
-    if len(text) < min_phrase_chars * min_repeats:
+    """Detect degenerate repetitive generation loops (long suffix, repeated lines, or short-answer phrase loops)."""
+    if not text:
         return False
 
-    # Check tail window for exact repeated substring
     tail = text[-min(len(text), 1200):]
     n = len(tail)
-    for period in range(min_phrase_chars, min(220, n // min_repeats) + 1):
-        unit = tail[n - period:]
-        if not unit.strip():
-            continue
-        repeats = 1
-        pos = n - 2 * period
-        while pos >= 0 and tail[pos : pos + period] == unit:
-            repeats += 1
-            pos -= period
-        if repeats >= min_repeats:
-            return True
 
-    # Also check repeated non-empty lines at the tail
+    # 1. Exact character-level repeated suffix at the tail
+    if n >= min_phrase_chars * min_repeats:
+        for period in range(min_phrase_chars, min(220, n // min_repeats) + 1):
+            unit = tail[n - period:]
+            if not unit.strip():
+                continue
+            repeats = 1
+            pos = n - 2 * period
+            while pos >= 0 and tail[pos : pos + period] == unit:
+                repeats += 1
+                pos -= period
+            if repeats >= min_repeats:
+                return True
+
+    # 2. Repeated identical non-empty lines at the tail (excluding markdown table rows)
+    has_md_table = bool(_MD_TABLE_SEP_RE.search(tail))
     lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
     if len(lines) >= 6:
         last = lines[-1]
-        if len(last) >= 8 and sum(1 for ln in lines[-6:] if ln == last) >= 5:
+        if (
+            len(last) >= 8
+            and sum(ch.isalpha() for ch in last) >= 2
+            and not (has_md_table and "|" in last)
+            and sum(1 for ln in lines[-6:] if ln == last) >= 5
+        ):
             return True
+
+    # 3. Word-level tail loop for short answers / mid-phrase max_tokens truncations
+    words = re.findall(r"\S+", tail)
+    n_words = len(words)
+    if n_words < 10:
+        return False
+
+    max_size = min(16, n_words // 3)
+    for size in range(1, max_size + 1):
+        run = 0
+        while run + size < n_words and words[n_words - 1 - run] == words[n_words - 1 - run - size]:
+            run += 1
+        covered = run + size
+        if run == 0:
+            continue
+        # Require strong consecutive repetition so emphasis ("no no no") and 2-3x poetic refrains never fire:
+        # - 1 word: >= 10 consecutive repeats
+        # - 2-3 words: >= 12 words (>= 6 or >= 4 repeats)
+        # - 4+ words: >= 4 repeats, or >= 3 repeats covering at least half the tail (e.g. short max_tokens loop)
+        if size == 1:
+            if covered < 10:
+                continue
+        elif size in (2, 3):
+            if covered < 12:
+                continue
+        else:
+            if covered < 3 * size:
+                continue
+            if covered < 4 * size and covered < n_words * 0.5:
+                continue
+
+        unit = " ".join(words[n_words - covered : n_words - covered + size])
+        # Ignore purely numeric/symbolic repeats (zero matrices, table borders, nested braces)
+        if sum(ch.isalpha() for ch in unit) < 2:
+            continue
+        if has_md_table and "|" in unit:
+            continue
+        covered_chars = sum(len(w) for w in words[n_words - covered :]) + (covered - 1)
+        if covered_chars < 40:
+            continue
+        return True
 
     return False
 

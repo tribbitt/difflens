@@ -1379,3 +1379,73 @@ def test_jsonl_parse_errors_report_filename_and_line_number(tmp_path: Path) -> N
     bad_json.write_text('[\n  {"id": "p1"}\n  bad\n]', encoding="utf-8")
     with pytest.raises(ValueError, match=r"bad_suite\.json.*line 3"):
         load_suite(bad_json)
+
+
+def test_detect_loop_catches_short_phrase_loops_without_false_positives() -> None:
+    """Short/mid-phrase loops (like Mamba's 85-char loop) are caught while lists, tables, code, poems, and emphasis pass."""
+    from difflens.checks import detect_loop
+
+    # True loops (including real Mamba 85-char mid-phrase max_tokens truncation)
+    assert detect_loop(" to the right of the right to the right of the right to the right of the right to the") is True
+    assert detect_loop(
+        "The answer is to go back to the house to go back to the house to go back to the house to go"
+    ) is True
+    assert detect_loop("Paris Paris Paris Paris Paris Paris Paris Paris Paris Paris") is True
+    assert detect_loop("I think I think I think I think I think I think") is True
+    assert detect_loop("in the box in the box in the box in the box") is True
+    assert detect_loop(
+        "Here is a normal introduction explaining the problem clearly. " + "then we do this step " * 4
+    ) is True
+    assert detect_loop("- Do the same thing\n" * 5) is True
+
+    # False-positive guards: short emphasis
+    assert detect_loop("no no no") is False
+    assert detect_loop("No, no, no, no!") is False
+    assert detect_loop("ha ha ha ha ha") is False
+    assert detect_loop("Wait wait wait, let me check that again.") is False
+
+    # False-positive guards: lists
+    assert detect_loop("Shopping list:\n- Apples\n- Bananas\n- Oranges\n- Grapes\n- Pears") is False
+    assert detect_loop("Steps:\n1. Open the file\n2. Edit the config\n3. Save\n4. Run tests") is False
+    assert detect_loop("- Step 1: pass\n- Step 2: pass\n- Step 3: pass\n- Step 4: pass\n- Step 5: pass") is False
+
+    # False-positive guards: tables (numeric and repeated labels)
+    assert detect_loop(
+        "| A | B | C |\n| --- | --- | --- |\n| 0 | 0 | 0 |\n| 0 | 0 | 0 |\n| 0 | 0 | 0 |\n| 0 | 0 | 0 |\n| 0 | 0 | 0 |"
+    ) is False
+    assert detect_loop(
+        "| Test | Result |\n| --- | --- |\n| a | yes |\n| b | yes |\n| c | yes |\n| d | yes |"
+    ) is False
+    assert detect_loop(
+        "| A | B |\n| --- | --- |\n| yes | yes |\n| yes | yes |\n| yes | yes |\n| yes | yes |\n| yes | yes |\n| yes | yes |"
+    ) is False
+
+    # False-positive guards: code
+    assert detect_loop(
+        "matrix = [\n  [0, 0, 0, 0, 0, 0],\n  [0, 0, 0, 0, 0, 0],\n  [0, 0, 0, 0, 0, 0],\n]"
+    ) is False
+    assert detect_loop(
+        "function f() {\n  if (a) {\n    if (b) {\n      if (c) {\n        return 1;\n      }\n    }\n  }\n}"
+    ) is False
+    assert detect_loop(
+        "def f\n  if a\n    if b\n      if c\n        x\n      end\n    end\n  end\nend"
+    ) is False
+    assert detect_loop("self.a = a\nself.b = b\nself.c = c\nself.d = d\nself.e = e\nself.f = f") is False
+
+    # False-positive guards: poems and refrains
+    assert detect_loop(
+        "The woods are lovely, dark and deep,\n"
+        "But I have promises to keep,\n"
+        "And miles to go before I sleep,\n"
+        "And miles to go before I sleep."
+    ) is False
+    assert detect_loop(
+        "Under the autumn sky we walked along the quiet river bank until dusk fell over the hills.\n"
+        "Still the river flows on,\n"
+        "Still the river flows on,\n"
+        "Still the river flows on,"
+    ) is False
+    assert detect_loop(
+        "Row, row, row your boat, gently down the stream. Merrily, merrily, merrily, merrily, life is but a dream."
+    ) is False
+    assert detect_loop("Let it snow, let it snow, let it snow!") is False
