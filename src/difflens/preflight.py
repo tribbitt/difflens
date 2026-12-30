@@ -106,6 +106,9 @@ class _LocalInspectExtras:
     hf_hub_cached: bool = False
     lora_bias: str | None = None
     adapter_base_revision: str | None = None
+    path_is_file: bool = False
+    has_valid_config: bool = False
+    config_errors: list[tuple[str, str]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -360,14 +363,23 @@ def detect_local_gpus() -> list[GpuInfo]:
 # ---------------------------------------------------------------------------
 
 
-def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
+def _read_json_with_error(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not path.is_file():
-        return None
+        return None, None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
+    except json.JSONDecodeError as exc:
+        return None, f"invalid JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}"
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, str(exc)
+    if not isinstance(data, dict):
+        return None, "expected a JSON object"
+    return data, None
+
+
+def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
+    data, _ = _read_json_with_error(path)
+    return data
 
 
 def _try_read_hf_cached_json(
@@ -854,6 +866,18 @@ def _inspect_local_checkpoint_detailed(
             extras,
         )
 
+    if p.is_file():
+        extras.path_is_file = True
+        return (
+            CheckpointInspectInfo(
+                ref=ref,
+                exists=True,
+                format="unknown",
+                fingerprint=fingerprint_local_checkpoint(p),
+            ),
+            extras,
+        )
+
     entries = list(p.iterdir()) if p.is_dir() else [p]
     entry_names = [e.name for e in entries]
     file_entries = [e for e in entries if e.is_file()]
@@ -899,10 +923,20 @@ def _inspect_local_checkpoint_detailed(
                     if not (p / shard_name).is_file():
                         extras.missing_shards.append(shard_name)
 
-    adapter_cfg = _read_json_if_exists(p / "adapter_config.json") if is_lora else None
+    adapter_cfg: dict[str, Any] | None = None
+    if is_lora:
+        adapter_cfg, adapter_err = _read_json_with_error(p / "adapter_config.json")
+        if adapter_err is not None:
+            extras.config_errors.append(("adapter_config.json", adapter_err))
     local_base_dir = _resolve_local_base_dir(ref, adapter_cfg) if is_lora else None
 
-    cfg = _read_json_if_exists(p / "config.json") if p.is_dir() else None
+    cfg: dict[str, Any] | None = None
+    if p.is_dir():
+        cfg, cfg_err = _read_json_with_error(p / "config.json")
+        if cfg_err is not None:
+            extras.config_errors.append(("config.json", cfg_err))
+        elif cfg is not None:
+            extras.has_valid_config = True
     if cfg is None and local_base_dir is not None:
         cfg = _read_json_if_exists(local_base_dir / "config.json")
     if cfg is None and is_lora:
@@ -1378,20 +1412,56 @@ def run_preflight(
                     fix_hint="Run `zero_to_fp32.py` to merge DeepSpeed shards into a standard HF checkpoint.",
                 )
             )
+        if extras.config_errors:
+            for cfg_name, cfg_reason in extras.config_errors:
+                cfg_path = Path(info.ref.path) / cfg_name
+                hint = (
+                    "Fix or regenerate adapter_config.json so it contains valid PEFT adapter configuration JSON."
+                    if cfg_name == "adapter_config.json"
+                    else "Fix or regenerate config.json so it contains valid HuggingFace model configuration JSON."
+                )
+                findings.append(
+                    PreflightFinding(
+                        severity="fatal",
+                        code="CHECKPOINT_INVALID_FORMAT",
+                        message=f"{label} {cfg_name} cannot be read ({cfg_path}): {cfg_reason}.",
+                        side=side,
+                        fix_hint=hint,
+                        details={"file": cfg_name, "reason": cfg_reason},
+                    )
+                )
         elif info.format == "unknown":
+            if extras.path_is_file:
+                msg = f"{label} path '{info.ref.path}' is a file, not a checkpoint directory."
+                hint = (
+                    "Pass a checkpoint directory containing config.json and model weights "
+                    "(or adapter_config.json for a LoRA adapter)."
+                )
+            elif extras.has_valid_config:
+                msg = (
+                    f"{label} directory ({info.ref.path}) has a valid config.json "
+                    "but no model weight files (.safetensors or .bin)."
+                )
+                hint = (
+                    "Ensure the checkpoint weights were saved or downloaded into this directory, "
+                    "or pass a LoRA adapter directory."
+                )
+            else:
+                msg = (
+                    f"{label} path exists ({info.ref.path}) but does not contain a recognized "
+                    "checkpoint format (no config.json, adapter_config.json, or weight files)."
+                )
+                hint = (
+                    "Point to a valid HuggingFace checkpoint directory containing config.json "
+                    "and model weights (or adapter_config.json for a LoRA adapter)."
+                )
             findings.append(
                 PreflightFinding(
                     severity="fatal",
                     code="CHECKPOINT_INVALID_FORMAT",
-                    message=(
-                        f"{label} path exists ({info.ref.path}) but does not contain a recognized "
-                        "checkpoint format (no config.json, adapter_config.json, or weight files)."
-                    ),
+                    message=msg,
                     side=side,
-                    fix_hint=(
-                        "Point to a valid HuggingFace checkpoint directory containing config.json "
-                        "and model weights (or adapter_config.json for a LoRA adapter)."
-                    ),
+                    fix_hint=hint,
                 )
             )
 

@@ -1449,3 +1449,72 @@ def test_detect_loop_catches_short_phrase_loops_without_false_positives() -> Non
         "Row, row, row your boat, gently down the stream. Merrily, merrily, merrily, merrily, life is but a dream."
     ) is False
     assert detect_loop("Let it snow, let it snow, let it snow!") is False
+
+
+def test_preflight_invalid_format_distinguishes_corrupt_config_missing_weights_and_files(
+    tmp_path: Path,
+) -> None:
+    """CHECKPOINT_INVALID_FORMAT must accurately distinguish corrupt JSON, config-without-weights, and file paths."""
+    good = _make_hf_safetensors_ckpt(tmp_path / "good")
+
+    # 1. Folder with corrupt config.json (no weights) -> must report unreadable config.json with reason
+    bad_cfg_only = tmp_path / "bad_cfg_only"
+    bad_cfg_only.mkdir()
+    (bad_cfg_only / "config.json").write_text("{not valid json", encoding="utf-8")
+
+    # 2. Folder with corrupt config.json AND weight files -> must still catch unreadable config.json
+    bad_cfg_with_weights = _make_hf_safetensors_ckpt(tmp_path / "bad_cfg_with_weights")
+    (bad_cfg_with_weights / "config.json").write_text('{"model_type": }', encoding="utf-8")
+
+    # 3. Folder with corrupt adapter_config.json -> must report unreadable adapter_config.json with reason
+    bad_adapter = tmp_path / "bad_adapter"
+    bad_adapter.mkdir()
+    (bad_adapter / "adapter_config.json").write_text("not json", encoding="utf-8")
+
+    # 4. Folder with valid config.json and NO weights -> must say config.json is valid but weights are missing
+    cfg_no_weights = tmp_path / "cfg_no_weights"
+    cfg_no_weights.mkdir()
+    _write_json(cfg_no_weights / "config.json", {"model_type": "llama", "num_hidden_layers": 2, "hidden_size": 64})
+
+    # 5. Path that is a file (both plain file and a safetensors file) -> must say it is a file, not a directory
+    plain_file = tmp_path / "notes.txt"
+    plain_file.write_text("hello", encoding="utf-8")
+    sf_file = good / "model.safetensors"
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        r1 = run_preflight(str(good), str(bad_cfg_only))
+        r2 = run_preflight(str(good), str(bad_cfg_with_weights))
+        r3 = run_preflight(str(good), str(bad_adapter))
+        r4 = run_preflight(str(good), str(cfg_no_weights))
+        r5 = run_preflight(str(good), str(plain_file))
+        r6 = run_preflight(str(good), str(sf_file))
+
+    for rep in (r1, r2, r3, r4, r5, r6):
+        assert rep.ok is False
+        assert rep.has_fatal is True
+
+    f1 = [f for f in r1.findings if f.code == "CHECKPOINT_INVALID_FORMAT"]
+    assert len(f1) == 1
+    assert "config.json cannot be read" in f1[0].message
+    assert "invalid JSON" in f1[0].message
+    assert "no config.json" not in f1[0].message
+
+    f2 = [f for f in r2.findings if f.code == "CHECKPOINT_INVALID_FORMAT"]
+    assert len(f2) == 1
+    assert "config.json cannot be read" in f2[0].message
+    assert "invalid JSON" in f2[0].message
+
+    f3 = [f for f in r3.findings if f.code == "CHECKPOINT_INVALID_FORMAT"]
+    assert len(f3) == 1
+    assert "adapter_config.json cannot be read" in f3[0].message
+    assert "invalid JSON" in f3[0].message
+
+    f4 = [f for f in r4.findings if f.code == "CHECKPOINT_INVALID_FORMAT"]
+    assert len(f4) == 1
+    assert "valid config.json" in f4[0].message and "no model weight files" in f4[0].message
+    assert "no config.json" not in f4[0].message
+
+    for rep in (r5, r6):
+        ff = [f for f in rep.findings if f.code == "CHECKPOINT_INVALID_FORMAT"]
+        assert len(ff) == 1
+        assert "is a file, not a checkpoint directory" in ff[0].message
