@@ -137,6 +137,13 @@ html, body, .app { height: 100%; overflow: hidden; }
   .export { width: var(--h-control); padding: 0; }
   .search { justify-content: center; width: var(--h-control); padding: 0; }
 }
+/* The names of two models often differ only at the end. So each one gets a line of its own, and not a half of one. */
+@container topbar (max-width: 500px) {
+  .pair-arrow, .pair.is-button > .icon { display: none; }
+  .pair, .pair.is-button { flex-direction: column; align-items: stretch; justify-content: center; gap: 0; height: 32px; }
+  .pair-model { height: 15px; font-size: var(--fs-small); line-height: 15px; }
+  .pair-model .side { width: 13px; height: 13px; border-radius: 3px; }
+}
 
 /* ---- dialogs */
 

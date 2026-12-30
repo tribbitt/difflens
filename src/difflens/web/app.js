@@ -32,6 +32,7 @@
 
   const sizes = new WeakMap(); // an answer of the server to its size in bytes
 
+  /** Resolves to the answer of the server. An error of the server has its HTTP code in `status`. */
   async function api(path, { method = "GET", body, signal } = {}) {
     const headers = {};
     if (token) headers["X-DiffLens-Token"] = token;
@@ -48,10 +49,10 @@
     const payload = isJson ? await res.json() : await res.text();
     if (res.status === 401) {
       setSession("locked");
-      throw new Error("This page needs a session token.");
+      throw Object.assign(new Error("This page needs a session token."), { status: res.status });
     }
     setSession("ok");
-    if (!res.ok) throw new Error(errorText(payload, res.status));
+    if (!res.ok) throw Object.assign(new Error(errorText(payload, res.status)), { status: res.status });
     if (isJson && payload) sizes.set(payload, Number(res.headers.get("content-length")) || 0);
     return payload;
   }
