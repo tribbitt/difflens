@@ -13,18 +13,20 @@ FL.Launcher = class Launcher {
     overrefusal: "Safe questions", extraction: "Extracting data", reasoning: "Reasoning", tool_format: "Tool calls",
     code_debug: "Debugging", conciseness: "Short answers", planning: "Planning",
   };
-  static MAX_PICKS = 4; // chips in one card. The menu in the input has all recent models.
   static MAX_PAIRS = 2; // more would cut the names
 
-  constructor(root, dialog, app) {
+  constructor(root, _dialog, app) { // app.js still passes the old folder dialog
     this.root = root;
     this.app = app;
-    this.dialog = dialog;
     this.mode = "checkpoints";
     this.hosts = [{ host: "local", kind: "local", gpus: [] }];
     this.localName = "This computer";
     this.gpus = [];
-    this.recent = [];
+    this.models = []; // from /api/models/recent
+    this.known = new Map(); // what this machine knows about each model, by its text
+    this.asked = new Map(); // the requests for `known` that still run
+    this.machine = "local"; // where the models are, or null when they are on two machines
+    this.machineNote = null; // { text, isBad } about a remote machine
     this.runs = [];
     this.fromRun = null; // the run whose prompts the next run repeats
     this.checked = null; // { key, report } of the last finished setup check
@@ -47,13 +49,12 @@ FL.Launcher = class Launcher {
     const path = (name, label, placeholder, cls = "") => (el[name] = h("input", {
       class: `input mono ${cls}`, placeholder, "aria-label": label, spellcheck: "false", autocomplete: "off", autocapitalize: "off",
     }));
-    const number = (name, label, placeholder, props) => h("label", { class: "field" }, h("span", { class: "field-label" }, label),
-      el[name] = h("input", { class: "input", type: "number", placeholder, ...props }));
+    const number = (name, label, placeholder, props, note) => h("label", { class: "field" }, h("span", { class: "field-label" }, label),
+      el[name] = h("input", { class: "input", type: "number", placeholder, ...props }), note && h("span", { class: "hint" }, note));
     const toggle = (name, label, note) => h("label", { class: "switch" }, el[name] = h("input", { type: "checkbox", role: "switch" }),
       h("span", null, label, h("span", { class: "hint option-note" }, note)));
     /** An input with its buttons inside, at the end. */
     const box = (input, ...tools) => h("div", { class: "box" }, input, h("div", { class: "box-tools" }, tools));
-    const tool = (name, title, onclick) => h("button", { type: "button", class: "btn btn-icon", title, "aria-label": title, onclick }, icon(name));
     /** One side of a comparison: its name, its input, and a line under it. */
     const side = (letter, title, role, ...rest) => h("section", { class: "model", "aria-label": title },
       h("h2", null, h("span", { class: `side is-${letter}`, "aria-hidden": "true" }, letter.toUpperCase()), title, h("span", { class: "tag" }, role)), rest);
@@ -63,20 +64,17 @@ FL.Launcher = class Launcher {
       h("div", null, h("h1", { class: "launch-title" }, title), typeof note === "string" ? h("p", { class: "guide-note" }, note) : note), h("div", { class: "spacer" }), rest);
 
     // Models
-    el.host = select({ label: "Run on", options: [["local", this.localName]], value: "local", cls: "is-quiet", onChange: () => this.changeHost() });
-    el.hostText = h("span", null, this.localName);
-    el.hostNote = h("p", { class: "hint host-note", hidden: true });
+    el.machine = h("p", { class: "hint run-on" });
+    const source = {
+      models: () => this.models, hosts: () => this.hosts, hostName: (host) => this.hostName(host), api: this.app.api, reload: () => this.loadModels(),
+      takenBy: (ref, picker) => [["modelA", "a"], ["modelB", "b"]].find(([name]) => el[name] !== picker && el[name].value === ref)?.[1],
+    };
     const model = (name, letter, role) => {
       const title = `Model ${letter.toUpperCase()}`;
-      const input = path(name, title, "Folder, org/model, or host:path", "is-large");
-      const field = box(input);
-      const recent = tool("updown", `Recent models for ${title}`);
-      const menu = el[`${name}Recent`] = FL.controls.menu(recent, { label: `Recent models for ${title}`, anchor: field, items: () => this.recentItems(name) });
-      menu.hidden = true; // until there are recent models
-      field.lastChild.append(menu, tool("folder", `Choose a folder for ${title}`, () => this.browse(name)));
-      input.addEventListener("keydown", (ev) => { if (ev.key === "ArrowDown" && !menu.hidden) { ev.preventDefault(); recent.click(); } });
-      return side(letter, title, role, field, el[`${name}Info`] = h("div", { class: "model-info" }));
+      el[name] = new FL.ModelPicker({ label: title, source, onPick: (ref) => this.pick(name, ref), onEnter: () => this.next() });
+      return side(letter, title, role, el[name].el);
     };
+    el.base = new FL.ModelPicker({ label: "Base model of the adapter", source, placeholder: "From the adapter", hint: "Choose one only if it was not found", isOptional: true, onPick: (ref) => this.setModel("base", ref) });
     el.pairs = h("div", { class: "pairs", role: "group", "aria-label": "Recent pairs", hidden: true });
     el.pairNote = h("div", { class: "pair-note" });
 
@@ -108,16 +106,14 @@ FL.Launcher = class Launcher {
       h("div", { class: "advanced-body" },
         h("div", { class: "number-fields" },
           h("div", { class: "field" }, h("span", { class: "field-label" }, "Number format"), el.dtype),
-          h("div", { class: "field" }, h("span", { class: "field-label" }, "GPU"), el.gpu),
-          number("maxTokens", "Max tokens per answer", "256", { min: 1, max: 32768, step: 1 })),
-        h("p", { class: "hint" }, "Longer answers are cut off."),
+          el.gpuField = h("div", { class: "field", hidden: true }, h("span", { class: "field-label" }, "GPU"), el.gpu),
+          number("maxTokens", "Max tokens per answer", "256", { min: 1, max: 32768, step: 1 }, "Longer answers are cut off.")),
         h("div", { class: "field" }, h("span", { class: "field-label" }, "Sampling"), h("div", null, el.sampling), el.samplingNote, el.sampledFields),
         h("div", { class: "switches" },
           toggle("sequential", "Load one model at a time", "Uses less memory, but is slower. Same results."),
           toggle("force", "Ignore saved results", "Run again even if this comparison is saved."),
           toggle("trustRemoteCode", "Trust remote code", "Runs Python code from the model. Only for models you trust.")),
-        h("div", { class: "field" }, h("span", { class: "field-label" }, "Base model of the adapter", FL.helpButton("adapter")),
-          box(path("base", "Base model", "Only if the base was not found"), tool("folder", "Choose a folder for the base model", () => this.browse("base"))))));
+        el.baseField = h("div", { class: "field", hidden: true }, h("span", { class: "field-label" }, "Base model of the adapter", FL.helpButton("adapter")), el.base.el)));
 
     // Setup check
     el.checkHead = h("div", { class: "setup-head" });
@@ -128,10 +124,8 @@ FL.Launcher = class Launcher {
       h("div", { class: "setup-foot" }, el.launchNote, el.launch));
 
     el.checkpoints = h("form", { class: "launch-form", novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.launch(); } },
-      head("Compare two models", "Model A is your baseline. Model B is the change you want to test.",
-        h("div", { class: "run-on" }, h("span", { class: "hint" }, "Run on"), el.hostText, el.host)),
+      head("Compare two models", "Model A is your baseline. Model B is the change you want to test.", el.machine),
       h("div", { class: "launch-main" },
-        el.hostNote,
         el.pairs,
         pair(model("modelA", "a", "Baseline"), model("modelB", "b", "Candidate"), "Swap Model A and Model B", () => this.swap()),
         el.pairNote,
@@ -174,7 +168,6 @@ FL.Launcher = class Launcher {
 
     FL.fill(this.root, el.checkpoints, el.results);
     this.bind();
-    this.renderHost();
     this.renderSuite();
     this.changed();
     this.renderResults();
@@ -182,20 +175,6 @@ FL.Launcher = class Launcher {
 
   bind() {
     const { el } = this;
-    /** Go to the empty model, or start. `launch` waits for the setup check and stops if it finds a problem. */
-    const enter = (name) => {
-      this.changed();
-      const other = el[{ modelA: "modelB", modelB: "modelA" }[name]];
-      if (!other) return;
-      if (other.value.trim()) this.launch(); else other.focus();
-    };
-    for (const name of ["modelA", "modelB", "base"]) {
-      // The setup check can connect to a host over SSH, so it starts on commit (blur, Enter, pick) and not on each key.
-      el[name].addEventListener("input", () => this.changed({ check: false }));
-      el[name].addEventListener("change", () => this.changed());
-      el[name].addEventListener("paste", () => setTimeout(() => this.changed()));
-      el[name].addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); enter(name); } });
-    }
     el.sequential.addEventListener("change", () => this.changed());
     for (const name of ["maxTokens", "samples", "temperature", "topP", "seed", "force", "trustRemoteCode"]) el[name].addEventListener("input", () => { this.launchError = null; this.renderAdvanced(); this.renderLaunch(); });
     el.suite.addEventListener("input", () => { this.launchError = null; this.renderLaunch(); });
@@ -233,45 +212,34 @@ FL.Launcher = class Launcher {
   setHosts(hosts, localName) {
     this.hosts = hosts;
     this.localName = localName;
-    this.el.host.setOptions(hosts.map((x) => [x.host, this.hostName(x.host)]));
-    if (this.el.host.value === "local") this.setGpus(hosts.find((x) => x.host === "local")?.gpus || []);
-    this.renderHost();
+    if (this.machine === "local") this.setGpus(hosts.find((x) => x.host === "local")?.gpus || []);
+    for (const name of ["modelA", "modelB", "base"]) this.el[name].refresh();
     this.changed();
   }
 
   hostName(host) { return host === "local" ? this.localName : host; }
-
-  renderHost() {
-    const isAlone = this.hosts.length < 2;
-    this.el.hostText.textContent = this.localName;
-    this.el.hostText.hidden = !isAlone;
-    this.el.host.hidden = isAlone;
-  }
 
   setGpus(gpus) {
     this.gpus = gpus;
     this.el.gpu.setOptions([["", "Automatic"], ...gpus.map((g) => [g.index, `${g.index}: ${g.name}`, `${FL.num(g.free_vram_gb, 1)} of ${FL.num(g.total_vram_gb, 1)} GB free`])]);
   }
 
-  changeHost() {
-    if (this.el.host.value === "local") {
-      this.doctorTurn++;
-      this.el.hostNote.hidden = true;
-      this.setGpus(this.hosts.find((x) => x.host === "local")?.gpus || []);
-    } else {
-      this.checkHost();
-    }
-    this.changed();
+  /** The run goes to the machine that has the model files. A Hugging Face name works on any machine. */
+  findMachine() {
+    const [a, b] = ["modelA", "modelB"].map((name) => FL.models.hostOf(this.el[name].value));
+    const next = a && b && a !== b ? null : a || b || "local";
+    if (next === this.machine) return;
+    this.machine = next;
+    this.doctorTurn++;
+    this.machineNote = null;
+    this.setGpus((next === "local" && this.hosts.find((x) => x.host === "local")?.gpus) || []);
+    if (next && next !== "local") this.checkHost(next);
   }
 
   /** Check a remote machine, and say in one line if it is ready. */
-  async checkHost() {
-    const { el } = this;
-    const host = el.host.value;
-    const turn = ++this.doctorTurn;
-    const say = (text, cls = "") => { el.hostNote.className = `hint host-note ${cls}`; el.hostNote.textContent = text; el.hostNote.hidden = false; };
-    this.setGpus([]);
-    say(`Connecting to ${host}`);
+  async checkHost(host) {
+    const turn = this.doctorTurn;
+    this.machineNote = { text: "Connecting" };
     let report;
     try {
       report = await this.app.api(`/api/hosts/${encodeURIComponent(host)}/doctor`);
@@ -280,29 +248,33 @@ FL.Launcher = class Launcher {
     }
     if (turn !== this.doctorTurn) return;
     this.setGpus(report.gpus || []);
-    if (!report.ok) { say(report.error || `${host} is not ready`, "is-warn"); return; }
     const gpu = report.gpus?.length ? FL.plural(report.gpus.length, "GPU") : "no GPU, so it runs on the CPU";
-    say(`${host} is ready: ${[gpu, report.packages?.torch && `torch ${report.packages.torch}`, FL.isNum(report.free_disk_gb) && `${Math.round(report.free_disk_gb)} GB of disk free`].filter(Boolean).join(", ")}.`);
+    this.machineNote = report.ok
+      ? { text: ["Ready", gpu, report.packages?.torch && `torch ${report.packages.torch}`, FL.isNum(report.free_disk_gb) && `${Math.round(report.free_disk_gb)} GB of disk free`].filter(Boolean).join(", ") }
+      : { text: report.error || "Not ready", isBad: true };
+    this.renderMachine();
+    this.renderAdvanced();
   }
 
-  /** A path typed for a remote host gets the `host:` prefix. Hugging Face names and explicit hosts stay as typed. */
-  resolve(value) {
-    const text = value.trim();
-    const host = this.el.host.value;
-    return host !== "local" && /^(~|\/|\.\.?\/)/.test(text) ? `${host}:${text}` : text;
+  renderMachine() {
+    const { h } = FL;
+    const { machine, machineNote: note } = this;
+    // Without SSH machines there is no question, and the sidebar has the name of this one.
+    this.el.machine.hidden = machine === null || (machine === "local" && this.hosts.length < 2);
+    FL.fill(this.el.machine, "Runs on ", h("b", null, this.hostName(machine)), note && h("span", { class: note.isBad ? "is-warn" : "" }, ` · ${note.text}`));
   }
 
   // ---------------------------------------------------------------- models
 
   /**
-   * The model of a run, as text for an input. A run that started in a terminal can have a relative path. That means
+   * The model of a run, as text for a picker. A run that started in a terminal can have a relative path. That means
    * another folder here, or a Hugging Face name, so use the full path that the run saved.
    */
   static inputOf(model) { return model.kind === "local" && !/^[~/]/.test(model.raw) ? model.path : model.raw; }
 
   /** The same for a name from the run list, which has no full paths. The run itself has them. */
   async fullRef(ref) {
-    const row = /^[~/]|^[\w.@-]{2,}:/.test(ref) ? null : this.runs.find((r) => r.model_a === ref || r.model_b === ref);
+    const row = FL.models.parsePath(ref) ? null : this.runs.find((r) => r.model_a === ref || r.model_b === ref);
     if (!row) return ref;
     try {
       const run = await this.app.api(`/api/runs/${encodeURIComponent(row.run_id)}`);
@@ -312,9 +284,52 @@ FL.Launcher = class Launcher {
     }
   }
 
-  setModel(name, value) {
-    this.el[name].value = value;
+  setModel(name, ref) {
+    this.el[name].value = ref;
     this.changed();
+  }
+
+  /** Get what this machine knows about a model, from the list or from the server. */
+  learn(ref) {
+    if (!ref || this.known.has(ref)) return this.known.get(ref);
+    const ask = async () => {
+      let model = null;
+      try {
+        model = await this.app.api(`/api/models/describe?ref=${encodeURIComponent(ref)}`);
+      } catch { /* the setup check says what is wrong */ }
+      this.asked.delete(ref);
+      this.known.set(ref, model);
+      this.renderModels();
+      this.renderAdvanced();
+      return model;
+    };
+    if (!this.asked.has(ref)) this.asked.set(ref, ask());
+    return this.asked.get(ref);
+  }
+
+  /** Forget the models that were not complete, because a download or a training run can finish them. */
+  forget() { for (const [ref, model] of this.known) if (model?.state !== "ready") this.known.delete(ref); }
+
+  /** A choice in a picker. The focus then goes to what is left to do. */
+  async pick(name, chosen) {
+    const { el } = this;
+    const other = el[name === "modelA" ? "modelB" : "modelA"];
+    let ref = await this.fullRef(chosen);
+    this.forget();
+    const cached = this.known.get(ref);
+    // Another machine does not have this cache folder, but it can get the same revision from Hugging Face.
+    if (cached?.repo && cached.kind === "local" && ![null, "local"].includes(FL.models.hostOf(other.value))) ref = `${cached.repo}@${cached.path.split("/").pop()}`;
+    this.setModel(name, ref);
+    const model = await this.learn(ref);
+    // An adapter is almost always compared with the model it was trained on.
+    if (name === "modelB" && model?.is_lora && model.base && !el.modelA.value) this.setModel("modelA", model.base);
+    if (el[name].value === ref && el[name].el.contains(document.activeElement)) this.next({ canStart: false });
+  }
+
+  /** Go to the empty model, or start. `launch` waits for the setup check and stops if it finds a problem. */
+  next({ canStart = true } = {}) {
+    const empty = [this.el.modelA, this.el.modelB].find((picker) => !picker.value);
+    if (empty) empty.open(); else if (canStart) this.launch(); else this.el.launch.focus();
   }
 
   swap(a = "modelA", b = "modelB") {
@@ -323,25 +338,21 @@ FL.Launcher = class Launcher {
     if (a === "modelA") this.changed(); else this.renderResults();
   }
 
-  /** What makes a model the same one. A Hugging Face model can be a cache path or a name. Two folders can share a name. */
-  idOf(ref) {
-    const full = this.resolve(ref);
-    return /models--[^/]+\/snapshots\//.test(full) ? FL.modelName(full) : full.replace(/(.)\/+$/, "$1");
-  }
+  /** What makes a model the same one in two runs. A Hugging Face model can be a cache path or a name. */
+  static idOf(ref) { return /models--[^/]+\/snapshots\//.test(ref) ? FL.modelName(ref) : ref.replace(/(.)\/+$/, "$1"); }
 
-  /** The name without the Hugging Face owner. */
-  shortName(ref) { return FL.modelName(ref).split("/").pop(); }
-
-  async loadRecent() {
+  /** Called at the start and each time a picker opens, because a training run can add models at any time. */
+  async loadModels() {
     let models;
     try {
       ({ models } = await this.app.api("/api/models/recent"));
     } catch {
       return; // the page works without this list
     }
-    const seen = new Set();
-    this.recent = models.filter((m) => { const id = this.idOf(m.ref); return !seen.has(id) && seen.add(id); });
-    for (const name of ["modelA", "modelB"]) this.el[`${name}Recent`].hidden = this.recent.length === 0;
+    if (JSON.stringify(models) === JSON.stringify(this.models)) return;
+    this.models = models;
+    for (const model of this.models) this.known.set(model.ref, model);
+    for (const name of ["modelA", "modelB", "base"]) this.el[name].refresh();
     this.renderModels();
     this.renderPairs();
   }
@@ -352,14 +363,16 @@ FL.Launcher = class Launcher {
     this.renderPairs();
   }
 
-  /** The last pairs of models that still exist. A click fills both cards, and Enter then starts. */
+  /** The last pairs of models that still exist. A click fills both models, and Enter then starts. */
   renderPairs() {
     const { h } = FL;
     const { el } = this;
-    const known = new Set(this.recent.map((m) => this.idOf(m.ref)));
+    const { idOf } = FL.Launcher;
+    const { shortName } = FL.models;
+    const known = new Set(this.models.map((m) => idOf(m.ref)));
     const pairs = new Map();
     for (const { model_a: a, model_b: b, mode } of this.runs) {
-      const ids = [this.idOf(a), this.idOf(b)];
+      const ids = [idOf(a), idOf(b)];
       if (mode !== "results_diff" && ids.every((id) => known.has(id)) && !pairs.has(ids.join("\n"))) pairs.set(ids.join("\n"), [a, b]);
     }
     const pick = async (a, b) => {
@@ -367,73 +380,59 @@ FL.Launcher = class Launcher {
       this.changed();
       el.launch.focus();
     };
+    /** The name in a pair. Two folders with the same name also have the part of the path that differs. */
+    const nameIn = (ref, other) => (shortName(ref) === shortName(other) && ref !== other ? `${FL.models.placeParts(FL.models.place(ref), [FL.models.place(other)])[1].replace(/^\//, "")}/${shortName(ref).split("/").pop()}` : shortName(ref));
     const side = (letter) => h("span", { class: `side is-${letter}`, "aria-hidden": "true" }, letter.toUpperCase());
     el.pairs.hidden = pairs.size === 0;
     FL.fill(el.pairs, h("span", { class: "hint" }, "Recent"), [...pairs.values()].slice(0, FL.Launcher.MAX_PAIRS).map(([a, b]) =>
       h("button", { type: "button", class: "pick pair-pick", title: `${FL.modelName(a)} → ${FL.modelName(b)}`, onclick: () => pick(a, b) },
-        side("a"), h("span", { class: "truncate" }, this.shortName(a)), side("b"), h("span", { class: "truncate" }, this.shortName(b)))));
+        side("a"), h("span", { class: "truncate" }, nameIn(a, b)), side("b"), h("span", { class: "truncate" }, nameIn(b, a)))));
   }
 
-  /** The recent models for one card, without the model that the other card already has. */
-  recentFor(name) {
-    const other = this.idOf(this.el[name === "modelA" ? "modelB" : "modelA"].value);
-    return this.recent.filter((m) => this.idOf(m.ref) !== other);
-  }
-
-  recentItems(name) {
-    const chosen = this.idOf(this.el[name].value);
-    return this.recentFor(name).map((m) => ({
-      text: FL.modelName(m.ref), note: m.is_lora ? "adapter" : m.model_type, checked: this.idOf(m.ref) === chosen, onPick: async () => this.setModel(name, await this.fullRef(m.ref)),
-    }));
-  }
-
-  /** Quick picks for an empty card. A pick moves the focus to what is left to do, because its chip goes away. */
-  picks(name) {
-    const { h } = FL;
-    const pick = async (m) => {
-      const ref = await this.fullRef(m.ref);
-      // An adapter is almost always compared with the model it was trained on.
-      if (name === "modelB" && m.is_lora && m.base && !this.el.modelA.value.trim()) this.el.modelA.value = m.base;
-      this.setModel(name, ref);
-      const { modelA, modelB, launch } = this.el;
-      ([modelA, modelB].find((input) => !input.value.trim()) || launch).focus();
+  /** What is known about one model: from its files, and from the setup check when that is done. */
+  factsOf(ref, info, side) {
+    const { models } = FL;
+    const isHub = models.hostOf(ref) === null;
+    const local = this.known.get(ref) || {};
+    // The size and the download are facts about this machine.
+    const known = isHub && this.machine !== "local" ? { ...local, state: "unknown", size_bytes: null } : local;
+    const isRead = Boolean(info && (info.architecture || info.model_type || info.format === "lora_adapter"));
+    const isMissing = info && !info.exists && this.checked.report.findings.some((f) => f.code === "CHECKPOINT_NOT_FOUND" && f.side === side);
+    const problem = models.problem(known) || (isMissing && !isHub ? "No folder at this path" : null);
+    if (problem) return { problem, facts: [problem] };
+    const params = info?.estimated_params_b;
+    return {
+      facts: [
+        ...models.facts({ ...known, ...(isRead && { is_lora: info.format === "lora_adapter", base: info.base_model_name_or_path || known.base, model_type: info.model_type || info.architecture }) }),
+        info?.lora_r && `rank ${info.lora_r}`, info?.num_hidden_layers && `${info.num_hidden_layers} layers`,
+        params && `${params < 1 ? `${Math.round(params * 1000)}M` : `${FL.num(params, 1)}B`} parameters`,
+      ].filter(Boolean),
     };
-    return this.recentFor(name).slice(0, FL.Launcher.MAX_PICKS).map((m) =>
-      h("button", { type: "button", class: "pick", title: m.ref, onclick: () => pick(m) }, this.shortName(m.ref), m.is_lora && h("span", { class: "tag" }, "adapter")));
   }
 
   /** The line under each model, and what both models say together. */
   renderModels() {
     const { h, icon } = FL;
     const { el } = this;
+    const { models } = FL;
     const report = this.isCurrent ? this.checked.report : null;
-    for (const [name, side] of [["modelA", "model_a"], ["modelB", "model_b"]]) {
-      const typed = el[name].value.trim();
-      const full = this.resolve(typed);
-      const info = report?.[side];
-      const known = this.recent.find((m) => m.ref === typed);
-      const base = info?.base_model_name_or_path || known?.base;
-      const facts = info?.exists || info?.architecture
-        ? [info.lora_r && `rank ${info.lora_r}`, info.model_type || info.architecture, info.num_hidden_layers && `${info.num_hidden_layers} layers`, info.estimated_params_b && `${FL.num(info.estimated_params_b, 2)}B parameters`]
-        : [known?.is_lora ? null : known?.model_type];
-      const isAdapter = info?.format === "lora_adapter" || known?.is_lora;
-      el[name].title = full;
-      const isMissing = info && !facts.some(Boolean) && !isAdapter && this.isBlocked(report);
-      FL.fill(el[`${name}Info`], !typed ? this.picks(name) : [
-        h("b", { class: "truncate", title: full }, FL.modelName(full)),
-        h("span", { class: `truncate ${isMissing ? "is-bad" : ""}` }, [isAdapter && `Adapter${base ? ` on ${FL.modelName(base)}` : ""}`, ...facts].filter(Boolean).join(", ") || (isMissing ? "Not found, or not a model" : "Not checked yet")),
-      ]);
-    }
+    const [a, b] = [el.modelA.value, el.modelB.value];
+    const places = [a, b].map((ref) => (ref ? models.place(ref, this.known.get(ref)?.repo) : ""));
+    const isTwin = a && b && models.shortName(a) === models.shortName(b);
+    [[el.modelA, report?.model_a, places[0], "a"], [el.modelB, report?.model_b, places[1], "b"], [el.base]].forEach(([picker, info, place, side]) => {
+      const { facts, problem } = this.factsOf(picker.value, info, side);
+      picker.show(picker.value, models.factLine(facts, place ?? (picker.value && models.place(picker.value)), isTwin ? places : []), Boolean(problem));
+    });
 
-    const [a, b] = [this.resolve(el.modelA.value), this.resolve(el.modelB.value)];
-    const adapter = this.recent.find((m) => m.ref === el.modelB.value.trim() && m.is_lora && m.base);
+    const adapter = this.known.get(b);
+    const suggested = !a && adapter?.is_lora && adapter.base;
     const codes = new Set((report?.findings || []).map((f) => f.code));
     const needsBase = report && [report.model_a, report.model_b].some((m) => m.format === "lora_adapter" && !m.base_model_name_or_path && !m.ref?.base_model);
     const say = (text, action, run) => h("div", { class: "notice is-info" }, icon("info"), h("span", null, text), action && h("button", { type: "button", class: "link", onclick: run }, action));
     FL.fill(el.pairNote,
       a && a === b && say("Model A and Model B are the same."),
-      !a && adapter && say("Model B is an adapter.", `Use ${FL.modelName(adapter.base)} as Model A`, () => this.setModel("modelA", adapter.base)),
-      (needsBase || codes.has("LORA_BASE_MISMATCH")) && !el.base.value.trim() && say(needsBase ? "The base model of the adapter was not found." : "The adapter was trained on a different base model.", "Set the base model", () => { el.advanced.open = true; el.base.focus(); }));
+      suggested && say("Model B is an adapter.", `Use ${models.shortName(suggested)} as Model A`, () => this.setModel("modelA", suggested)),
+      (needsBase || codes.has("LORA_BASE_MISMATCH")) && !el.base.value && say(needsBase ? "The base model of the adapter was not found." : "The adapter was trained on a different base model.", "Set the base model", () => { el.advanced.open = true; el.baseField.hidden = false; el.base.open(); }));
     el.packNote.hidden = this.suiteKind !== "smoke" || !report || ![report.model_a, report.model_b].some((m) => m.has_chat_template === false);
   }
 
@@ -461,7 +460,7 @@ FL.Launcher = class Launcher {
     el.suiteNote.textContent = {
       smoke: prompts ? `${count("guard")} must keep working · ${count("target")} should improve` : "Loading prompts",
       file: "Your own prompts and checks.",
-      same: this.fromRun && `From ${this.shortName(this.fromRun.model_a.raw)} → ${this.shortName(this.fromRun.model_b.raw)}`,
+      same: this.fromRun && `From ${FL.models.shortName(this.fromRun.model_a.raw)} → ${FL.models.shortName(this.fromRun.model_b.raw)}`,
       run: "Prompts that passed in A and failed in B.",
     }[kind];
     el.suiteField.hidden = kind !== "file";
@@ -481,7 +480,7 @@ FL.Launcher = class Launcher {
   /** Get the prompts and the recent models. The app calls this once it has a session. */
   load() {
     if (!this.packPrompts) this.loadPack();
-    this.loadRecent();
+    this.loadModels();
   }
 
   renderPack(prompts) {
@@ -509,8 +508,6 @@ FL.Launcher = class Launcher {
     const { el } = this;
     this.setMode("checkpoints");
     this.fromRun = run;
-    const host = [run.model_a, run.model_b].find((m) => m.kind === "ssh")?.host || "local";
-    if (host !== el.host.value && this.hosts.some((x) => x.host === host)) { el.host.value = host; this.changeHost(); }
     const { inputOf } = FL.Launcher;
     el.modelA.value = inputOf(run.model_a);
     el.modelB.value = inputOf(run.model_b);
@@ -540,7 +537,7 @@ FL.Launcher = class Launcher {
   request() {
     const { el } = this;
     return {
-      model_a: this.resolve(el.modelA.value), model_b: this.resolve(el.modelB.value), base_model: this.resolve(el.base.value) || null,
+      model_a: el.modelA.value, model_b: el.modelB.value, base_model: el.base.value || null,
       dtype: el.dtype.value, gpu_index: el.gpu.value === "" ? null : Number(el.gpu.value), sequential: el.sequential.checked,
     };
   }
@@ -552,15 +549,18 @@ FL.Launcher = class Launcher {
 
   isBlocked(report) { return Boolean(report && (!report.ok || FL.explain.summarizePreflight(report).counts.blocks > 0)); }
 
-  /** An input that the setup check reads has changed. `check` starts a new check. */
-  changed({ check = true } = {}) {
+  /** An input that the setup check reads has changed. */
+  changed() {
     this.launchError = null;
-    if (check) this.preflight();
+    this.findMachine();
+    for (const name of ["modelA", "modelB", "base"]) this.learn(this.el[name].value);
+    this.preflight();
     this.renderAdvanced();
     this.renderAll();
   }
 
   renderAll() {
+    this.renderMachine();
     this.renderModels();
     this.renderCheck();
     this.renderLaunch();
@@ -597,8 +597,8 @@ FL.Launcher = class Launcher {
 
   checkAgain() {
     this.checked = null;
-    this.preflight();
-    this.renderAll();
+    this.forget();
+    this.changed();
   }
 
   renderCheck() {
@@ -613,12 +613,9 @@ FL.Launcher = class Launcher {
 
     const meter = isBusy && h("div", { class: "meter is-waiting", role: "progressbar", "aria-label": "Checking the models" }, h("i"));
     if (!report) {
-      const steps = [["Model files", "Config and weights", "The config and weights are there and complete."], ["Chat format", "Tags and stop token", "Different chat tags or stop tokens can change answers with no change in training."],
-        ["Adapter", "Fit with its base", "A LoRA fits its base, and its weights are not zero."], ["Memory", "Room for both models", "Both models fit, or DiffLens loads one at a time."]];
       FL.fill(el.checkBody, meter,
-        this.checkError && h("p", { class: "notice is-bad" }, icon("alert"), this.checkError),
-        h("p", { class: "guide-note" }, FL.explain.GUIDE_NOTES.setup),
-        h("ul", { class: "steps" }, steps.map(([title, aim, text]) => h("li", { title: text }, title, h("span", { class: "tag" }, aim)))));
+        this.checkError ? h("p", { class: "notice is-bad" }, icon("alert"), this.checkError)
+          : h("p", { class: "hint" }, "Checks the files, the chat format, the adapter, and the memory before anything loads."));
       return;
     }
 
@@ -648,7 +645,7 @@ FL.Launcher = class Launcher {
       h("summary", null, icon(mark, tone), h("span", null, f.title), icon("chevron", "twist")),
       h("div", { class: "finding-body" },
         f.meaning && h("p", { class: "finding-text" }, f.meaning),
-        f.fix && f.fix !== f.meaning && h("p", { class: `finding-text ${isOpen ? "" : "is-raw"}` }, f.fix),
+        f.fix && f.fix !== f.meaning && h("p", { class: "finding-text is-raw" }, f.fix),
         h("p", { class: "finding-text is-raw" }, h("code", null, f.code), " ", FL.arrows(f.raw)))));
   }
 
@@ -715,10 +712,13 @@ FL.Launcher = class Launcher {
     const changed = [
       el.dtype.value !== "bf16", el.gpu.value !== "", el.maxTokens.value !== "", el.sampling.value !== "",
       ...(isSampled ? [el.samples, el.temperature, el.topP, el.seed].map((input) => input.value !== "") : []),
-      el.sequential.checked, el.force.checked, el.trustRemoteCode.checked, el.base.value.trim() !== "",
+      el.sequential.checked, el.force.checked, el.trustRemoteCode.checked, el.base.value !== "",
     ].filter(Boolean).length;
     el.advancedTitle.textContent = changed ? `Advanced options (${changed} changed)` : "Advanced options";
     el.sampledFields.hidden = !isSampled;
+    el.gpuField.hidden = this.gpus.length < 2 && el.gpu.value === "";
+    const report = this.isCurrent ? this.checked.report : null;
+    el.baseField.hidden = !el.base.value && !["modelA", "modelB"].some((name) => this.known.get(el[name].value)?.is_lora) && ![report?.model_a, report?.model_b].some((m) => m?.format === "lora_adapter");
     el.samplingNote.textContent = {
       "": "Uses the suite file. Without one, each model always picks its most likely token.",
       greedy: "Each model always picks its most likely token. The same run gives the same answers.",
@@ -757,7 +757,7 @@ FL.Launcher = class Launcher {
   /** Why the button is off, or null when it is on. */
   get blocker() {
     const { el } = this;
-    const [a, b] = [el.modelA.value.trim(), el.modelB.value.trim()];
+    const [a, b] = [el.modelA.value, el.modelB.value];
     if (!a || !b) return a ? "Choose Model B." : b ? "Choose Model A." : "Choose two models.";
     if (this.isCurrent && this.isBlocked(this.checked.report)) {
       const { counts } = FL.explain.summarizePreflight(this.checked.report);
@@ -770,7 +770,8 @@ FL.Launcher = class Launcher {
 
   renderLaunch() {
     const { el, blocker } = this;
-    el.launch.disabled = this.isLaunching || blocker !== null;
+    // Not `disabled`, because that drops the focus when the setup check finds a problem. `launch` has the same rule.
+    el.launch.setAttribute("aria-disabled", String(this.isLaunching || blocker !== null));
     el.launch.textContent = this.isLaunching ? (this.pending ? "Checking" : "Starting") : "Compare";
     el.launchNote.classList.toggle("is-bad", Boolean(this.launchError));
     el.launchNote.textContent = this.launchError || blocker || "";
@@ -834,85 +835,5 @@ FL.Launcher = class Launcher {
       this.renderResults();
       this.renderLaunch();
     }
-  }
-
-  // ---------------------------------------------------------------- folder dialog
-
-  /** Choose a folder for one input. The system dialog only sees this machine, so SSH hosts use the in-app dialog. */
-  async browse(name) {
-    const typed = this.el[name].value.trim();
-    const label = { modelA: "Model A", modelB: "Model B", base: "the base model" }[name];
-    const remote = typed.match(/^([\w.@-]{2,}):(.*)$/);
-    const isPath = /^[~/.]/.test(remote ? remote[2] : typed);
-    const start = isPath ? (remote ? remote[2] : typed) : this.lastFolder || null;
-    if (this.el.host.value === "local" && !remote) {
-      try {
-        const chosen = await FL.desktop.pickDirectory(`Choose ${label}`, start);
-        if (chosen === null) return;
-        if (chosen !== undefined) { this.setModel(name, chosen); return; }
-      } catch (err) {
-        this.app.notify(`The system folder dialog did not open. ${err.message || err}`, "bad");
-      }
-    }
-    // A model folder has no folders inside, so show it in its parent.
-    this.openFolders(name, label, isPath ? Launcher.parentOf(start) : start || "~", remote?.[1]);
-  }
-
-  static parentOf(path) {
-    return /^~\/?$|(^|\/)\.\.?$/.test(path) ? `${path.replace(/\/$/, "")}/..` : path.replace(/\/+$/, "").replace(/\/[^/]*$/, "") || "/";
-  }
-
-  openFolders(name, label, start, remoteHost) {
-    const { h, icon } = FL;
-    const { dialog } = this;
-    const isKnown = this.hosts.some((x) => x.host === remoteHost);
-    const host = FL.controls.select({
-      label: "Machine", options: this.hosts.map((x) => [x.host, this.hostName(x.host)]), value: isKnown ? remoteHost : this.el.host.value, onChange: () => open("~"),
-    });
-    host.hidden = this.hosts.length < 2;
-    const path = h("input", { class: "input mono", spellcheck: "false", autocomplete: "off", "aria-label": "Folder path" });
-    const list = h("ul", { class: "folder-list" });
-    let folder = start;
-    let turn = 0;
-
-    const pick = (chosen) => {
-      const useHost = host.value;
-      if (useHost !== this.el.host.value) { this.el.host.value = useHost; this.changeHost(); }
-      this.lastFolder = folder;
-      dialog.close();
-      this.setModel(name, useHost === "local" ? chosen : `${useHost}:${chosen}`);
-    };
-    const row = (entry) => h("li", { class: "folder-row" }, icon("folder"),
-      h("button", { type: "button", class: "folder-name truncate", title: entry.path, onclick: () => open(entry.path) }, entry.name),
-      entry.is_checkpoint && h("span", { class: "badge" }, entry.is_lora ? "Adapter" : "Model"),
-      h("button", { type: "button", class: `btn ${entry.is_checkpoint ? "" : "btn-quiet"}`, "aria-label": `Use ${entry.name}`, onclick: () => pick(entry.path) }, "Use"));
-    const open = async (next) => {
-      const mine = ++turn;
-      folder = path.value = next;
-      list.setAttribute("aria-busy", "true");
-      let content;
-      try {
-        const { entries } = await this.app.api(`/api/hosts/${encodeURIComponent(host.value)}/browse?path=${encodeURIComponent(next)}`);
-        const isHidden = (e) => e.name.startsWith(".");
-        const sorted = entries.filter((e) => e.is_dir !== false).sort((x, y) => isHidden(x) - isHidden(y) || y.is_checkpoint - x.is_checkpoint);
-        content = sorted.length ? sorted.map(row) : h("li", { class: "empty" }, "There are no folders here, or the path does not exist.");
-      } catch (err) {
-        content = h("li", { class: "notice is-bad" }, icon("alert"), err.message);
-      }
-      if (mine !== turn) return;
-      list.removeAttribute("aria-busy");
-      list.scrollTop = 0;
-      FL.fill(list, content);
-    };
-
-    FL.fill(dialog,
-      h("div", { class: "dialog-head" }, h("h2", null, `Choose ${label}`), h("div", { class: "spacer" }), h("button", { type: "button", class: "btn btn-icon", "aria-label": "Close", onclick: () => dialog.close() }, icon("close"))),
-      h("form", { class: "folder-path", onsubmit: (ev) => { ev.preventDefault(); open(path.value.trim() || "~"); } },
-        host, h("button", { type: "button", class: "btn btn-icon", title: "Parent folder", "aria-label": "Parent folder", onclick: () => open(Launcher.parentOf(folder)) }, icon("up")), path, h("button", { type: "submit", class: "btn" }, "Open")),
-      list,
-      h("div", { class: "dialog-foot" }, h("span", { class: "hint" }, "Folders with a model are at the top."), h("div", { class: "spacer" }), h("button", { type: "button", class: "btn", onclick: () => pick(folder) }, "Use this folder")));
-    dialog.showModal();
-    path.focus();
-    open(start);
   }
 };
