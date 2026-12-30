@@ -8,7 +8,7 @@ import threading
 import traceback
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import Any, Callable, Iterator, Literal
 
 import torch
 import torch.nn as nn
@@ -679,6 +679,7 @@ class ModelHandle:
         lora_mode: str | None = None,
         shared_base_source: str | None = None,
         shared_base_revision: str | None = None,
+        on_load_side: Callable[[Literal["a", "b"]], None] | None = None,
     ) -> None:
         self.ref_a = ref_a
         self.ref_b = ref_b
@@ -689,6 +690,7 @@ class ModelHandle:
         self._lora_mode = lora_mode
         self._shared_base_source = shared_base_source
         self._shared_base_revision = shared_base_revision
+        self._on_load_side = on_load_side
         self._lock = threading.RLock()
 
         with _tag_load_side("a"):
@@ -706,6 +708,14 @@ class ModelHandle:
         self._sequential_side: Literal["a", "b"] | None = None
         self._sequential_model: nn.Module | None = None
 
+    def set_on_load_side(self, cb: Callable[[Literal["a", "b"]], None] | None) -> None:
+        self._on_load_side = cb
+
+    def _notify_load_side(self, side: Literal["a", "b"] | None) -> None:
+        cb = self._on_load_side
+        if cb is not None and side in ("a", "b"):
+            cb(side)
+
     def load_initial(self) -> None:
         """Eagerly load models for `dual` and `lora_hot_swap` strategies."""
         with self._lock, self._unload_on_failure():
@@ -713,6 +723,7 @@ class ModelHandle:
                 self._ensure_peft_loaded()
             elif self.strategy == "dual":
                 if self._model_a is None:
+                    self._notify_load_side("a")
                     with _tag_load_side("a"):
                         self._model_a = _load_single_model(
                             self.ref_a,
@@ -721,6 +732,7 @@ class ModelHandle:
                             trust_remote_code=self.trust_remote_code,
                         )
                 if self._model_b is None:
+                    self._notify_load_side("b")
                     with _tag_load_side("b"):
                         self._model_b = _load_single_model(
                             self.ref_b,
@@ -749,6 +761,7 @@ class ModelHandle:
             if self._lora_mode == "base_vs_lora"
             else ("b" if self._lora_mode == "lora_vs_base" else None)
         )
+        self._notify_load_side(base_side)
         with _tag_load_side(base_side):
             base_model = _from_pretrained_causal_lm(
                 self._shared_base_source,
@@ -758,6 +771,7 @@ class ModelHandle:
             )
 
         if self._lora_mode == "base_vs_lora":
+            self._notify_load_side("b")
             with _tag_load_side("b"):
                 peft_model = _peft_from_pretrained_verified(
                     base_model,
@@ -766,6 +780,7 @@ class ModelHandle:
                     revision=self.ref_b.revision,
                 )
         elif self._lora_mode == "lora_vs_base":
+            self._notify_load_side("a")
             with _tag_load_side("a"):
                 peft_model = _peft_from_pretrained_verified(
                     base_model,
@@ -774,6 +789,7 @@ class ModelHandle:
                     revision=self.ref_a.revision,
                 )
         elif self._lora_mode == "lora_vs_lora":
+            self._notify_load_side("a")
             with _tag_load_side("a"):
                 peft_model = _peft_from_pretrained_verified(
                     base_model,
@@ -781,6 +797,7 @@ class ModelHandle:
                     adapter_name=_ADAPTER_A,
                     revision=self.ref_a.revision,
                 )
+            self._notify_load_side("b")
             with _tag_load_side("b"):
                 _peft_load_adapter_verified(
                     peft_model,
@@ -804,6 +821,7 @@ class ModelHandle:
             empty_device_cache(self.device)
 
         ref = self.ref_a if side == "a" else self.ref_b
+        self._notify_load_side(side)
         with self._unload_on_failure(), _tag_load_side(side):
             self._sequential_model = _load_single_model(
                 ref,
@@ -874,6 +892,7 @@ def load_model_pair(
     sequential: bool = False,
     trust_remote_code: bool = False,
     eager: bool = True,
+    on_load_side: Callable[[Literal["a", "b"]], None] | None = None,
 ) -> ModelHandle:
     """Create a `ModelHandle` selecting `lora_hot_swap`, `dual`, or `sequential`."""
     resolved_device = resolve_device(device=device, gpu_index=gpu_index)
@@ -897,6 +916,7 @@ def load_model_pair(
         lora_mode=lora_mode if strategy == "lora_hot_swap" else None,
         shared_base_source=shared_base if strategy == "lora_hot_swap" else None,
         shared_base_revision=shared_base_rev if strategy == "lora_hot_swap" else None,
+        on_load_side=on_load_side,
     )
     if eager:
         handle.load_initial()

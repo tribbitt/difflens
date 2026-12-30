@@ -2010,3 +2010,44 @@ def test_sequential_emits_per_prompt_pass_progress_and_keeps_completed_prompts(
         ("a", 2, 3, 3),
         ("a", 2, 4, 4),
     ]
+
+
+def test_loading_stage_reports_active_side_in_dual_and_sequential(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    """Loader notifies progress with stage='loading' and side='a'/'b' as each model loads."""
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
+    prompts = [PromptItem(id="p0", prompt="hello world", tag="guard")]
+
+    # Dual mode loads A then B
+    dual_events: list[RunProgress] = []
+    eng_dual = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=False)
+    try:
+        eng_dual.run_diff(
+            prompts,
+            sampling=SamplingConfig(max_new_tokens=2),
+            top_n_internals=0,
+            on_progress=lambda prog, pr: dual_events.append(prog),
+        )
+    finally:
+        eng_dual.unload()
+
+    dual_loading_sides = [e.side for e in dual_events if e.stage == "loading" and e.side is not None]
+    assert dual_loading_sides == ["a", "b"]
+
+    # Sequential mode loads B (pass 1) then A (pass 2)
+    seq_events: list[RunProgress] = []
+    eng_seq = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=True)
+    try:
+        eng_seq.run_diff(
+            prompts,
+            sampling=SamplingConfig(max_new_tokens=2),
+            top_n_internals=0,
+            on_progress=lambda prog, pr: seq_events.append(prog),
+        )
+    finally:
+        eng_seq.unload()
+
+    seq_loading_sides = [e.side for e in seq_events if e.stage == "loading" and e.side is not None]
+    assert seq_loading_sides == ["b", "a"]

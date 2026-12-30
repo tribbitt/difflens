@@ -1623,6 +1623,7 @@ class DiffEngine:
         self.sequential = sequential
         self.trust_remote_code = trust_remote_code
         self._handle: ModelHandle | None = None
+        self._on_load_side: Callable[[Literal["a", "b"]], None] | None = None
         # Fingerprints of the local checkpoints that the current handle loaded
         self._loaded_fingerprints: dict[str, str | None] = {"a": None, "b": None}
 
@@ -1640,6 +1641,7 @@ class DiffEngine:
                 sequential=self.sequential,
                 trust_remote_code=self.trust_remote_code,
                 eager=True,
+                on_load_side=self._on_load_side,
             )
         return self._handle
 
@@ -2046,6 +2048,22 @@ class DiffEngine:
         oovs_b: list[int] = []
         pass1_durations: list[float] = []
         with h.use_model("b") as model_b:
+            vram_used, vram_total = get_vram_stats(h.device)
+            self._emit_progress(
+                on_progress,
+                RunProgress(
+                    stage="running",
+                    message=f"Model B: 0/{total} (pass 1/2)",
+                    completed_prompts=0,
+                    total_prompts=total,
+                    vram_used_gb=vram_used,
+                    vram_total_gb=vram_total,
+                    side="b",
+                    pass_index=1,
+                    pass_count=2,
+                    pass_completed=0,
+                ),
+            )
             for idx, (_, _, _, ids_b) in enumerate(rendered_list):
                 t_prompt0 = time.monotonic()
                 gens_b.append(None)
@@ -2106,6 +2124,22 @@ class DiffEngine:
         deferred_a: list[_DeferredSideAPrompt] = []
 
         with h.use_model("a") as model_a:
+            vram_used, vram_total = get_vram_stats(h.device)
+            self._emit_progress(
+                on_progress,
+                RunProgress(
+                    stage="running",
+                    message=f"Model A: 0/{total} (pass 2/2)",
+                    completed_prompts=0,
+                    total_prompts=total,
+                    vram_used_gb=vram_used,
+                    vram_total_gb=vram_total,
+                    side="a",
+                    pass_index=2,
+                    pass_count=2,
+                    pass_completed=0,
+                ),
+            )
             noise_floor_kl = _estimate_noise_floor(model_a, sample_noise_ids, h.device)
             for idx, item in enumerate(prompts):
                 t_prompt0 = time.monotonic()
@@ -2267,9 +2301,22 @@ class DiffEngine:
     def _seq_phase_b_internals(
         self,
         side_a_cache: list[_SideACapture],
+        *,
+        total: int,
+        on_progress: ProgressCallback | None,
     ) -> None:
         h = self.handle
         with h.use_model("b") as model_b:
+            self._emit_progress(
+                on_progress,
+                RunProgress(
+                    stage="internals",
+                    message=f"Capturing X-ray internals (Model B) for {len(side_a_cache)} token(s)...",
+                    completed_prompts=total,
+                    total_prompts=total,
+                    side="b",
+                ),
+            )
             acc_b = ModelAccessor(model_b)
             for cap in side_a_cache:
                 pr = cap.prompt_result
@@ -2434,6 +2481,24 @@ class DiffEngine:
         t_start = time.monotonic()
         started_at = utcnow_iso()
 
+        prompt_results: list[PromptDiffResult] = []
+        prompt_durations: list[float] = []
+
+        def _notify_loading_side(side: Literal["a", "b"]) -> None:
+            if on_progress is None:
+                return
+            label = "Model A" if side == "a" else "Model B"
+            self._emit_progress(
+                on_progress,
+                RunProgress(
+                    stage="loading",
+                    message=f"Loading {label}...",
+                    completed_prompts=len(prompt_results),
+                    total_prompts=total,
+                    side=side,
+                ),
+            )
+
         self._emit_progress(
             on_progress,
             RunProgress(
@@ -2443,176 +2508,145 @@ class DiffEngine:
                 total_prompts=total,
             ),
         )
-        h = self.handle
-        if preflight is not None:
-            self._check_fingerprints(preflight.model_a.fingerprint, preflight.model_b.fingerprint)
-        vram_used, vram_total = get_vram_stats(h.device)
+        prev_on_load_side = self._on_load_side
+        self._on_load_side = _notify_loading_side
+        if self._handle is not None:
+            self._handle.set_on_load_side(_notify_loading_side)
+        try:
+            h = self.handle
+            h.set_on_load_side(_notify_loading_side)
+            if preflight is not None:
+                self._check_fingerprints(preflight.model_a.fingerprint, preflight.model_b.fingerprint)
 
-        prompt_errors: dict[int, str] = {}
-        rendered_list: list[tuple[str, list[int], str, list[int]]] = []
-        for idx, item in enumerate(prompts):
-            rendered: tuple[str, list[int], str, list[int]] = ("", [], "", [])
-            # For example, a chat template that rejects the system role
-            with self._isolate_prompt_errors(idx, prompt_errors):
-                ra, ids_a = render_prompt(h.tokenizer_a, item)
-                rb, ids_b = render_prompt(h.tokenizer_b, item)
-                rendered = (
-                    ra,
-                    _ensure_nonempty_prompt_ids(ids_a, h.tokenizer_a),
-                    rb,
-                    _ensure_nonempty_prompt_ids(ids_b, h.tokenizer_b),
-                )
-            rendered_list.append(rendered)
-
-        sample_noise_ids = next((r[1] for r in rendered_list if r[1]), [])
-        prompt_results: list[PromptDiffResult] = []
-        prompt_durations: list[float] = []
-
-        if h.strategy == "sequential":
-            logits_b_store = _SequentialLogitsStore()
-            deferred_a_logits_store = _SequentialLogitsStore()
-            try:
-                # Phase 1 (Model B): generate B and immediately score B's completion logits (saves a full reload!)
-                self._emit_progress(
-                    on_progress,
-                    RunProgress(
-                        stage="running",
-                        message=f"Model B: 0/{total} (pass 1/2)",
-                        completed_prompts=0,
-                        total_prompts=total,
-                        vram_used_gb=vram_used,
-                        vram_total_gb=vram_total,
-                        side="b",
-                        pass_index=1,
-                        pass_count=2,
-                        pass_completed=0,
-                    ),
-                )
-                gens_b, oovs_b = self._seq_phase_b_generate_and_score(
-                    prompts, rendered_list, sampling, logits_b_store, on_progress, prompt_errors
-                )
-
-                # Phase 2 (Model A): unload B (weakref now dead!), load A -> noise floor + generate A + score A + A internals
-                self._emit_progress(
-                    on_progress,
-                    RunProgress(
-                        stage="running",
-                        message=f"Model A: 0/{total} (pass 2/2)",
-                        completed_prompts=0,
-                        total_prompts=total,
-                        vram_used_gb=vram_used,
-                        vram_total_gb=vram_total,
-                        side="a",
-                        pass_index=2,
-                        pass_count=2,
-                        pass_completed=0,
-                    ),
-                )
-                noise_floor_kl, prompt_results, side_a_cache, deferred_a = self._seq_phase_a_generate_score_and_internals(
-                    prompts=prompts,
-                    rendered_list=rendered_list,
-                    sample_noise_ids=sample_noise_ids,
-                    gens_b=gens_b,
-                    oovs_b=oovs_b,
-                    logits_b_store=logits_b_store,
-                    deferred_a_logits_store=deferred_a_logits_store,
-                    sampling=sampling,
-                    thresholds=thresholds,
-                    top_n_internals=top_n_internals,
-                    prompt_durations=prompt_durations,
-                    on_progress=on_progress,
-                    prompt_errors=prompt_errors,
-                )
-
-                # Phase 3 (Model B): finish any empty-B fallback prompts and/or top-N internals
-                if deferred_a:
-                    self._seq_phase_b_deferred_and_internals(
-                        deferred_a=deferred_a,
-                        deferred_a_logits_store=deferred_a_logits_store,
-                        prompt_results=prompt_results,
-                        sampling=sampling,
-                        thresholds=thresholds,
-                        noise_floor_kl=noise_floor_kl,
-                        total=total,
-                        prompt_durations=prompt_durations,
-                        on_progress=on_progress,
-                        prompt_errors=prompt_errors,
+            prompt_errors: dict[int, str] = {}
+            rendered_list: list[tuple[str, list[int], str, list[int]]] = []
+            for idx, item in enumerate(prompts):
+                rendered: tuple[str, list[int], str, list[int]] = ("", [], "", [])
+                # For example, a chat template that rejects the system role
+                with self._isolate_prompt_errors(idx, prompt_errors):
+                    ra, ids_a = render_prompt(h.tokenizer_a, item)
+                    rb, ids_b = render_prompt(h.tokenizer_b, item)
+                    rendered = (
+                        ra,
+                        _ensure_nonempty_prompt_ids(ids_a, h.tokenizer_a),
+                        rb,
+                        _ensure_nonempty_prompt_ids(ids_b, h.tokenizer_b),
                     )
-                    prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
-                    candidates = _select_top_n_candidates(prompt_results, top_n_internals)
-                    if candidates:
-                        self._emit_progress(
-                            on_progress,
-                            RunProgress(
-                                stage="internals",
-                                message=f"Precomputing X-ray internals for top {len(candidates)} diverged token(s)...",
-                                completed_prompts=total,
-                                total_prompts=total,
-                            ),
+                rendered_list.append(rendered)
+
+            sample_noise_ids = next((r[1] for r in rendered_list if r[1]), [])
+
+            if h.strategy == "sequential":
+                logits_b_store = _SequentialLogitsStore()
+                deferred_a_logits_store = _SequentialLogitsStore()
+                try:
+                    # Phase 1 (Model B): load B, generate B and immediately score B's completion logits
+                    gens_b, oovs_b = self._seq_phase_b_generate_and_score(
+                        prompts, rendered_list, sampling, logits_b_store, on_progress, prompt_errors
+                    )
+
+                    # Phase 2 (Model A): unload B, load A -> noise floor + generate A + score A + A internals
+                    noise_floor_kl, prompt_results, side_a_cache, deferred_a = (
+                        self._seq_phase_a_generate_score_and_internals(
+                            prompts=prompts,
+                            rendered_list=rendered_list,
+                            sample_noise_ids=sample_noise_ids,
+                            gens_b=gens_b,
+                            oovs_b=oovs_b,
+                            logits_b_store=logits_b_store,
+                            deferred_a_logits_store=deferred_a_logits_store,
+                            sampling=sampling,
+                            thresholds=thresholds,
+                            top_n_internals=top_n_internals,
+                            prompt_durations=prompt_durations,
+                            on_progress=on_progress,
+                            prompt_errors=prompt_errors,
                         )
-                        for pr, tok_pos, side in candidates:
-                            ref_key = f"{pr.prompt_id}.{side}.t{tok_pos}"
-                            try:
-                                internals = self._compute_internals(pr, tok_pos, side)
-                                pr.internals[internals.token_ref] = internals
-                            except Exception as exc:
-                                pr.internals_errors[ref_key] = f"Internals capture failed: {_describe_error(exc)}"
-                elif side_a_cache:
+                    )
+
+                    # Phase 3 (Model B): finish any empty-B fallback prompts and/or top-N internals
+                    if deferred_a:
+                        self._seq_phase_b_deferred_and_internals(
+                            deferred_a=deferred_a,
+                            deferred_a_logits_store=deferred_a_logits_store,
+                            prompt_results=prompt_results,
+                            sampling=sampling,
+                            thresholds=thresholds,
+                            noise_floor_kl=noise_floor_kl,
+                            total=total,
+                            prompt_durations=prompt_durations,
+                            on_progress=on_progress,
+                            prompt_errors=prompt_errors,
+                        )
+                        prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
+                        candidates = _select_top_n_candidates(prompt_results, top_n_internals)
+                        if candidates:
+                            self._emit_progress(
+                                on_progress,
+                                RunProgress(
+                                    stage="internals",
+                                    message=f"Precomputing X-ray internals for top {len(candidates)} diverged token(s)...",
+                                    completed_prompts=total,
+                                    total_prompts=total,
+                                ),
+                            )
+                            for pr, tok_pos, side in candidates:
+                                ref_key = f"{pr.prompt_id}.{side}.t{tok_pos}"
+                                try:
+                                    internals = self._compute_internals(pr, tok_pos, side)
+                                    pr.internals[internals.token_ref] = internals
+                                except Exception as exc:
+                                    pr.internals_errors[ref_key] = f"Internals capture failed: {_describe_error(exc)}"
+                    elif side_a_cache:
+                        self._seq_phase_b_internals(side_a_cache, total=total, on_progress=on_progress)
+                finally:
+                    logits_b_store.close()
+                    deferred_a_logits_store.close()
+                # Each pass read the weights from disk again, so make sure that all passes used the same ones
+                self._check_fingerprints(self._loaded_fingerprints["a"], self._loaded_fingerprints["b"])
+
+            else:
+                # dual or lora_hot_swap: process each prompt end-to-end
+                with h.use_model("a") as model_a:
+                    noise_floor_kl = _estimate_noise_floor(model_a, sample_noise_ids, h.device)
+
+                for idx, item in enumerate(prompts):
+                    t_prompt0 = time.monotonic()
+                    pr: PromptDiffResult | None = None
+                    if idx not in prompt_errors:
+                        with self._isolate_prompt_errors(idx, prompt_errors):
+                            pr = self._diff_prompt_coresident(
+                                item, rendered_list[idx], sampling, thresholds, noise_floor_kl
+                            )
+                    if pr is None:
+                        pr = _failed_prompt_result(item, prompt_errors[idx])
+                    prompt_results.append(pr)
+                    prompt_durations.append(time.monotonic() - t_prompt0)
+                    self._emit_prompt_done(on_progress, pr, len(prompt_results), total, prompt_durations)
+
+                prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
+                candidates = _select_top_n_candidates(prompt_results, top_n_internals)
+                if candidates:
                     self._emit_progress(
                         on_progress,
                         RunProgress(
                             stage="internals",
-                            message=f"Capturing X-ray internals (Model B) for {len(side_a_cache)} token(s)...",
+                            message=f"Precomputing X-ray internals for top {len(candidates)} diverged token(s)...",
                             completed_prompts=total,
                             total_prompts=total,
-                            side="b",
                         ),
                     )
-                    self._seq_phase_b_internals(side_a_cache)
-            finally:
-                logits_b_store.close()
-                deferred_a_logits_store.close()
-            # Each pass read the weights from disk again, so make sure that all passes used the same ones
-            self._check_fingerprints(self._loaded_fingerprints["a"], self._loaded_fingerprints["b"])
-
-        else:
-            # dual or lora_hot_swap: process each prompt end-to-end
-            with h.use_model("a") as model_a:
-                noise_floor_kl = _estimate_noise_floor(model_a, sample_noise_ids, h.device)
-
-            for idx, item in enumerate(prompts):
-                t_prompt0 = time.monotonic()
-                pr: PromptDiffResult | None = None
-                if idx not in prompt_errors:
-                    with self._isolate_prompt_errors(idx, prompt_errors):
-                        pr = self._diff_prompt_coresident(
-                            item, rendered_list[idx], sampling, thresholds, noise_floor_kl
-                        )
-                if pr is None:
-                    pr = _failed_prompt_result(item, prompt_errors[idx])
-                prompt_results.append(pr)
-                prompt_durations.append(time.monotonic() - t_prompt0)
-                self._emit_prompt_done(on_progress, pr, len(prompt_results), total, prompt_durations)
-
-            prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
-            candidates = _select_top_n_candidates(prompt_results, top_n_internals)
-            if candidates:
-                self._emit_progress(
-                    on_progress,
-                    RunProgress(
-                        stage="internals",
-                        message=f"Precomputing X-ray internals for top {len(candidates)} diverged token(s)...",
-                        completed_prompts=total,
-                        total_prompts=total,
-                    ),
-                )
-                for pr, tok_pos, side in candidates:
-                    ref_key = f"{pr.prompt_id}.{side}.t{tok_pos}"
-                    try:
-                        internals = self._compute_internals(pr, tok_pos, side)
-                        pr.internals[internals.token_ref] = internals
-                    except Exception as exc:
-                        pr.internals_errors[ref_key] = f"Internals capture failed: {_describe_error(exc)}"
+                    for pr, tok_pos, side in candidates:
+                        ref_key = f"{pr.prompt_id}.{side}.t{tok_pos}"
+                        try:
+                            internals = self._compute_internals(pr, tok_pos, side)
+                            pr.internals[internals.token_ref] = internals
+                        except Exception as exc:
+                            pr.internals_errors[ref_key] = f"Internals capture failed: {_describe_error(exc)}"
+        finally:
+            self._on_load_side = prev_on_load_side
+            if self._handle is not None:
+                self._handle.set_on_load_side(prev_on_load_side)
 
         if prompts and len(prompt_errors) == total:
             raise RuntimeError(f"All {total} prompt(s) failed. First error: {prompt_errors[0]}")
