@@ -1507,18 +1507,17 @@ def _estimate_eta_sec(prompt_durations: list[float], total: int) -> float | None
         return None
 
     samples = list(prompt_durations)
-    # Drop a clear prompt-0 JIT/shader warmup spike once we have >= 3 samples
+    # Drop a clear prompt-0 JIT/shader warmup spike once we have >= 3 samples.
+    # Compare against max(samples[1:]) so a normal full-length prompt 0 is never dropped
+    # just because later prompts stopped early on EOS.
     if len(samples) >= 3:
-        rest = sorted(samples[1:])
-        rest_med = rest[len(rest) // 2]
-        if rest_med > 0 and samples[0] > 2.0 * rest_med:
+        rest_max = max(samples[1:])
+        if rest_max > 0 and samples[0] > 2.0 * rest_max:
             samples = samples[1:]
 
-    ordered = sorted(samples)
-    mid = len(ordered) // 2
-    median_s = ordered[mid] if len(ordered) % 2 == 1 else 0.5 * (ordered[mid - 1] + ordered[mid])
-    mean_s = sum(samples) / len(samples)
-    per_prompt = 0.5 * mean_s + 0.5 * median_s
+    # Use mean rather than median so bimodal suites (fast EOS vs max_tokens answers)
+    # reflect the true expected time per prompt without cliff-jumping at 50/50 splits.
+    per_prompt = sum(samples) / len(samples)
     return round(max(0.0, per_prompt * remaining), 2)
 
 

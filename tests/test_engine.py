@@ -1966,6 +1966,14 @@ def test_estimate_eta_sec_omits_early_noise_and_ignores_warmup_outlier() -> None
         assert etas[k - 1] is not None
         assert 0.6 * actual_rem <= etas[k - 1] <= 1.5 * actual_rem, f"k={k}: eta={etas[k - 1]} vs {actual_rem}"
 
+    # Bimodal short/long durations (e.g. SmolLM2-Instruct Pass 1: mix of 0.1s EOS and 0.75s max_tokens)
+    # must not sawtooth by 2x+ between adjacent prompts
+    bimodal = [0.85, 0.74, 0.07, 0.20, 0.74, 0.75, 0.17, 0.15, 0.73, 0.19, 0.73, 0.74, 0.75, 0.63, 0.74]
+    bimodal_etas = [_estimate_eta_sec(bimodal[:k], 30) for k in range(3, 16)]
+    for prev, curr in zip(bimodal_etas, bimodal_etas[1:]):
+        assert prev is not None and curr is not None
+        assert curr <= prev * 1.25 and prev <= curr * 1.5, f"sawtooth jump: {prev} -> {curr}"
+
 
 def test_sequential_emits_per_prompt_pass_progress_and_keeps_completed_prompts(
     tiny_checkpoints: dict[str, Path | int],
