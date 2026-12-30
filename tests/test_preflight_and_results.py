@@ -1534,6 +1534,17 @@ def test_preflight_invalid_format_distinguishes_corrupt_config_missing_weights_a
     assert not any(f.code == "CHECKPOINT_INVALID_FORMAT" for f in r7.findings)
     assert any(f.code == "CHECKPOINT_CONFIG_WARNING" and f.severity == "warning" for f in r7.findings)
 
+    # 7. Folder with weight files but NO config.json -> fatal CHECKPOINT_INVALID_FORMAT (HF cannot load without config.json)
+    weights_no_cfg = _make_hf_safetensors_ckpt(tmp_path / "weights_no_cfg")
+    (weights_no_cfg / "config.json").unlink()
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        r8 = run_preflight(str(good), str(weights_no_cfg))
+    assert r8.ok is False
+    assert r8.has_fatal is True
+    f8 = [f for f in r8.findings if f.code == "CHECKPOINT_INVALID_FORMAT" and f.severity == "fatal"]
+    assert len(f8) == 1
+    assert "has model weight files but no config.json" in f8[0].message
+
 
 def test_preflight_handles_long_names_null_bytes_and_symlink_loops_without_500(
     tmp_path: Path,

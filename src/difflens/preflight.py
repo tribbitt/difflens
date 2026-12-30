@@ -1488,6 +1488,25 @@ def run_preflight(
                     fix_hint=hint,
                 )
             )
+        elif (
+            info.ref.kind == "local"
+            and info.format in {"hf_safetensors", "hf_pytorch"}
+            and not extras.has_valid_config
+        ):
+            findings.append(
+                PreflightFinding(
+                    severity="fatal",
+                    code="CHECKPOINT_INVALID_FORMAT",
+                    message=(
+                        f"{label} directory ({info.ref.path}) has model weight files but no config.json."
+                    ),
+                    side=side,
+                    fix_hint=(
+                        "Add config.json to this checkpoint directory so HuggingFace can load the model "
+                        "(or adapter_config.json if it is a LoRA adapter)."
+                    ),
+                )
+            )
 
         if info.ref.kind == "hf_hub" and not extras.hf_hub_cached:
             first_seg = info.ref.path.split("/", 1)[0].lower()
