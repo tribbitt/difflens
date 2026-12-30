@@ -859,7 +859,7 @@ FL.RunView = class RunView {
     if (isOpening) this.formReturn = RunView.focusTarget(from, this.els.detail, opener ? `[data-form="${kind}"]` : from?.classList?.contains("stream") ? ".stream" : null);
     this.state.form = isOpening ? kind : null;
     this.renderDetail();
-    if (isOpening) this.els.detail.querySelector(".inline-form input:not([type=hidden])")?.focus();
+    if (isOpening) this.els.detail.querySelector(".inline-form :is(input:not([type=hidden]), textarea)")?.focus();
     else RunView.returnFocus(this.formReturn);
   }
 
