@@ -1849,6 +1849,36 @@ def test_cli_uncached_token_says_how_to_compute_layers(cli_store: RunStore) -> N
     assert "--from-run run_unc --top-n-internals 20" in data["next_actions"][1]
 
 
+def test_cli_from_run_keeps_model_paths_and_lora_base(
+    cli_store: RunStore, fake_gpu: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repeat run from another directory must still find both checkpoints and the base of the LoRA."""
+    base, lora = tmp_path / "base", tmp_path / "lora"
+    _write_fake_checkpoint(base)
+    lora.mkdir()
+    # The adapter names no base model, so only the earlier run knows it.
+    (lora / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 8}), encoding="utf-8")
+    prev = _make_rich_bundle("run_prev")
+    prev.model_a = ModelRef(raw="runs/base", kind="local", path=str(base))
+    prev.model_b = ModelRef(raw="runs/lora", kind="local", path=str(lora), base_model=str(base), is_lora=True)
+    cli_store.save_run(prev)
+
+    import difflens.preflight as preflight_mod
+
+    checked: list[tuple[ModelRef, ModelRef]] = []
+    run_preflight = preflight_mod.run_preflight
+
+    def spy(ref_a: ModelRef, ref_b: ModelRef, **kwargs: Any) -> Any:
+        checked.append((ref_a, ref_b))
+        return run_preflight(ref_a, ref_b, **kwargs)
+
+    monkeypatch.setattr(preflight_mod, "run_preflight", spy)
+    _invoke_json("diff", "--from-run", "run_prev", "--plan")
+    [(ref_a, ref_b)] = checked
+    assert (ref_a.kind, ref_a.path) == ("local", str(base))
+    assert (ref_b.kind, ref_b.path, ref_b.base_model) == ("local", str(lora), str(base))
+
+
 def test_cli_sync_diff_reuses_a_finished_run(
     cli_store: RunStore, fake_gpu: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

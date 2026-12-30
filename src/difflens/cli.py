@@ -41,6 +41,7 @@ from difflens.api import (
 from difflens.export_html import export_run_html
 from difflens.schemas import (
     Annotation,
+    ModelRef,
     PreflightReport,
     PromptDiffResult,
     PromptItem,
@@ -1173,20 +1174,13 @@ def cmd_diff(
                 prev_bundle,
             )
             if prev_bundle.mode == "gpu_diff":
-                if isinstance(inherited.get("model_a"), dict):
-                    ref_a_prev = ModelRef.model_validate(inherited["model_a"])
-                    model_a = ref_a_prev.raw
-                    if base is None and ref_a_prev.base_model:
-                        base = ref_a_prev.base_model
-                elif model_a is None:
-                    model_a = prev_bundle.model_a.raw
-                if isinstance(inherited.get("model_b"), dict):
-                    ref_b_prev = ModelRef.model_validate(inherited["model_b"])
-                    model_b = ref_b_prev.raw
-                    if base is None and ref_b_prev.base_model:
-                        base = ref_b_prev.base_model
-                elif model_b is None:
-                    model_b = prev_bundle.model_b.raw
+                kept = {side: ref for side in ("model_a", "model_b") if isinstance(ref := inherited[side], ModelRef)}
+                model_a = kept["model_a"].raw if "model_a" in kept else model_a
+                model_b = kept["model_b"].raw if "model_b" in kept else model_b
+                # --base is for both models, so two LoRAs with different bases each find their own.
+                kept_bases = {ref.base_model for ref in kept.values() if ref.base_model}
+                if base is None and len(kept_bases) == 1:
+                    [base] = kept_bases
                 if not dtype_explicit and inherited.get("dtype"):
                     dtype = str(inherited["dtype"])
 
