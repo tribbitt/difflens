@@ -386,8 +386,11 @@ rt { padding: 0 2px 5px; white-space: nowrap; font: var(--fs-small)/1 var(--mono
 .trace-bar.is-moderate { fill: var(--heat-2); }
 .trace-bar.is-large { fill: var(--heat-3); }
 .trace-bar.is-muted { opacity: 0.3; }
-.trace-bar.is-lit { fill: var(--ink-3); opacity: 1; }
-.trace-bar.is-selected { fill: var(--ink); opacity: 1; }
+/* The selected bar keeps its color, and has the pointer over it and an outline. */
+.trace-bar.is-lit { stroke: var(--ink-3); stroke-width: 1.5px; opacity: 1; }
+.trace-bar.is-selected { stroke: var(--ink); stroke-width: 1.5px; opacity: 1; }
+.trace-ref { stroke: var(--line-strong); stroke-dasharray: 2 3; }
+.trace-value { font: var(--fs-small) var(--sans); fill: var(--ink-3); font-variant-numeric: tabular-nums; }
 .trace-cursor { fill: var(--ink); }
 .trace-band { fill: var(--line-strong); }
 .trace-band.is-answer { fill: var(--ink-3); }

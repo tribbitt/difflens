@@ -766,8 +766,8 @@ FL.RunView = class RunView {
       levels.has(null) && h("span", { class: "legend-item" }, h("i", { class: "swatch tok is-unknown" }), "Not measured"),
       steps > 0 && [
         h("span", { class: "legend-item", title: "The models put different tokens first" }, h("i", { class: "swatch is-flip-tick" }), "Disagreement"),
-        h("span", { class: "legend-item", title: `At a disagreement, ${other}'s first choice shows in small type above the token` }, h("span", { class: "legend-above" }, "Above"), `${other}'s choice`)]);
-    const scale = `Each bar is one token. In a narrow chart, one bar can stand for a few tokens next to each other and shows the largest. The height is the KL on a square-root scale, full at KL ${insights.KL_FULL}.`;
+        h("span", { class: "legend-item", title: `At a disagreement, ${other}'s first choice shows in small type above the token` }, h("span", { class: "legend-above" }, "Above:"), `${other}'s choice`)]);
+    const scale = `Each bar is one token. In a narrow chart, one bar can stand for a few tokens next to each other and shows the largest. The height is the KL on a square-root scale, full at KL ${insights.KL_FULL}. The dashed lines mark KL 1 and the tallest bar.`;
 
     this.stepButtons = [[-1, "Previous", "p", icon("chevron", "is-left")], [1, "Next", "n", icon("chevron")]].map(([dir, word, key, mark]) => h("button", {
       type: "button", class: "btn btn-icon", title: `${word} disagreement (${key})`, "aria-label": `${word} disagreement`, onclick: () => this.stepDisagreement(dir),
