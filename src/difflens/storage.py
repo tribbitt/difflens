@@ -122,6 +122,9 @@ class RunStore:
     def live_file(self, run_id: str) -> Path:
         return self.run_dir(run_id) / "live.json"
 
+    def status_file(self, run_id: str) -> Path:
+        return self.run_dir(run_id) / "status.json"
+
     def live_prompts_dir(self, run_id: str) -> Path:
         return self.run_dir(run_id) / "prompts"
 
@@ -202,6 +205,12 @@ class RunStore:
             "outcome": cls._prompt_outcome(p),
             "failed": p.error is not None,
             "mean_kl": float(p.mean_kl) if p.mean_kl is not None and math.isfinite(p.mean_kl) else None,
+            "tag": p.tag,
+            "category": p.category,
+            "check_delta": p.check_delta,
+            "confident_flips": p.confident_flips,
+            "max_kl": float(p.max_kl) if p.max_kl is not None and math.isfinite(p.max_kl) else 0.0,
+            "triage_score": p.triage_score,
         }
 
     @staticmethod
@@ -285,6 +294,32 @@ class RunStore:
                 return []
         return []
 
+    def read_annotations(self, run_id: str) -> list[Annotation]:
+        """Read persisted annotations from `annotations.json` without parsing `run.json`."""
+        _validate_run_id(run_id)
+        return self._read_annotations_unlocked(run_id)
+
+    @staticmethod
+    def _status_payload(bundle: RunBundle, run_version: tuple[int, int]) -> dict[str, Any]:
+        return {
+            "run_id": bundle.run_id,
+            "status": bundle.status,
+            "progress": bundle.progress.model_dump(mode="json"),
+            "verdict": bundle.verdict,
+            "error": bundle.error.model_dump(mode="json") if bundle.error else None,
+            "worker_pid": bundle.worker_pid,
+            "updated_at": bundle.updated_at,
+            "run_version": [run_version[0], run_version[1]],
+        }
+
+    def _write_status_unlocked(self, bundle: RunBundle, rfile: Path) -> None:
+        st = rfile.stat()
+        _atomic_write_json(
+            self.status_file(bundle.run_id),
+            self._status_payload(bundle, (st.st_ino, st.st_mtime_ns)),
+            compact=True,
+        )
+
     def save_run(self, bundle: RunBundle) -> Path:
         """Persist a RunBundle, its annotations, and update the store index atomically."""
         _validate_run_id(bundle.run_id)
@@ -312,6 +347,7 @@ class RunStore:
                     bundle.annotations = merged
             _atomic_write_json(afile, [a.model_dump(mode="json") for a in bundle.annotations])
             _atomic_write_json(rfile, bundle.model_dump(mode="json"), compact=True)
+            self._write_status_unlocked(bundle, rfile)
             self._clear_live_unlocked(bundle.run_id)
 
         self._index_upsert(bundle)
@@ -366,6 +402,97 @@ class RunStore:
         if self.annotations_file(run_id).is_file():
             bundle.annotations = self._read_annotations_unlocked(run_id)
         return bundle
+
+    def read_status(self, run_id: str) -> dict[str, Any]:
+        """Read run status, progress, verdict, error, worker_pid, and live prompt summaries without parsing full run.json.
+
+        Uses the small `status.json` sidecar (verified against `run.json`'s inode/mtime) plus `live.json`
+        for active runs. Falls back cleanly to reading `run.json` for legacy runs without `status.json`.
+        """
+        rfile = self.run_file(run_id)
+        if not rfile.is_file():
+            raise FileNotFoundError(f"Run '{run_id}' not found in {self.runs_dir}")
+
+        for _attempt in range(3):
+            try:
+                st = rfile.stat()
+            except FileNotFoundError:
+                raise FileNotFoundError(f"Run '{run_id}' not found in {self.runs_dir}")
+            version = [st.st_ino, st.st_mtime_ns]
+
+            base_info: dict[str, Any] | None = None
+            sfile = self.status_file(run_id)
+            if sfile.is_file():
+                try:
+                    cand = json.loads(sfile.read_text(encoding="utf-8"))
+                    if isinstance(cand, dict) and cand.get("run_version") == version:
+                        base_info = cand
+                except (OSError, ValueError):
+                    base_info = None
+
+            if base_info is None:
+                try:
+                    raw, read_ver = self._read_run_json(run_id)
+                except FileNotFoundError:
+                    if not rfile.is_file():
+                        raise
+                    continue
+                if [read_ver[0], read_ver[1]] != version:
+                    continue
+                base_info = {
+                    "run_id": raw.get("run_id", run_id),
+                    "status": raw.get("status", "queued"),
+                    "progress": raw.get("progress") or RunProgress().model_dump(mode="json"),
+                    "verdict": raw.get("verdict", ""),
+                    "error": raw.get("error"),
+                    "worker_pid": raw.get("worker_pid"),
+                    "updated_at": raw.get("updated_at"),
+                }
+
+            status = str(base_info.get("status") or "queued")
+            progress = base_info.get("progress") or RunProgress().model_dump(mode="json")
+            updated_at = base_info.get("updated_at")
+            prompt_summaries: list[dict[str, Any]] = []
+
+            if status not in _TERMINAL_STATUSES:
+                live = self._read_live(run_id, str(updated_at))
+                if live is not None:
+                    status = str(live.get("status") or status)
+                    progress = live.get("progress") or progress
+                    updated_at = live.get("updated_at") or updated_at
+                    if isinstance(live.get("prompts"), list):
+                        prompt_summaries = list(live["prompts"])
+
+            # Verify `run.json` did not rotate while we read `live.json`
+            try:
+                st2 = rfile.stat()
+            except FileNotFoundError:
+                raise FileNotFoundError(f"Run '{run_id}' not found in {self.runs_dir}")
+            if [st2.st_ino, st2.st_mtime_ns] == version:
+                return {
+                    "run_id": str(base_info.get("run_id") or run_id),
+                    "status": status,
+                    "progress": progress,
+                    "verdict": str(base_info.get("verdict") or ""),
+                    "error": base_info.get("error"),
+                    "worker_pid": base_info.get("worker_pid"),
+                    "updated_at": updated_at,
+                    "prompt_summaries": prompt_summaries,
+                }
+
+        # Fallback under lock if rotated 3 times concurrently
+        with self._run_lock(run_id):
+            bundle = self._load_run_unlocked(run_id)
+            return {
+                "run_id": bundle.run_id,
+                "status": bundle.status,
+                "progress": bundle.progress.model_dump(mode="json"),
+                "verdict": bundle.verdict,
+                "error": bundle.error.model_dump(mode="json") if bundle.error else None,
+                "worker_pid": bundle.worker_pid,
+                "updated_at": bundle.updated_at,
+                "prompt_summaries": [self._live_prompt_entry(p, "") for p in bundle.prompts],
+            }
 
     def load_run(self, run_id: str) -> RunBundle:
         """Load a RunBundle by ID, syncing persisted annotations from annotations.json."""
@@ -518,7 +645,9 @@ class RunStore:
                 if not replaced:
                     bundle.prompts.append(prompt_result)
 
-            _atomic_write_json(self.run_file(run_id), bundle.model_dump(mode="json"), compact=True)
+            rfile = self.run_file(run_id)
+            _atomic_write_json(rfile, bundle.model_dump(mode="json"), compact=True)
+            self._write_status_unlocked(bundle, rfile)
             self._clear_live_unlocked(run_id)
         self._index_upsert(bundle)
 

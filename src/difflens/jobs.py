@@ -373,34 +373,38 @@ def get_job_status(run_id: str, store: RunStore | None = None) -> dict[str, Any]
     if proc is not None and proc.poll() is not None:
         _SPAWNED_PROCS.pop(run_id, None)
 
-    bundle = active_store.load_run(run_id)
+    status_data = active_store.read_status(run_id)
+    worker_pid = status_data.get("worker_pid")
 
-    if bundle.status in {"running", "queued"} and bundle.worker_pid:
-        if not _pid_is_alive(bundle.worker_pid):
+    if status_data["status"] in {"running", "queued"} and worker_pid:
+        if not _pid_is_alive(int(worker_pid)):
             # Re-read once in case the worker transitioned to terminal state right before exit
-            bundle = active_store.load_run(run_id)
-            if bundle.status in {"running", "queued"}:
-                bundle.status = "failed"
-                bundle.progress = RunProgress(
-                    stage="failed",
-                    message="Background worker process exited unexpectedly",
-                    completed_prompts=len(bundle.prompts),
-                    total_prompts=bundle.progress.total_prompts,
-                )
-                bundle.error = StructuredError(
-                    error_code="WORKER_EXITED_UNEXPECTEDLY",
-                    message=f"Worker process (pid={bundle.worker_pid}) terminated before completing run '{run_id}'.",
-                    recoverable=True,
-                    details={"worker_pid": bundle.worker_pid, "run_id": run_id},
-                )
-                active_store.save_run(bundle)
+            status_data = active_store.read_status(run_id)
+            if status_data["status"] in {"running", "queued"}:
+                bundle = active_store.load_run(run_id)
+                if bundle.status in {"running", "queued"}:
+                    bundle.status = "failed"
+                    bundle.progress = RunProgress(
+                        stage="failed",
+                        message="Background worker process exited unexpectedly",
+                        completed_prompts=len(bundle.prompts),
+                        total_prompts=bundle.progress.total_prompts,
+                    )
+                    bundle.error = StructuredError(
+                        error_code="WORKER_EXITED_UNEXPECTEDLY",
+                        message=f"Worker process (pid={bundle.worker_pid}) terminated before completing run '{run_id}'.",
+                        recoverable=True,
+                        details={"worker_pid": bundle.worker_pid, "run_id": run_id},
+                    )
+                    active_store.save_run(bundle)
+                    status_data = active_store.read_status(run_id)
 
     return {
-        "run_id": bundle.run_id,
-        "status": bundle.status,
-        "progress": bundle.progress.model_dump(mode="json"),
-        "verdict": bundle.verdict,
-        "error": bundle.error.model_dump(mode="json") if bundle.error else None,
+        "run_id": status_data["run_id"],
+        "status": status_data["status"],
+        "progress": status_data["progress"],
+        "verdict": status_data["verdict"],
+        "error": status_data["error"],
     }
 
 
@@ -812,7 +816,7 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
                     release_lease(lease)
 
         # Preserve run identity, original ModelRefs, preflight, and any live annotations
-        latest = store.load_run(run_id)
+        latest_anns = store.read_annotations(run_id)
         final_bundle.run_id = run_id
         if preflight_report is not None and "hf_hub" in {ref_a.kind, ref_b.kind}:
             # The first run downloads the model, so its commit is known only now. Later requests use it.
@@ -832,8 +836,8 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
         final_bundle.model_b = ref_b
         if preflight_report is not None and final_bundle.preflight is None:
             final_bundle.preflight = preflight_report
-        if latest.annotations and not final_bundle.annotations:
-            final_bundle.annotations = latest.annotations
+        if latest_anns and not final_bundle.annotations:
+            final_bundle.annotations = latest_anns
         final_bundle.status = "completed"
         final_bundle.metadata = {
             **bundle.metadata,

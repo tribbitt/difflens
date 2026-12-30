@@ -1711,3 +1711,49 @@ def test_failed_prompt_is_not_shown_as_unchanged(tmp_path: Path) -> None:
     [row] = store.list_run_summaries()
     assert row["outcomes"]["unreliable"] == 1 and row["outcomes"]["same"] == 0
     assert row["non_finite_prompts"] == 0
+
+
+def test_read_status_and_get_job_status_avoid_full_run_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status polling reads status.json + live.json without loading full run.json or prompt files."""
+    store = RunStore(home=tmp_path / "store")
+    _start_active_run(store)
+    store.update_progress(
+        "run_active",
+        RunProgress(stage="running", message="p0 done", completed_prompts=1, total_prompts=2),
+        prompt_result=_prompt_result(0),
+    )
+
+    # Spy on load_run to prove normal status polls never touch it
+    def _forbid_load_run(run_id: str) -> RunBundle:
+        raise AssertionError(f"load_run should not be called during normal status poll ({run_id})")
+
+    monkeypatch.setattr(store, "load_run", _forbid_load_run)
+
+    st = get_job_status("run_active", store=store)
+    assert st["status"] == "running"
+    assert st["progress"]["completed_prompts"] == 1
+    assert st["progress"]["message"] == "p0 done"
+
+    raw_st = store.read_status("run_active")
+    assert len(raw_st["prompt_summaries"]) == 1
+    assert raw_st["prompt_summaries"][0]["prompt_id"] == "p0"
+
+    # Terminal run also avoids load_run
+    done = _make_sample_bundle(run_id="run_done_status", status="completed", verdict="All good")
+    store.save_run(done)
+    st_done = get_job_status("run_done_status", store=store)
+    assert st_done["status"] == "completed"
+    assert st_done["verdict"] == "All good"
+
+    # Legacy run without status.json falls back cleanly to run.json
+    store.status_file("run_done_status").unlink()
+    st_legacy = get_job_status("run_done_status", store=store)
+    assert st_legacy["status"] == "completed"
+    assert st_legacy["verdict"] == "All good"
+
+    # read_annotations works without load_run
+    store.add_annotation("run_done_status", Annotation(prompt_id="p1", label="regression", note="checked"))
+    anns = store.read_annotations("run_done_status")
+    assert [a.note for a in anns] == ["checked"]

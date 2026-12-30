@@ -839,8 +839,13 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
     async def api_run_events(run_id: str, request: Request) -> StreamingResponse:
         from difflens.jobs import get_job_status
 
-        # Ensure run exists before opening stream
-        _load_run_or_404(app.state.store, run_id)
+        # Ensure run exists before opening stream (lightweight status check, never parses full run.json)
+        try:
+            app.state.store.read_status(run_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         async def event_stream():
             seen_prompts: set[str] = set()
@@ -850,37 +855,57 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
                     break
                 try:
                     await asyncio.to_thread(get_job_status, run_id, app.state.store)
-                    bundle = await asyncio.to_thread(app.state.store.load_run, run_id)
+                    st = await asyncio.to_thread(app.state.store.read_status, run_id)
                 except FileNotFoundError:
                     yield f"event: error\ndata: {json.dumps({'error': 'run not found'})}\n\n"
                     break
 
                 prog_payload = {
-                    "run_id": bundle.run_id,
-                    "status": bundle.status,
-                    "progress": bundle.progress.model_dump(),
+                    "run_id": st["run_id"],
+                    "status": st["status"],
+                    "progress": st["progress"],
                 }
                 prog_json = json.dumps(prog_payload)
                 if prog_json != last_progress_json:
                     last_progress_json = prog_json
                     yield f"event: progress\ndata: {prog_json}\n\n"
 
-                for p in bundle.prompts:
-                    if p.prompt_id not in seen_prompts:
-                        seen_prompts.add(p.prompt_id)
+                for entry in st.get("prompt_summaries") or ():
+                    pid = entry.get("prompt_id")
+                    if pid and pid not in seen_prompts:
+                        seen_prompts.add(pid)
                         summary = {
-                            "prompt_id": p.prompt_id,
-                            "tag": p.tag,
-                            "category": p.category,
-                            "check_delta": p.check_delta,
-                            "confident_flips": p.confident_flips,
-                            "mean_kl": p.mean_kl,
-                            "max_kl": p.max_kl,
-                            "triage_score": p.triage_score,
+                            "prompt_id": pid,
+                            "tag": entry.get("tag", "guard"),
+                            "category": entry.get("category"),
+                            "check_delta": entry.get("check_delta", "none"),
+                            "confident_flips": entry.get("confident_flips", 0),
+                            "mean_kl": entry.get("mean_kl") if entry.get("mean_kl") is not None else 0.0,
+                            "max_kl": entry.get("max_kl", 0.0),
+                            "triage_score": entry.get("triage_score", 0.0),
                         }
                         yield f"event: prompt\ndata: {json.dumps(summary)}\n\n"
 
-                if bundle.status in {"completed", "failed", "cancelled"}:
+                if st["status"] in {"completed", "failed", "cancelled"}:
+                    try:
+                        bundle = await asyncio.to_thread(app.state.store.load_run, run_id)
+                    except FileNotFoundError:
+                        yield f"event: error\ndata: {json.dumps({'error': 'run not found'})}\n\n"
+                        break
+                    for p in bundle.prompts:
+                        if p.prompt_id not in seen_prompts:
+                            seen_prompts.add(p.prompt_id)
+                            summary = {
+                                "prompt_id": p.prompt_id,
+                                "tag": p.tag,
+                                "category": p.category,
+                                "check_delta": p.check_delta,
+                                "confident_flips": p.confident_flips,
+                                "mean_kl": p.mean_kl,
+                                "max_kl": p.max_kl,
+                                "triage_score": p.triage_score,
+                            }
+                            yield f"event: prompt\ndata: {json.dumps(summary)}\n\n"
                     done_payload = {
                         "run_id": bundle.run_id,
                         "status": bundle.status,
