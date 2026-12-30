@@ -186,12 +186,73 @@ def test_damaged_window_state_gives_defaults(tmp_path: Path, text: str | None) -
         # Partly outside, larger than the screen, and smaller than the minimum.
         (WindowBounds(1380, 880, 1700, 1000), [LAPTOP], WindowBounds(1380, 880, 420, 289)),
         (WindowBounds(4000, 3000, 0, 0), [LAPTOP], WindowBounds(1800, 1169, 0, 0)),
-        (WindowBounds(10, 10, 5, 5), [LAPTOP], WindowBounds(1020, 680, 5, 5)),
+        (WindowBounds(10, 10, 5, 5), [LAPTOP], WindowBounds(400, 320, 5, 5)),
+        # The size of a small tile is not made larger.
+        (WindowBounds(480, 900, 8, 47), [LAPTOP], WindowBounds(480, 900, 8, 47)),
         (WindowBounds(1380, 880, 100, 50), [], WindowBounds(1380, 880)),
     ],
 )
 def test_clamp_window_bounds(bounds: WindowBounds, screens: list[ScreenRect], expected: WindowBounds) -> None:
     assert desktop.clamp_window_bounds(bounds, screens) == expected
+
+
+@pytest.fixture
+def macos_window(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
+    """A real NSWindow that never shows, so AppKit itself applies the frames. `end_live_resize` ends a drag of its edge."""
+    appkit = pytest.importorskip("AppKit")
+    style = appkit.NSWindowStyleMaskTitled | appkit.NSWindowStyleMaskResizable
+    native = appkit.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+        ((40, 40), (1000, 600)), style, appkit.NSBackingStoreBuffered, True
+    )
+    native.setReleasedWhenClosed_(False)
+    monkeypatch.setattr(desktop, "WINDOW_STATE_PATH", tmp_path / "window.json")
+
+    def end_live_resize() -> None:
+        center = pytest.importorskip("Foundation").NSNotificationCenter.defaultCenter()
+        center.postNotificationName_object_(appkit.NSWindowDidEndLiveResizeNotification, native)
+
+    return SimpleNamespace(native=native, end_live_resize=end_live_resize)
+
+
+def _saved_size() -> tuple[int, int]:
+    saved = desktop.load_window_bounds()
+    return saved.width, saved.height
+
+
+def test_a_tile_is_not_saved_as_the_window_size(macos_window: SimpleNamespace) -> None:
+    native = macos_window.native
+    native.setFrame_display_(((40, 40), (1000, 600)), False)
+    bounds = desktop._MacosBounds(macos_window)
+    bounds.track()
+    bounds.save()
+    assert _saved_size() == (1000, 600)
+
+    # A tiling manager sets the frame. The window can be smaller than its minimum, and the saved size stays.
+    native.setFrame_display_(((8, 8), (380, 500)), False)
+    bounds.save()
+    assert _saved_size() == (1000, 600)
+
+    native.setFrame_display_(((60, 60), (900, 500)), False)
+    macos_window.end_live_resize()
+    bounds.save()
+    assert _saved_size() == (900, 500)
+
+    # A move alone is saved.
+    native.setFrameOrigin_((90, 60))
+    bounds.save()
+    assert desktop.load_window_bounds().x == 90
+
+
+def test_a_zoomed_window_is_saved(macos_window: SimpleNamespace) -> None:
+    bounds = desktop._MacosBounds(macos_window)
+    bounds.track()
+    screen = macos_window.native.screen()
+    if screen is None:
+        pytest.skip("this machine has no screen")
+    visible = screen.visibleFrame()
+    macos_window.native.setFrame_display_(visible, False)
+    bounds.save()
+    assert _saved_size() == (int(visible.size.width), int(visible.size.height))
 
 
 def test_macos_screens_are_converted_to_top_left_origin(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -526,7 +587,8 @@ def fake_webview(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNames
     monkeypatch.setattr(desktop, "WINDOW_STATE_PATH", tmp_path / "window.json")
     monkeypatch.setattr(desktop, "_set_macos_app_name", lambda: None)
     monkeypatch.setattr(desktop, "_observe_macos_quit", lambda shutdown: None)
-    monkeypatch.setattr(desktop, "_observe_macos_launch", lambda window: None)
+    monkeypatch.setattr(desktop._LaunchFocus, "observe", lambda self: [])
+    monkeypatch.setattr(desktop._MacosBounds, "track", lambda self: setattr(self, "_size", (1380, 880)))
     monkeypatch.setattr(desktop, "_activate_macos_window", lambda window: None)
     monkeypatch.setattr(desktop, "_macos_window_bounds", lambda window: WindowBounds(1380, 880, 30, 40))
     return fake
@@ -549,6 +611,8 @@ def test_run_desktop_opens_ready_server_and_cleans_up(
 
     def on_start() -> None:
         seen.append(_get(fake_webview.url))
+        if sys.platform == "darwin":
+            fake_webview.window.events.before_show.handlers[-1]()  # keeps the first size
         assert fake_webview.window.events.closing.handlers[0]() is True
 
     fake_webview.on_start = on_start
@@ -558,7 +622,7 @@ def test_run_desktop_opens_ready_server_and_cleans_up(
     assert f"token={apps[0].state.auth_token}&desktop=1{INSET}#run/run_1" in fake_webview.url
     options = fake_webview.options
     assert (options["width"], options["height"], options["x"], options["y"]) == (1380, 880, 30, 40)
-    assert options["min_size"] == (1020, 680)
+    assert options["min_size"] == (400, 320)
     assert options["resizable"] and options["text_select"]
     assert options["background_color"] == desktop.theme_background()
     assert isinstance(options["js_api"], DesktopBridge)
@@ -636,6 +700,29 @@ def test_activate_macos_window_brings_window_to_front_and_focuses_content(monkey
     native.makeFirstResponder_.assert_called_once_with(content)
 
 
+def test_launch_focus_never_takes_the_focus_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    appkit = pytest.importorskip("AppKit")
+    blocks: dict[str, Any] = {}
+    center = MagicMock()
+    center.defaultCenter().addObserverForName_object_queue_usingBlock_.side_effect = (
+        lambda name, _object, _queue, block: blocks.update({name: block})
+    )
+    monkeypatch.setattr(pytest.importorskip("Foundation"), "NSNotificationCenter", center)
+    calls: list[Any] = []
+    monkeypatch.setattr(desktop, "_activate_macos_window", calls.append)
+    window = SimpleNamespace()
+    focus = desktop._LaunchFocus(window)
+    focus.observe()
+
+    blocks[appkit.NSApplicationDidFinishLaunchingNotification](None)
+    focus.take()  # macOS ignored the first call
+    assert calls == [window, window]
+    # The page can load late, or again, when the user is in another app.
+    blocks[appkit.NSApplicationDidBecomeActiveNotification](None)
+    focus.take()
+    assert calls == [window, window]
+
+
 def test_pywebview_has_the_drag_settings() -> None:
     assert {"DRAG_REGION_SELECTOR", "DRAG_REGION_DIRECT_TARGET_ONLY"} <= set(webview.settings)
 
@@ -693,6 +780,7 @@ def test_titlebar_has_an_empty_compact_toolbar_except_in_full_screen() -> None:
     assert native.toolbar() is None
     posted[appkit.NSWindowDidExitFullScreenNotification](None)
     assert native.toolbar() == toolbar
+    assert native.frame() == frame  # a tiling manager set it, so it must not change
 
 
 def test_background_follows_the_page_theme(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

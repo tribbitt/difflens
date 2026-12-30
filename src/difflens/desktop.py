@@ -38,7 +38,8 @@ APP_NAME = "DiffLens"
 BUNDLE_ID = "local.difflens.desktop"
 LOOPBACK_HOST = "127.0.0.1"
 DEFAULT_WIDTH, DEFAULT_HEIGHT = 1440, 960
-MIN_WIDTH, MIN_HEIGHT = 1020, 680
+# Small, because a window that cannot get as small as the tile of a tiling manager covers the window next to it.
+MIN_WIDTH, MIN_HEIGHT = 400, 320
 FALLBACK_BACKGROUND = "#0e0f11"
 WINDOW_STATE_PATH = Path("~/.config/difflens/window.json")
 
@@ -178,6 +179,45 @@ def _macos_window_bounds(window: Any) -> WindowBounds | None:
         x=int(frame.origin.x),
         y=int(primary.size.height - frame.origin.y - frame.size.height),
     )
+
+
+class _MacosBounds:
+    """Saves the frame of the native window, but only at a size that the user or DiffLens chose.
+
+    A tiling manager resizes the window from outside. Its tile would be an odd size on the next start, and the manager
+    may not run then, so the last chosen size stays saved.
+    """
+
+    def __init__(self, window: Any) -> None:
+        self._window = window
+        self._size: tuple[int, int] | None = None
+
+    def track(self) -> None:
+        """Take the first size, and follow each resize by hand. Call this on the main thread, before the window shows."""
+        from AppKit import NSWindowDidEndLiveResizeNotification
+        from Foundation import NSNotificationCenter
+
+        nswin = self._window.native
+        # AppKit makes a window that is too tall for its screen shorter when it shows. That is our size, too.
+        nswin.setFrame_display_(nswin.constrainFrameRect_toScreen_(nswin.frame(), nswin.screen()), False)
+        self._keep_size()
+        # Only a drag of the window edge sends this. A resize through the accessibility API does not.
+        NSNotificationCenter.defaultCenter().addObserverForName_object_queue_usingBlock_(
+            NSWindowDidEndLiveResizeNotification, nswin, None, lambda _: self._keep_size()
+        )
+
+    def _keep_size(self) -> None:
+        current = _macos_window_bounds(self._window)
+        if current is not None:
+            self._size = (current.width, current.height)
+
+    def save(self) -> None:
+        """Call this on the main thread."""
+        current = _macos_window_bounds(self._window)
+        if current is None:
+            return
+        if (current.width, current.height) == self._size or self._window.native.isZoomed():
+            save_window_bounds(current)
 
 
 # ---------------------------------------------------------------------------
@@ -603,14 +643,38 @@ def _activate_macos_window(window: Any) -> None:
             nswin.makeFirstResponder_(content)
 
 
-def _observe_macos_launch(window: Any) -> Any:
-    """Re-activate the window once Cocoa finishes launching. Keep the returned observer alive."""
-    from AppKit import NSApplicationDidFinishLaunchingNotification
-    from Foundation import NSNotificationCenter
+class _LaunchFocus:
+    """Gives the window the focus at launch, and never again.
 
-    return NSNotificationCenter.defaultCenter().addObserverForName_object_queue_usingBlock_(
-        NSApplicationDidFinishLaunchingNotification, None, None, lambda _: _activate_macos_window(window)
-    )
+    macOS can ignore the first calls, so `take` is called at each step of the launch. After the app was active once, a
+    call does nothing: the user, or a tiling manager, can have moved the focus to another app by then.
+    """
+
+    def __init__(self, window: Any) -> None:
+        self._window = window
+        self._was_active = False
+
+    def observe(self) -> list[Any]:
+        """Keep the returned observers alive."""
+        from AppKit import NSApplicationDidBecomeActiveNotification, NSApplicationDidFinishLaunchingNotification
+        from Foundation import NSNotificationCenter
+
+        center = NSNotificationCenter.defaultCenter()
+        return [
+            center.addObserverForName_object_queue_usingBlock_(name, None, None, block)
+            for name, block in (
+                (NSApplicationDidBecomeActiveNotification, lambda _: self._note_active()),
+                (NSApplicationDidFinishLaunchingNotification, lambda _: self.take()),
+            )
+        ]
+
+    def _note_active(self) -> None:
+        self._was_active = True
+
+    def take(self) -> None:
+        """Call this on the main thread."""
+        if not self._was_active:
+            _activate_macos_window(self._window)
 
 
 def _observe_macos_quit(shutdown: Callable[[], bool]) -> Any:
@@ -756,21 +820,19 @@ def run_desktop(run_id: str | None = None, *, port: int = 0, store: Any | None =
         if is_macos:
             from PyObjCTools import AppHelper
 
-            def save_bounds() -> None:
-                current = _macos_window_bounds(window)
-                if current is not None:
-                    save_window_bounds(current)
-
+            macos_bounds = _MacosBounds(window)
+            save_bounds = macos_bounds.save
+            focus = _LaunchFocus(window)
             quit_observer = _observe_macos_quit(shutdown)  # noqa: F841 - keeps the observer alive
-            launch_observer = _observe_macos_launch(window)  # noqa: F841 - keeps the observer alive
+            launch_observers = focus.observe()  # noqa: F841 - keeps the observers alive
             window.events.before_show += lambda: _set_macos_dark_appearance(saved_theme)
             window.events.before_show += lambda: _configure_macos_inset_titlebar(window)
-            window.events.shown += lambda: AppHelper.callAfter(_activate_macos_window, window)
+            window.events.before_show += macos_bounds.track
+            window.events.shown += lambda: AppHelper.callAfter(focus.take)
             window.events.shown += lambda: AppHelper.callAfter(
                 _extend_macos_menu, window.localization["cocoa.menu.edit"]
             )
-            if hasattr(window.events, "loaded"):
-                window.events.loaded += lambda: AppHelper.callAfter(_activate_macos_window, window)
+            window.events.loaded += lambda: AppHelper.callAfter(focus.take)
         else:
             frame = asdict(bounds)
             window.events.resized += lambda width, height: frame.update(width=int(width), height=int(height))
