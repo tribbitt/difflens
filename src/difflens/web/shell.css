@@ -126,9 +126,12 @@ html, body, .app { height: 100%; overflow: hidden; }
 .topbar > :last-child { margin-right: calc(-1 * var(--s2)); } /* its text ends at the edge of the page */
 .topbar > :is(.again, .export) { margin-left: calc(-1 * var(--s2)); }
 @container topbar (max-width: 760px) { .topbar-meta { display: none; } }
-@container topbar (max-width: 600px) {
-  .topbar-title, .search > :is(span, kbd), :is(.again, .export) > span { display: none; }
+@container topbar (max-width: 700px) {
+  :is(.again, .export) > span { display: none; }
   :is(.again, .export) { width: var(--h-control); padding: 0; }
+}
+@container topbar (max-width: 600px) {
+  .topbar-title, .search > :is(span, kbd) { display: none; }
   .search { justify-content: center; width: var(--h-control); padding: 0; }
 }
 /* The names of two models often differ only at the end. So each one gets a line of its own, and not a half of one. */
