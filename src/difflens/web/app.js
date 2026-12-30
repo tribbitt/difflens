@@ -103,7 +103,7 @@
   const toasts = new Map(); // "error" or "message" to the toast on the page, `{ el, timer }`
 
   /**
-   * Show a line under the page. A newer one of the same kind takes the place of the older one. `detail` is for the tooltip.
+   * Show a small card over the page. A newer one of the same kind takes the place of the older one. `detail` is for the tooltip.
    * An error, and a message with `isOfPage`, goes when the user opens another page.
    */
   function notify(text, kind, { detail, isOfPage = kind === "bad" } = {}) {
@@ -112,7 +112,7 @@
     const isNew = !toasts.has(slot);
     if (isNew) {
       // Someone who moves the pointer on it reads it. A toast that only came up under the pointer still leaves in time.
-      const el = h("div", { class: "toast", onpointermove: (ev) => { if (ev.movementX || ev.movementY) toasts.get(slot).isRead = true; }, onpointerleave: () => { toasts.get(slot).isRead = false; } });
+      const el = h("div", { class: `toast is-${slot}`, onpointermove: (ev) => { if (ev.movementX || ev.movementY) toasts.get(slot).isRead = true; }, onpointerleave: () => { toasts.get(slot).isRead = false; } });
       toasts.set(slot, { el, timer: null, isRead: false });
     }
     const toast = toasts.get(slot);

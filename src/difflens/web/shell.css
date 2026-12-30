@@ -4,7 +4,7 @@
 html, body, .app { height: 100%; overflow: hidden; }
 /* `clip` also stops scrolling from code, such as scrollIntoView. */
 .app { position: relative; display: grid; grid-template-columns: var(--dock) minmax(0, 1fr); overflow: clip; background: var(--bg-window); }
-.workspace { position: relative; grid-column: 2; display: grid; grid-template: var(--h-topbar) auto minmax(0, 1fr) auto / minmax(0, 1fr); min-width: 0; min-height: 0; background: var(--bg-window); box-shadow: -1px 0 var(--line); }
+.workspace { position: relative; grid-column: 2; display: grid; grid-template: var(--h-topbar) auto minmax(0, 1fr) / minmax(0, 1fr); min-width: 0; min-height: 0; background: var(--bg-window); box-shadow: -1px 0 var(--line); }
 .workspace-main { grid-row: 3; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); min-width: 0; min-height: 0; }
 .workspace-main > * { min-width: 0; min-height: 0; }
 
@@ -175,10 +175,19 @@ dialog[open] ~ .scrim { opacity: 1; transition: opacity var(--enter); }
 
 /* ---- toasts */
 
-/* A line under the page, and not over it, so it covers no control at any size. */
-.toasts { grid-row: 4; min-width: 0; background: var(--bg-raised); }
-.app[data-drawer] .toasts { padding-left: var(--w-sidebar); }
-.toast { --rise: 0; display: flex; gap: var(--s2); padding: 7px var(--s4); border-top: 1px solid var(--line-strong); transition: opacity var(--enter); }
-@starting-style { .toast { opacity: 0; } }
+/*
+ * A small card at the bottom left of the page. Nothing else has its buttons there: the X-ray and the setup check have theirs
+ * at the right, and the drawer moves the card to its side. It changes no layout.
+ */
+.toasts { position: absolute; z-index: 46; bottom: var(--s3); left: var(--s3); display: grid; gap: var(--s2); justify-items: start; max-width: min(420px, 100% - 2 * var(--s3)); pointer-events: none; }
+.app[data-drawer] .toasts { left: calc(var(--w-sidebar) + var(--s3)); max-width: min(420px, 100% - var(--w-sidebar) - 2 * var(--s3)); }
+/* Above the bar with the Compare button. */
+@media (max-width: 860px) { .app[data-page="new"] .toasts { bottom: 72px; } }
+/* No space beside the button of the X-ray, or beside the drawer, so above the last line of each. */
+@media (max-width: 560px) { .app[data-xray="open"] .toasts { bottom: 56px; } .app[data-drawer] .toasts { bottom: 56px; left: var(--s2); max-width: calc(var(--w-sidebar) - 2 * var(--s2)); } }
+.toast { --rise: 4px; display: flex; gap: var(--s2); max-width: 100%; padding: 7px var(--s3); background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: var(--r-panel); box-shadow: var(--shadow-pop); transition: opacity var(--enter), translate var(--enter); }
+/* An error can be long and has more in its tooltip. A short message lets the clicks through to what is under it. */
+.toast.is-error { pointer-events: auto; }
+@starting-style { .toast { opacity: 0; translate: 0 4px; } }
 .toast span { min-width: 0; max-height: 60px; overflow: auto; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .toast .icon { margin-top: 2px; }

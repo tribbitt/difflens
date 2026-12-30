@@ -621,6 +621,14 @@ FL.explain = (() => {
     return raw;
   }
 
+  /** Why a run of the list failed, and how far it came. The list has the text of the error, and its code only in newer rows. */
+  function failedRow(row, done) {
+    const { message = "", total_prompts: planned = 0 } = row.progress || {};
+    const code = row.error_code || (/out of memory/i.test(message) ? "OUT_OF_MEMORY" : /^model not found/i.test(message) ? "MODEL_NOT_FOUND" : null);
+    const reason = FAILURES[code] || MODEL_FAILURES[code] || (LOAD_ERROR.test(message) ? "A model could not be loaded" : "Run failed");
+    return done ? `${reason} · ${done} of ${Math.max(planned, done)} done` : reason;
+  }
+
   /** Headline of a run that did not complete, for the run view and the run list. */
   function unfinishedHeadline(status, done, planned, broke) {
     const total = Math.max(planned || 0, done);
@@ -752,7 +760,8 @@ FL.explain = (() => {
     const invalid = c?.unreliable || row.non_finite_prompts || 0;
 
     if (row.status !== "completed" || !total) {
-      return done("unfinished", row.status === "failed" ? "bad" : "neutral", unfinishedHeadline(row.status, finishedSoFar, row.progress?.total_prompts || row.total_prompts, broke));
+      if (row.status === "failed") return done("unfinished", "bad", failedRow(row, finishedSoFar));
+      return done("unfinished", "neutral", unfinishedHeadline(row.status, finishedSoFar, row.progress?.total_prompts || row.total_prompts, broke));
     }
     const counts = [[invalid, "invalid"], [broke, "regressed"], [c?.fixed, "fixed"], [c?.both_failed, "both failed"], [c?.changed, "changed"]]
       .filter(([k]) => k > 0).slice(0, 2).map(([k, text]) => `${k} ${text}`).join(" · ");

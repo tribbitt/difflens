@@ -68,13 +68,15 @@ test("a typed model is read like `parse_model_ref`", () => {
 });
 
 test("an unfinished run counts against its plan", () => {
-  const row = (status, done, plan) => FL.explain.summarizeRunRow({
-    status, model_a: "o/a", model_b: "o/b", total_prompts: done, outcomes: null, progress: { completed_prompts: done, total_prompts: plan },
+  const row = (status, done, plan, progress = {}, code = undefined) => FL.explain.summarizeRunRow({
+    status, model_a: "o/a", model_b: "o/b", total_prompts: done, outcomes: null, error_code: code, progress: { completed_prompts: done, total_prompts: plan, ...progress },
   }).headline;
   assert.equal(row("running", 6, 15), "6 of 15 done");
   assert.equal(row("cancelled", 1, 15), "Cancelled · 1 of 15 done");
   assert.equal(row("queued", 0, 15), "Waiting to start");
-  assert.equal(row("failed", 2, 15), "Run failed");
+  assert.equal(row("failed", 2, 15), "Run failed · 2 of 15 done");
+  assert.equal(row("failed", 0, 15, { message: "CUDA out of memory. Tried to allocate 2 GiB" }), "Out of GPU memory");
+  assert.equal(row("failed", 0, 15, {}, "MODEL_NOT_FOUND"), "A model was not found");
 });
 
 test("diffText keeps the whole text of both sides", () => {
