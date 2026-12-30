@@ -141,6 +141,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 
 /* Two sheets of the same height. A long answer scrolls inside its sheet, so the two stay side by side. */
 .answers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s3); }
+.answers.is-one { grid-template-columns: minmax(0, 1fr); }
 .answer { container: answer / inline-size; display: flex; flex-direction: column; min-width: 0; max-height: max(250px, 34vh); overflow: hidden; background: var(--bg-panel); border: 1px solid var(--line); border-radius: var(--r-panel); }
 .answer-head b { font-size: var(--fs-small); }
 .answer-head { display: flex; align-items: center; gap: var(--s2); flex: none; min-height: 34px; padding: 0 var(--s3); background: var(--bg-well); border-bottom: 1px solid var(--line); }

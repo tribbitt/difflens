@@ -543,9 +543,14 @@ FL.RunView = class RunView {
     const card = (key, text) => h("article", { class: "answer", "aria-label": `Answer of model ${key.toUpperCase()}` },
       h("div", { class: "answer-head" }, FL.charts.side(key), h("b", { class: "truncate", title: this.run[`model_${key}`].raw }, names[key]), !shared && ends[key] && this.endTag(ends[key], h("span", null, ends[key].short[0]), ends[key].short[1])),
       h("div", { class: "answer-body" }, text ? this.answerText(key, text, p[`segments_${key}`], runs) : h("span", { class: "muted" }, "Empty answer")));
+    // The same text, ended the same way, shows once.
+    const isOne = isSame && (shared || (!ends.a && !ends.b));
+    const both = isOne && h("article", { class: "answer", "aria-label": "Answer of both models" },
+      h("div", { class: "answer-head" }, FL.charts.side("a"), FL.charts.side("b"), h("b", null, "Both models wrote this")),
+      h("div", { class: "answer-body" }, b ? this.answerText("b", b, p.segments_b, null) : h("span", { class: "muted" }, "Empty answers")));
     return h("section", { class: `block answers-block ${this.tokens.length ? "" : "is-tall"}` },
       this.sectionHead("Answers", "answers", shared && this.endTag({ kind: ends.a.kind, title: ends.a.title === ends.b.title ? ends.a.title : `A: ${ends.a.title}. B: ${ends.b.title}.` }, shared), toggle), FL.charts.guideNote("answers"),
-      h("div", { class: "answers" }, card("a", a), card("b", b)));
+      h("div", { class: `answers ${isOne ? "is-one" : ""}` }, isOne ? both : [card("a", a), card("b", b)]));
   }
 
   /** The text of one answer, with changed words marked and its reasoning folded. */
