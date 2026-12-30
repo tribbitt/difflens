@@ -359,10 +359,12 @@ FL.RunView = class RunView {
     this.listEls.sort.value = sort;
     const rows = this.visiblePrompts();
     const scroll = list.scrollTop;
+    const focused = list.contains(document.activeElement) && document.activeElement; // moving a row drops its focus
     const empty = this.isRunning ? "Prompts show here when they finish." : prompts.length ? "No matches." : "No results.";
     if (rows.length) list.replaceChildren(...rows.map((p) => this.promptRow(p)));
     else FL.fill(list, h("p", { class: "empty" }, empty));
     list.scrollTop = scroll;
+    if (focused?.isConnected) focused.focus({ preventScroll: true });
   }
 
   /** A row from the cache if its prompt shows the same, else a new one. */
