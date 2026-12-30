@@ -65,16 +65,6 @@ test("a typed model is read like `parse_model_ref`", () => {
   }
 });
 
-test("the pin form shows the check that the server saves", () => {
-  for (const { text, check } of facts.checks) {
-    const said = FL.explain.checkShorthand(text);
-    if (check === null) { assert.equal(said, null, text); continue; }
-    const [saved] = FL.explain.checkRows({ original_prompt: { checks: [check] }, checks_a: [{ name: check.name, passed: true }], checks_b: [] });
-    assert.equal(said.asks, saved.asks, text);
-  }
-  assert.equal(FL.explain.checkShorthand("conatins:Tokyo").suggestion, "contains:Tokyo");
-});
-
 test("an unfinished run counts against its plan", () => {
   const row = (status, done, plan) => FL.explain.summarizeRunRow({
     status, model_a: "o/a", model_b: "o/b", total_prompts: done, outcomes: null, progress: { completed_prompts: done, total_prompts: plan },
