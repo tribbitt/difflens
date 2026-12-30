@@ -214,6 +214,8 @@ def _lexical_calibrated_divergence(text_a: str, text_b: str) -> float:
         return 0.0
     if not toks_a or not toks_b:
         return 10.0
+    if toks_a == toks_b:
+        return 0.0
 
     set_a, set_b = set(toks_a), set(toks_b)
     jaccard_dist = 1.0 - (len(set_a & set_b) / max(1, len(set_a | set_b)))

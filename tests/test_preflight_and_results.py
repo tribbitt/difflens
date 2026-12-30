@@ -1237,3 +1237,16 @@ def test_snippets_import_does_not_load_torch() -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "ok"
+
+
+def test_results_diff_identical_tokens_short_circuits_sequence_matcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Identical token sequences return 0.0 without running O(N^2) SequenceMatcher."""
+    import difflens.results_diff as rd_mod
+
+    def _forbid(*args: Any, **kwargs: Any):
+        raise AssertionError("SequenceMatcher should not run on identical token lists")
+
+    monkeypatch.setattr(rd_mod, "SequenceMatcher", _forbid)
+    assert rd_mod._lexical_calibrated_divergence("Hello, world! 42", "hello,   world! 42") == 0.0

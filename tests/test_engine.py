@@ -1668,3 +1668,78 @@ def test_forward_completion_logits_with_logits_to_keep_matches_full_forward_on_c
             assert torch.equal(fallback, full)
     finally:
         handle.unload()
+
+
+def test_chunked_token_diffs_rounding_and_binary_search_segment_mapping(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    """Chunked token diffs handle >1 chunk, NaN/Inf, vocab mismatch, 6-decimal top-k probs, and exact segment boundaries."""
+    from difflens.checks import segment_completion
+    from difflens.engine.diff_engine import _compute_lockstep_token_diffs_with_health, _map_tokens_to_segments
+    from difflens.schemas import ThresholdConfig, TokenDiff
+
+    tok = PreTrainedTokenizerFast.from_pretrained(str(tiny_checkpoints["model_a"]))
+    torch.manual_seed(7)
+    n_tok = 40  # Spans multiple 16-row chunks
+    v_a, v_b = 32, 40
+    la = torch.randn(n_tok, v_a, dtype=torch.float32) * 2.0
+    lb = torch.randn(n_tok, v_b, dtype=torch.float32) * 2.0
+    la[5, 0] = float("nan")
+    lb[19, 1] = float("inf")
+    ids = [i % v_a for i in range(n_tok)]
+
+    diffs, has_nf, nf_side = _compute_lockstep_token_diffs_with_health(
+        ids, la, lb, tok, tok, "b", ThresholdConfig()
+    )
+    assert len(diffs) == n_tok
+    assert has_nf is True and nf_side == "both"
+    assert diffs[5].kl == 100.0 and diffs[19].kl == 100.0
+    # Top-k probs are rounded to 6 decimals matching top1_prob_a / top1_prob_b
+    for td in diffs:
+        assert td.top_k_a[0].prob == td.top1_prob_a
+        assert td.top_k_b[0].prob == td.top1_prob_b
+        for c in td.top_k_a + td.top_k_b:
+            assert c.prob == round(c.prob, 6)
+
+    # Verify binary-search _map_tokens_to_segments matches brute-force prefix decoding on think/tool/answer text
+    sample_text = "<think>alpha beta gamma</think><tool_call>delta</tool_call>final answer here"
+    sample_ids = tok.encode(sample_text, add_special_tokens=False)
+    decoded = tok.decode(sample_ids, skip_special_tokens=True)
+    segs_fast = segment_completion(decoded)
+    segs_ref = segment_completion(decoded)
+    tds_fast = [
+        TokenDiff(
+            pos=i, token_id=tid, token_text="", kl=round(0.1 * (i + 1), 3),
+            prob_a=0.5, prob_b=0.5, top1_id_a=tid, top1_text_a="", top1_prob_a=0.5,
+            top1_id_b=tid, top1_text_b="", top1_prob_b=0.5,
+        )
+        for i, tid in enumerate(sample_ids)
+    ]
+    tds_ref = [td.model_copy(deep=True) for td in tds_fast]
+    _map_tokens_to_segments(sample_ids, tds_fast, segs_fast, tok)
+
+    # Brute-force reference
+    prev_len = 0
+    mids = []
+    for pos in range(len(sample_ids)):
+        cur_len = len(str(tok.decode(sample_ids[: pos + 1], skip_special_tokens=True)))
+        mids.append(prev_len + max(0, (cur_len - prev_len) // 2))
+        prev_len = cur_len
+    for pos, td in enumerate(tds_ref):
+        assigned = segs_ref[-1].kind
+        for sp in segs_ref:
+            if sp.start_char <= mids[pos] < sp.end_char:
+                assigned = sp.kind
+                break
+        td.segment = assigned
+    for sp in segs_ref:
+        idxs = [pos for pos, m in enumerate(mids) if sp.start_char <= m < sp.end_char]
+        if idxs:
+            sp.token_start, sp.token_end = idxs[0], idxs[-1] + 1
+            kls = [tds_ref[i].kl for i in idxs]
+            sp.mean_kl = round(sum(kls) / len(kls), 6)
+            sp.max_kl = round(max(kls), 6)
+
+    assert [t.segment for t in tds_fast] == [t.segment for t in tds_ref]
+    for a, b in zip(segs_fast, segs_ref):
+        assert (a.token_start, a.token_end, a.mean_kl, a.max_kl) == (b.token_start, b.token_end, b.mean_kl, b.max_kl)
