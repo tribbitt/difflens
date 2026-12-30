@@ -506,7 +506,8 @@ FL.explain = (() => {
     const takeaway = (kind, text, p = null) => ({ kind, text, promptId: p?.prompt_id ?? null });
 
     if (run.status !== "completed" || !total) {
-      const headline = unfinishedHeadline(run.status, total, run.coverage?.total_prompts || run.progress?.total_prompts, counts.broke);
+      // The run view shows the counts next to the headline, so it leaves them out here.
+      const headline = unfinishedHeadline(run.status, total, run.coverage?.total_prompts || run.progress?.total_prompts, 0);
       const failed = run.status === "failed";
       return done("unfinished", failed ? "bad" : "neutral", (failed && run.error?.message) || headline, []);
     }

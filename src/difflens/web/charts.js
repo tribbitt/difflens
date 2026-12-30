@@ -77,40 +77,61 @@ FL.charts = (() => {
     return `M${x} ${from}V${to + r * dir}Q${x} ${to} ${x + r} ${to}H${x + w - r}Q${x + w} ${to} ${x + w} ${to + r * dir}V${from}Z`;
   }
 
+  /** Class of a bar or a token fill for each step of the KL scale. The first two steps have none. */
+  const LEVEL_CLASS = ["is-small", "is-small", "is-moderate", "is-large", "is-extreme"];
+
   /**
    * Difference at each token of a prompt, on the fixed KL scale. A long text is put in bins, and each bin shows its
-   * largest value. A band under the bars marks the reasoning if there is any. The element has `select(pos)`.
+   * largest value. A band under the bars marks the reasoning if there is any. `levelOf(token)` gives the step that
+   * colors a bar, the same as the token's fill in the text. The element has `select(pos)` and `light(pos)`.
    */
-  function klTrace(prompt, { selectedPos = null, skipThink = false, onHover, onLeave, onPick }) {
+  function klTrace(prompt, { selectedPos = null, skipThink = false, levelOf, onHover, onLeave, onPick }) {
     const tokens = prompt.lockstep_tokens || [];
     const groups = I.segments(prompt);
     const hasBand = groups.length > 1;
     const plotH = 40;
-    let selected = selectedPos;
-    let currentBins = [];
-    let currentBars = [];
+    const TOP = 6; // room for the mark over the selected bar
+    const marks = { selected: selectedPos, lit: null };
+    let binOf = new Map(); // position of a token to the index of its bin
+    let bars = [];
+    let placeCursor = () => {};
     const value = (t) => I.tokenKl(t) ?? -1;
+    /** Put `cls` on the bar of the token at `pos` only. */
+    const mark = (key, cls, pos) => {
+      bars[binOf.get(marks[key])]?.classList.remove(cls);
+      marks[key] = pos;
+      bars[binOf.get(pos)]?.classList.add(cls);
+    };
 
     const host = responsive((width) => {
-      const step = Math.max(4, Math.min(14, width / tokens.length));
-      const perBin = Math.ceil(tokens.length / Math.floor(width / step));
+      // Bars of at least 3px, on whole pixels so they stay sharp. Few tokens get up to 14px each.
+      const perBin = Math.ceil(tokens.length / Math.max(1, Math.floor(width / 3)));
+      const count = Math.ceil(tokens.length / perBin);
+      const step = Math.max(1, Math.min(14, Math.floor(width / count)));
+      const w = Math.max(1, step - (step >= 6 ? 2 : 1));
       const bins = [];
+      binOf = new Map();
       for (let i = 0; i < tokens.length; i += perBin) {
         const group = tokens.slice(i, i + perBin);
+        for (const t of group) binOf.set(t.pos, bins.length);
         bins.push({ group, peak: group.reduce((a, b) => (value(b) > value(a) ? b : a)), flip: group.find((t) => t.is_rank1_flip && I.tokenKl(t) !== null) });
       }
-      const w = Math.max(2, step - 2);
-      const bars = bins.map(({ group, peak }, i) => {
+      bars = bins.map(({ peak }, i) => {
         const kl = I.tokenKl(peak);
         const barH = kl === null ? plotH : Math.max(2, I.klFraction(kl) * plotH);
-        const cls = [
-          kl === null ? "is-unknown" : ["is-small", "is-small", "is-moderate"][I.level(kl).step],
-          skipThink && peak.segment === "think" && "is-muted", group.some((t) => t.pos === selected) && "is-selected",
-        ];
+        const level = kl === null ? null : (levelOf ? levelOf(peak) : I.level(kl)).step;
+        const cls = [level === null ? "is-unknown" : LEVEL_CLASS[level], skipThink && peak.segment === "think" && "is-muted"];
         return s("path", { class: `trace-bar ${cls.filter(Boolean).join(" ")}`, d: barPath(i * step, w, plotH, plotH - barH) });
       });
-      currentBins = bins;
-      currentBars = bars;
+      for (const key of ["selected", "lit"]) bars[binOf.get(marks[key])]?.classList.add(key === "lit" ? "is-lit" : "is-selected");
+      // A mark over the selected bar, because a dark bar alone can look like a large difference.
+      const cursor = s("path", { class: "trace-cursor", d: "M-3.5 0H3.5L0 4Z" });
+      placeCursor = () => {
+        const i = binOf.get(marks.selected);
+        cursor.setAttribute("visibility", i === undefined ? "hidden" : "visible");
+        if (i !== undefined) cursor.setAttribute("transform", `translate(${i * step + w / 2} 0)`);
+      };
+      placeCursor();
 
       const x = (index) => Math.floor(index / perBin) * step;
       let from = 0;
@@ -123,27 +144,28 @@ FL.charts = (() => {
         return [s("rect", { class: `trace-band is-${group.kind}`, x: x0, y: plotH + 8, width: x1 - x0, height: 3, rx: 1.5 }), text && s("text", { class: "axis-text", x: x0, y: plotH + 25 }, text)];
       });
 
-      const svg = s("svg", { width, height: plotH + (hasBand ? 30 : 7), role: "img", "aria-label": "Difference at each token. The text below has the same data." },
-        s("line", { class: "axis", x1: 0, x2: bins.length * step - 2, y1: plotH + 0.5, y2: plotH + 0.5 }), bars,
-        bins.map((bin, i) => bin.flip && s("rect", { class: "flip-tick", x: i * step, y: plotH + 3, width: w, height: 2, rx: 1 })), bands);
+      const svg = s("svg", { width, height: TOP + plotH + (hasBand ? 30 : 7), role: "img", "aria-label": "Difference at each token. The text below has the same data." },
+        cursor, s("g", { transform: `translate(0 ${TOP})` },
+          s("line", { class: "axis", x1: 0, x2: bins.length * step - 2, y1: plotH + 0.5, y2: plotH + 0.5 }), bars,
+          bins.map((bin, i) => bin.flip && s("rect", { class: "flip-tick", x: i * step, y: plotH + 3, width: w, height: 2, rx: 1 })), bands));
       const at = (ev) => {
         const box = svg.getBoundingClientRect();
         const i = Math.min(bins.length - 1, Math.max(0, Math.floor((ev.clientX - box.left) / step)));
         return { i, token: bins[i].peak, rect: { left: box.left + i * step, top: box.top, bottom: box.bottom } };
       };
-      let lit = null;
-      const light = (bar) => { lit?.classList.remove("is-lit"); lit = bar; lit?.classList.add("is-lit"); };
-      svg.addEventListener("pointermove", (ev) => { const hit = at(ev); if (lit !== bars[hit.i]) { light(bars[hit.i]); onHover?.(hit.token, hit.rect); } });
-      svg.addEventListener("pointerleave", () => { light(null); onLeave?.(); });
+      let hovered = -1;
+      svg.addEventListener("pointermove", (ev) => {
+        const hit = at(ev);
+        if (hit.i === hovered) return;
+        hovered = hit.i;
+        onHover?.(hit.token, hit.rect);
+      });
+      svg.addEventListener("pointerleave", () => { hovered = -1; onLeave?.(); });
       svg.addEventListener("click", (ev) => onPick?.(at(ev).token));
       return svg;
-    }, "is-clickable", plotH + (hasBand ? 30 : 7));
-    host.select = (pos) => {
-      selected = pos;
-      for (let i = 0; i < currentBars.length; i++) {
-        currentBars[i].classList.toggle("is-selected", currentBins[i].group.some((t) => t.pos === selected));
-      }
-    };
+    }, "is-clickable", TOP + plotH + (hasBand ? 30 : 7));
+    host.select = (pos) => { mark("selected", "is-selected", pos); placeCursor(); };
+    host.light = (pos) => mark("lit", "is-lit", pos);
     return host;
   }
 

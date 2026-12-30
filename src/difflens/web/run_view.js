@@ -140,7 +140,8 @@ FL.RunView = class RunView {
     const { h, icon, explain, plural } = FL;
     const { run } = this;
     const story = explain.summarizeRun(run);
-    const marks = { bad: "alert", warn: "alert", good: "check", change: "changed", neutral: story.level === "unfinished" ? "info" : "equal" };
+    this.headline = story.headline;
+    const marks = { ...RunView.MARKS, neutral: story.level === "unfinished" ? "info" : "equal" };
     const point = ({ text, promptId }) => (promptId
       ? h("button", { type: "button", class: "takeaway", title: text, onclick: () => this.selectPrompt(promptId) }, h("span", null, text), icon("chevron"))
       : h("span", { class: "takeaway" }, text));
@@ -199,7 +200,10 @@ FL.RunView = class RunView {
       return h("li", { class: `stat ${tone}`, title: note }, filter && value > 0
         ? h("button", { type: "button", class: "stat-filter", "data-filter": filter, "aria-pressed": String(this.state.filter === filter), onclick: () => this.toggleFilter(filter) }, body) : body);
     };
+    // A failed run has the error as its headline, so say here how far it got.
+    const planned = Math.max(prompts.length, this.run.coverage?.total_prompts || this.run.progress?.total_prompts || 0);
     return h("ul", { class: "stats", "aria-label": "Results" },
+      this.run.status === "failed" && stat(null, `${prompts.length} of ${planned} done`, "Prompts that finished before the run failed", "is-zero"),
       checked.length ? stat(broke, "regressed", "Passed in A, failed in B", broke ? "is-bad" : "is-zero", "broke")
         : stat(null, "No checks", "No prompt has a check to pass or fail", "is-zero"),
       counts.fixed > 0 && stat(counts.fixed, "fixed", "Failed in A, passed in B", "is-good", "fixed"),
@@ -248,9 +252,11 @@ FL.RunView = class RunView {
     const [total, done] = [p.total_prompts || 0, p.completed_prompts || 0];
     const isKnown = total > 0 && done > 0;
     const stages = { queued: "Waiting to start", preflight: "Checking the setup", loading: "Loading the models", running: "Comparing", internals: "Reading the layers" };
+    // The headline above already says how many prompts are done, or that the run waits.
+    const stage = stages[p.stage] || "Working";
     FL.fill(box,
       h("div", { class: "progress-row" },
-        h("b", null, stages[p.stage] || "Working"), total > 0 && h("span", null, `${done} of ${total} prompts`),
+        stage !== this.headline && h("b", null, stage),
         h("span", { class: "muted truncate" }, p.message || ""), h("div", { class: "spacer" }),
         p.eta_sec > 0 && h("span", { class: "muted" }, `about ${duration(p.eta_sec)} left`),
         FL.isNum(p.vram_used_gb) && h("span", { class: "muted" }, `${num(p.vram_used_gb, 1)}${p.vram_total_gb ? ` of ${num(p.vram_total_gb, 1)}` : ""} GB`),
@@ -349,6 +355,7 @@ FL.RunView = class RunView {
       for (const row of this.els.prompts.querySelectorAll("[data-id]")) row.setAttribute("aria-current", String(row.dataset.id === id));
       this.renderDetail();
       this.els.detail.scrollTop = 0;
+      RunView.fadeIn(this.els.detail);
       this.autoOpenXray();
       if (matchMedia("(max-width: 760px)").matches) this.els.detail.scrollIntoView();
     }
@@ -373,7 +380,7 @@ FL.RunView = class RunView {
     this.detailKey = this.currentDetailKey();
     this.tokenEls = new Map();
     this.tokenByPos = new Map((p?.lockstep_tokens || []).map((t) => [t.pos, t]));
-    this.trace = this.stream = this.momentsBox = this.stepLabel = null;
+    this.trace = this.stream = this.momentsBox = this.stepLabel = this.hoveredPos = null;
     if (!p) {
       FL.fill(box, h("p", { class: "empty" }, this.isRunning ? "The first result opens here." : this.run.prompts.length ? "Choose a prompt." : "Nothing to compare."));
       return;
@@ -391,19 +398,23 @@ FL.RunView = class RunView {
     const hasInside = summary.top?.isFlip && last >= 0 && isOwn(summary.details[last]) && !isOwn(summary.details[last - 1] ?? "");
     const inside = hasInside && `Inside the models, at token ${summary.top.token.pos + 1}: ${more.pop()}`;
 
+    // The prompt list already shows the outcome as a badge. Here the sentence says it, with the same tone.
+    const { tone, label } = summary.status;
     FL.fill(box,
       h("div", { class: "detail-head" },
-        h("h2", { class: "detail-title", title: explain.promptTitle(p, 400) }, explain.promptTitle(p, 160)), this.statusBadge(p), h("div", { class: "spacer" }),
+        h("h2", { class: "detail-title", title: explain.promptTitle(p, 400) }, explain.promptTitle(p, 160)), h("div", { class: "spacer" }),
         this.isLiveHost && button("pin", "pin", "Pin", "x"), this.isLiveHost && button("annotate", "note", "Annotate", "a")),
       h("p", { class: "detail-tags tag" }, [p.prompt_id, tag, p.category].filter(Boolean).join(" · ")),
       this.state.form && this.renderForm(),
       this.annotationList(p),
-      h("div", { class: "summary" }, h("p", { class: "summary-text" }, summary.text), more.map((text) => h("p", null, text)), inside && h("p", { class: "is-inside" }, inside)),
+      h("div", { class: `summary is-${tone}` },
+        h("p", { class: "summary-text" }, h("span", { class: "summary-mark", role: "img", "aria-label": label, title: label }, icon(RunView.MARKS[tone])), summary.text),
+        more.map((text) => h("p", null, text)), inside && h("p", { class: "is-inside" }, inside)),
       format && this.formatBanner(p, format),
       summary.note && h("p", { class: "notice" }, icon("alert"), summary.note),
       this.promptBlock(p, format),
-      this.answers(p),
       this.checks(p),
+      this.answers(p),
       this.tokens.length ? this.tokenSection(p) : h("p", { class: "hint" }, this.run.mode === "results_diff" ? "Eval files have no token scores. Compare the models to get them." : "No token scores."));
   }
 
@@ -580,9 +591,10 @@ FL.RunView = class RunView {
     // Flat bars would only look like a fault. The text above says that nothing changed.
     const isFlat = tokens.every((t) => this.levelOf(t).step === 0);
 
-    this.trace = charts.klTrace(p, {
-      selectedPos: this.state.pos, skipThink,
-      onHover: (t, rect) => FL.showTip(this.tokenCard(t), rect), onLeave: FL.hideTip,
+    this.trace = isFlat ? null : charts.klTrace(p, {
+      selectedPos: this.state.pos, skipThink, levelOf: (t) => this.levelOf(t),
+      onHover: (t, rect) => { this.hoverToken(t.pos); FL.showTip(this.tokenCard(t), rect); },
+      onLeave: () => { this.hoverToken(null); FL.hideTip(); },
       onPick: (t) => { FL.hideTip(); this.openToken(this.refOf(t)); },
     });
     this.stream = h("div", {
@@ -591,8 +603,18 @@ FL.RunView = class RunView {
     }, this.streamNodes(p));
     this.wireStream(this.stream);
     this.momentsBox = h("div", { class: "moments" });
+    this.wireMoments(this.momentsBox);
 
-    const node = h("section", { class: "block" },
+    // One key for the chart and the text, next to the chart, because both use the same colors.
+    const legend = h("div", { class: "legend" },
+      !isFlat && [["is-moderate", "Noticeable"], ["is-large", "Strong"], ["is-extreme", "Different choice"]].map(([cls, text]) => h("span", { class: "legend-item" }, h("i", { class: `swatch tok ${cls}` }), text)),
+      tokens.some((t) => insights.tokenKl(t) === null) && h("span", { class: "legend-item" }, h("i", { class: "swatch tok is-unknown" }), "Not measured"),
+      steps > 0 && [
+        !isFlat && h("span", { class: "legend-item", title: "The models put different tokens first" }, h("i", { class: "swatch is-flip-tick" }), "Flip"),
+        h("span", { class: "legend-item" }, h("span", { class: "legend-rt" }, "Small text"), ` above: ${other}'s first choice`)]);
+    const scale = `Each bar is one token${tokens.length > 250 ? ", or the largest of a few next to each other" : ""}. The height is the KL on a square-root scale, full at KL ${insights.KL_FULL}.`;
+
+    const node = h("section", { class: `block tokens-block is-from-${this.side}` },
       this.sectionHead(["Token agreement ", h("span", { class: "agreement" }, explain.agreement(p).text, mean.kl !== null && h("span", { class: "muted", title: `${mean.label}. ${mean.detail}` }, ` · KL ${kl(mean.kl)}`))], "lockstep",
         reasoning && h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: skipThink, onchange: (ev) => this.setView({ skipThink: ev.target.checked }) }), "Skip reasoning"),
         steps > 0 && h("div", { class: "stepper" },
@@ -601,17 +623,30 @@ FL.RunView = class RunView {
           h("button", { type: "button", class: "btn btn-icon", title: "Jump to next token where models disagreed (n)", "aria-label": "Next flip", onclick: () => this.stepDisagreement(1) }, icon("chevron")))),
       h("p", { class: "guide-note" }, explain.lockstepContext(p, this.run)),
       reasoning && charts.headline(reasoning),
+      h("div", { class: "trace" }, h("div", { class: "trace-head" }, !isFlat && h("span", { class: "trace-title", title: scale }, "Difference by token"), legend), this.trace),
       this.momentsBox,
-      isFlat ? null : h("div", { class: "trace" }, h("div", { class: "trace-title" }, "Difference by token", h("span", { class: "guide-note" }, ". Taller means further apart.")), this.trace),
       this.stream,
-      h("div", { class: "legend" },
-        !isFlat && [["is-moderate", "Noticeable"], ["is-large", "Strong"], ["is-extreme", "Different choice"]].map(([cls, text]) => h("span", { class: "legend-item" }, h("i", { class: `swatch tok ${cls}` }), text)),
-        tokens.some((t) => insights.tokenKl(t) === null) && h("span", { class: "legend-item" }, h("i", { class: "swatch tok is-unknown" }), "Not measured"),
-        steps > 0 && h("span", { class: "legend-item" }, `Small text: ${other}'s choice`)),
       charts.guideNote("tokens"));
     this.renderMoments();
     this.showStep();
     return node;
+  }
+
+  /** Light one token in the text and in the chart, or none. */
+  hoverToken(pos) {
+    if (pos === this.hoveredPos) return;
+    this.tokenEls?.get(this.hoveredPos)?.classList.remove("is-hover");
+    this.hoveredPos = pos;
+    this.tokenEls?.get(pos)?.classList.add("is-hover");
+    this.trace?.light(pos);
+  }
+
+  wireMoments(box) {
+    box.addEventListener("pointerover", (ev) => {
+      const el = ev.target.closest?.(".moment");
+      this.hoverToken(el ? Number(el.dataset.pos) : null);
+    });
+    box.addEventListener("pointerleave", () => this.hoverToken(null));
   }
 
   /** The tokens to open first, so nobody has to find the X-ray by chance. */
@@ -660,11 +695,10 @@ FL.RunView = class RunView {
     const { level, change } = { level: this.levelOf(t), change: FL.insights.change(t) };
     const shown = t.token_text ? t.token_text.replace(/\n/g, "↵\n") : "∅";
     const cut = shown.includes("\n") ? shown.indexOf("\n") : shown.length; // a <ruby> cannot hold a line break
-    const other = this.side === "a" ? t.top1_text_b : t.top1_text_a;
     const isMuted = this.state.skipThink && t.segment === "think";
     const el = h("span", {
-      class: ["tok", !isMuted && level.tintClass, t.is_confident_flip && !isMuted && change === "flip" && "is-flip", t.pos === this.state.pos && "is-cursor"].filter(Boolean).join(" "), "data-pos": t.pos,
-    }, change === "flip" && !isMuted ? h("ruby", null, shown.slice(0, cut), h("rt", null, tokenText(other))) : shown.slice(0, cut), shown.slice(cut));
+      class: ["tok", !isMuted && level.tintClass, t.pos === this.state.pos && "is-cursor"].filter(Boolean).join(" "), "data-pos": t.pos,
+    }, change === "flip" && !isMuted ? h("ruby", null, shown.slice(0, cut), h("rt", null, RunView.clip(tokenText(this.side === "a" ? t.top1_text_b : t.top1_text_a)))) : shown.slice(0, cut), shown.slice(cut));
     this.tokenEls.set(t.pos, el);
     return el;
   }
@@ -679,12 +713,13 @@ FL.RunView = class RunView {
     };
     stream.addEventListener("pointerover", (ev) => {
       const [t, el, pos] = tokenAt(ev);
-      if (!t) { hoveredPos = null; FL.hideTip(); return; }
+      if (!t) { hoveredPos = null; this.hoverToken(null); FL.hideTip(); return; }
       if (pos === hoveredPos) return;
       hoveredPos = pos;
+      this.hoverToken(pos);
       FL.showTip(this.tokenCard(t), el.getClientRects()[0] || el.getBoundingClientRect());
     });
-    stream.addEventListener("pointerleave", () => { hoveredPos = null; FL.hideTip(); });
+    stream.addEventListener("pointerleave", () => { hoveredPos = null; this.hoverToken(null); FL.hideTip(); });
     stream.addEventListener("click", (ev) => {
       const [t] = tokenAt(ev);
       if (!t || String(getSelection())) return; // the user selected text to copy it
@@ -777,7 +812,7 @@ FL.RunView = class RunView {
     }
     const el = this.tokenEls.get(pos);
     el.classList.add("is-cursor");
-    this.trace.select(pos);
+    this.trace?.select(pos);
     this.showStep();
     this.markMoment();
     if (reveal) this.reveal(el, this.els.detail);
@@ -832,11 +867,20 @@ FL.RunView = class RunView {
 
   // ---------------------------------------------------------------- X-ray panel
 
-  setXrayOpen(isOpen) {
+  /**
+   * The panel takes width from the prompt, so its text wraps again. `anchor` stays where it was on the screen, so the
+   * token that the user clicked does not move away under the pointer.
+   */
+  setXrayOpen(isOpen, anchor = this.tokenEls?.get(this.state.pos)) {
     if (this.isXrayOpen === isOpen) return;
+    const pane = this.els.detail;
+    const view = anchor?.isConnected && pane.getBoundingClientRect();
+    const top = view && anchor.getBoundingClientRect().top;
+    const isInView = view && top >= view.top && top <= view.bottom;
     this.isXrayOpen = isOpen;
     this.root.classList.toggle("has-xray", isOpen);
     this.els.xray.hidden = !isOpen;
+    if (isInView) pane.scrollTop += anchor.getBoundingClientRect().top - top;
     this.host.onXray?.(isOpen);
     if (!isOpen) this.markMoment();
   }
@@ -847,7 +891,7 @@ FL.RunView = class RunView {
     const prompt = this.promptById(promptId);
     if (!prompt?.lockstep_tokens?.some((t) => t.pos === Number(pos)) || (prompt.lockstep_source === "a" ? "a" : "b") !== side) return;
     if (promptId !== this.state.promptId) this.selectPrompt(promptId);
-    this.setXrayOpen(true);
+    this.setXrayOpen(true, this.tokenEls?.get(Number(pos)));
     this.setToken(Number(pos), { reveal: true });
     this.host.onSelect?.(promptId, ref);
     if (!this.internalsOf(ref)) this.xray.load();
@@ -913,6 +957,21 @@ FL.RunView = class RunView {
 
   /** Until the user closes the X-ray panel. Each run has its own view, so this is shared and lasts until the window closes. */
   static canAutoOpen = true;
+
+  /** At most `max` characters. A long token above the text would push the words under it apart. The hover card has all of it. */
+  static clip(text, max = 10) {
+    const chars = Array.from(text);
+    return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : text;
+  }
+
+  /** A short fade for content that changed in place. It starts visible, so it never hides what the user asked for. */
+  static fadeIn(el) {
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    el.animate({ opacity: [0.55, 1] }, { duration: 140, easing: "cubic-bezier(0.2, 0, 0, 1)" });
+  }
+
+  /** Icon for each tone of an outcome. */
+  static MARKS = { bad: "alert", warn: "alert", good: "check", change: "changed", neutral: "equal" };
 
   /** Below this share of common words, the changed words are not marked at first. */
   static MARK_OVERLAP = 0.25;

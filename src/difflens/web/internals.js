@@ -87,6 +87,7 @@ FL.XrayPanel = class XrayPanel {
         h("div", { class: "spacer" }),
         h("button", { type: "button", class: "btn btn-quiet", title: "Copy Python code that repeats this measurement", onclick: () => this.copySnippet(ref) }, icon("copy"), "Copy Python")));
     this.el.querySelector(".xray-body").scrollTop = scroll;
+    if (!isSameToken) FL.RunView.fadeIn(this.el.querySelector(".xray-body"));
   }
 
   section(title, { technical, help, note, control }, ...body) {
