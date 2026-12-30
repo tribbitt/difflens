@@ -279,6 +279,26 @@
       if (el.getAttribute("href") === target) el.setAttribute("aria-current", "page");
       else el.removeAttribute("aria-current");
     }
+    holdTabStop();
+  }
+
+  /** The list is one stop for the Tab key: the open run, or the first one. The arrow keys move inside. */
+  function holdTabStop(at = null) {
+    const rows = [...byId("run-list").querySelectorAll(".run-item")];
+    const stop = at || rows.find((el) => el.hasAttribute("aria-current")) || rows[0];
+    for (const el of rows) el.tabIndex = el === stop ? 0 : -1;
+  }
+
+  function moveInRuns(ev) {
+    const rows = [...byId("run-list").querySelectorAll(".run-item")];
+    const at = rows.indexOf(document.activeElement);
+    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: rows.length - 1 }[ev.key];
+    if (at < 0 || to === undefined || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    ev.preventDefault();
+    ev.stopPropagation(); // the run view also uses the arrow keys
+    const next = rows[Math.max(0, Math.min(rows.length - 1, to))];
+    holdTabStop(next);
+    next.focus();
   }
 
   async function loadRuns() {
@@ -511,12 +531,15 @@
     }
   }
 
-  /** Open the launcher with the models, options and prompts of a run. Returns false if the run did not load. */
-  async function editRun(runId, prompts = "same") {
+  /**
+   * Open the launcher with the models, options and prompts of a run. `options` replaces options of the run, such as
+   * `{ sequential: true }`. Returns false if the run did not load.
+   */
+  async function editRun(runId, prompts = "same", options = {}) {
     try {
       const run = current?.run_id === runId ? current : await api(`/api/runs/${encodeURIComponent(runId)}`);
       location.hash = "#new";
-      launcher.prefillFromRun(run, prompts);
+      launcher.prefillFromRun(run, run.prompts?.length ? prompts : "smoke", options); // a run that failed early has no prompts
       return true;
     } catch (err) {
       notifyError(err);
@@ -537,6 +560,7 @@
 
   let page = null;
   function showPage(name) {
+    const isChange = page !== null && page !== name;
     page = name;
     appEl.dataset.page = name;
     for (const id of ["new", "run"]) byId(`view-${id}`).hidden = id !== name;
@@ -546,18 +570,22 @@
     else byId("new-comparison").removeAttribute("aria-current");
     renderTopbar();
     renderRuns();
+    // The next Tab goes on from the top of the new page, and not from the link or the button that opened it.
+    if (isChange) byId("main").focus({ preventScroll: true });
     requestAnimationFrame(() => { appEl.dataset.started = ""; }); // from now on, a page fades in
   }
 
   const DTYPES = { bf16: "bfloat16", fp16: "float16", fp32: "float32" };
 
-  /** Where and how the models ran, such as ["local", "mps", "float32"]. */
+  /** Where and how the models run. The device is not known before the end of the run. */
   function runtime(run) {
-    if (run.mode === "results_diff") return ["eval files"];
+    if (run.mode === "results_diff") return { where: "eval files" };
     const plan = run.preflight?.execution_plan;
     const meta = run.metadata || {};
     const dtype = String(meta.dtype || plan?.dtype || "").replace("torch.", "");
-    return [plan?.host || run.model_a.host || "local", meta.device || plan?.device, DTYPES[dtype] || dtype].filter(Boolean);
+    const join = (...parts) => parts.filter(Boolean).join(" · ");
+    const where = join(plan?.host || run.model_a.host || "local", meta.device || plan?.device);
+    return { where, detail: join(where, DTYPES[dtype] || dtype) };
   }
 
   function setTitle(text) {
@@ -582,6 +610,7 @@
       return;
     }
     const { a, b } = FL.explain.names(current);
+    const { where, detail = where } = runtime(current);
     setTitle(`${a} → ${b}`);
     const model = (side, name, ref) => h("span", { class: "pair-model", title: `Model ${side.toUpperCase()}: ${ref.raw}` },
       h("span", { class: `side is-${side}`, "aria-hidden": "true" }, side.toUpperCase()), h("span", { class: "truncate" }, name));
@@ -589,7 +618,7 @@
     const canEdit = current.mode === "gpu_diff" && !LIVE.has(current.status);
     fill(byId("topbar"),
       canEdit ? h("button", { type: "button", class: "pair is-button", title: `Change models or run again\nA: ${current.model_a.raw}\nB: ${current.model_b.raw}`, onclick: () => editRun(current.run_id) }, pair, icon("note")) : h("div", { class: "pair" }, pair),
-      h("span", { class: "topbar-meta pywebview-drag-region", title: runtime(current).join(" · ") }, runtime(current).slice(0, 2).join(" · ")),
+      h("span", { class: "topbar-meta pywebview-drag-region", title: detail }, where),
       h("div", { class: "spacer pywebview-drag-region" }), search,
       h("button", { type: "button", class: "btn", disabled: !current.prompts?.length, title: "Save as one HTML file", onclick: () => exportRun(current.run_id) }, "Export"));
   }
@@ -735,6 +764,8 @@
     byId("toggle-sidebar").focus();
   }, { capture: true });
   byId("run-filter").addEventListener("input", () => renderRuns());
+  byId("run-list").addEventListener("keydown", moveInRuns);
+  byId("skip").addEventListener("click", () => byId("main").focus());
   FL.controls.popover(byId("host"), byId("host-panel"), { beforeOpen: openHostPanel });
   document.querySelectorAll("dialog").forEach((dialog) => dialog.addEventListener("click", (ev) => { if (ev.target === dialog) dialog.close(); }));
 

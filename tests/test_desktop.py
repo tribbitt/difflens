@@ -723,6 +723,15 @@ def test_launch_focus_never_takes_the_focus_twice(monkeypatch: pytest.MonkeyPatc
     assert calls == [window, window]
 
 
+def test_tab_reaches_links_and_buttons() -> None:
+    webkit = pytest.importorskip("WebKit")
+    configuration = webkit.WKWebViewConfiguration.alloc().init()
+    page = webkit.WKWebView.alloc().initWithFrame_configuration_(((0, 0), (100, 100)), configuration)
+    assert not page.configuration().preferences().tabFocusesLinks()
+    desktop._let_tab_reach_all_controls(SimpleNamespace(native=SimpleNamespace(contentView=lambda: page)))
+    assert page.configuration().preferences().tabFocusesLinks()
+
+
 def test_pywebview_has_the_drag_settings() -> None:
     assert {"DRAG_REGION_SELECTOR", "DRAG_REGION_DIRECT_TARGET_ONLY"} <= set(webview.settings)
 

@@ -570,6 +570,11 @@ def _configure_macos_inset_titlebar(window: Any) -> None:
     )
 
 
+def _let_tab_reach_all_controls(window: Any) -> None:
+    """Without this, the Tab key in WebKit stops only at text fields, and skips links and buttons. Runs on the main thread."""
+    window.native.contentView().configuration().preferences().setTabFocusesLinks_(True)
+
+
 def _run_macos_titlebar_double_click(window: Any) -> None:
     """Zoom or minimize the window, as set in System Settings. Runs on the main thread."""
     from Foundation import NSUserDefaults
@@ -833,6 +838,7 @@ def run_desktop(run_id: str | None = None, *, port: int = 0, store: Any | None =
                 _extend_macos_menu, window.localization["cocoa.menu.edit"]
             )
             window.events.loaded += lambda: AppHelper.callAfter(focus.take)
+            window.events.loaded += lambda: AppHelper.callAfter(_let_tab_reach_all_controls, window)  # the page is in the window now
         else:
             frame = asdict(bounds)
             window.events.resized += lambda width, height: frame.update(width=int(width), height=int(height))
