@@ -247,26 +247,40 @@ FL.RunView = class RunView {
     return h("dl", { class: "facts" }, rows.map(([name, value]) => [h("dt", null, name), h("dd", null, value || "–")]));
   }
 
+  /**
+   * The bar under the story while the run is live. Progress comes often, so the row stays and only its text
+   * changes: a rebuilt button would lose a click that is under way, and the focus.
+   */
   renderProgress() {
     const { h, duration, num } = FL;
     const box = this.els.progress;
     box.hidden = !this.isRunning;
-    if (box.hidden) { FL.fill(box); return; }
+    if (box.hidden) { FL.fill(box); this.progressEls = null; return; }
+    if (!this.progressEls) {
+      const els = this.progressEls = {
+        stage: h("b"), message: h("span", { class: "muted truncate" }), eta: h("span", { class: "muted" }), memory: h("span", { class: "muted" }),
+        cancel: this.isLiveHost && h("button", { type: "button", class: "btn", onclick: (ev) => { ev.currentTarget.disabled = true; this.cancelRun(); } }, "Cancel run"),
+        meter: h("div", { class: "meter", role: "progressbar", "aria-label": "Run progress", "aria-valuemin": 0 }), bar: h("i"),
+      };
+      els.meter.append(els.bar);
+      FL.fill(box, h("div", { class: "progress-row" }, els.stage, els.message, h("div", { class: "spacer" }), els.eta, els.memory, els.cancel), els.meter);
+    }
+    const els = this.progressEls;
     const p = this.run.progress || {};
     const [total, done] = [p.total_prompts || 0, p.completed_prompts || 0];
     const isKnown = total > 0 && done > 0;
     const stages = { queued: "Waiting to start", preflight: "Checking the setup", loading: "Loading the models", running: "Comparing", internals: "Reading the layers" };
-    // The headline above already says how many prompts are done, or that the run waits.
     const stage = stages[p.stage] || "Working";
-    FL.fill(box,
-      h("div", { class: "progress-row" },
-        stage !== this.headline && h("b", null, stage),
-        h("span", { class: "muted truncate" }, p.message || ""), h("div", { class: "spacer" }),
-        p.eta_sec > 0 && h("span", { class: "muted" }, `about ${duration(p.eta_sec)} left`),
-        FL.isNum(p.vram_used_gb) && h("span", { class: "muted" }, `${num(p.vram_used_gb, 1)}${p.vram_total_gb ? ` of ${num(p.vram_total_gb, 1)}` : ""} GB`),
-        this.isLiveHost && h("button", { type: "button", class: "btn", onclick: (ev) => { ev.currentTarget.disabled = true; this.cancelRun(); } }, "Cancel run")),
-      h("div", { class: `meter ${isKnown ? "" : "is-waiting"}`, role: "progressbar", "aria-label": "Run progress", "aria-valuemin": 0, "aria-valuemax": total || 1, "aria-valuenow": isKnown ? done : null },
-        h("i", { style: { width: isKnown ? `${(done / total) * 100}%` : "100%" } })));
+    // The headline above already says how many prompts are done, or that the run waits.
+    els.stage.textContent = stage === this.headline ? "" : stage;
+    els.message.textContent = p.message || "";
+    els.eta.textContent = p.eta_sec > 0 ? `about ${duration(p.eta_sec)} left` : "";
+    els.memory.textContent = FL.isNum(p.vram_used_gb) ? `${num(p.vram_used_gb, 1)}${p.vram_total_gb ? ` of ${num(p.vram_total_gb, 1)}` : ""} GB` : "";
+    els.meter.classList.toggle("is-waiting", !isKnown);
+    els.meter.setAttribute("aria-valuemax", total || 1);
+    if (isKnown) els.meter.setAttribute("aria-valuenow", done);
+    else els.meter.removeAttribute("aria-valuenow");
+    els.bar.style.width = isKnown ? `${(done / total) * 100}%` : "100%";
   }
 
   async cancelRun() {
@@ -280,7 +294,7 @@ FL.RunView = class RunView {
       this.host.onRunChange?.(fresh);
     } catch (err) {
       this.notify(err.message, "bad");
-      if (this.run) this.renderProgress();
+      if (this.progressEls?.cancel) this.progressEls.cancel.disabled = false;
     }
   }
 
