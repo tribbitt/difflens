@@ -315,16 +315,6 @@ def _check_forced_token_bounds(
         )
 
 
-def _summarize_run(item: Any) -> dict[str, Any]:
-    if isinstance(item, RunBundle):
-        from difflens.storage import RunStore
-
-        return RunStore._bundle_summary(item)
-    if isinstance(item, dict):
-        return item
-    return dict(item)
-
-
 def _discover_recent_models(store: Any) -> list[dict[str, Any]]:
     """Return deduplicated recent models from stored runs and the local Hugging Face cache."""
     models: list[dict[str, Any]] = []

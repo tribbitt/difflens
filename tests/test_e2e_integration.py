@@ -413,7 +413,7 @@ def test_final_review_p0_and_p1_regressions(tmp_path: Path) -> None:
 
     from difflens.engine.hooks import _apply_final_norm_fp32
     from difflens.preflight import _estimate_params_and_vram
-    from difflens.schemas import Annotation, ModelRef, PromptDiffResult, RunBundle, TokenDiff
+    from difflens.schemas import ModelRef, PromptDiffResult, RunBundle, TokenDiff
 
     # P0-1: Qwen3.5/Qwen4 style RMSNorm (`1 + w`) must be exact via real module forward()
     class _Qwen35RMSNorm(torch.nn.Module):

@@ -41,7 +41,7 @@ details[open] > summary .twist, [aria-expanded="true"] > .twist { transform: rot
 
 /* The window is chrome, not a document: only content can be selected. */
 .app, .topbar { user-select: none; -webkit-user-select: none; }
-.output-body, .prompt-text, .text-block, .story-text, .tok-chip, .finding-text, .popover, code { user-select: text; -webkit-user-select: text; }
+.prompt-text, .text-block, .tok-chip, .finding-text, .popover, code { user-select: text; -webkit-user-select: text; }
 
 /* ---- buttons */
 
@@ -151,9 +151,8 @@ kbd { min-width: 18px; padding: 0 var(--s1); line-height: 16px; text-align: cent
 /* ---- small parts */
 
 .side { display: inline-grid; place-items: center; flex: none; width: 16px; height: 16px; border-radius: var(--r-small); font: 700 11px/1 var(--sans); color: var(--on-side); }
-.side-key { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 2px; }
-:is(.side, .side-key).is-a { background: var(--side-a); }
-:is(.side, .side-key).is-b { background: var(--side-b); }
+.side.is-a { background: var(--side-a); }
+.side.is-b { background: var(--side-b); }
 .side.is-a, .side.is-b { color: var(--on-side); }
 .tok-chip { display: inline-block; max-width: 160px; padding: 0 5px; overflow: hidden; text-overflow: ellipsis; white-space: pre; vertical-align: bottom; line-height: 20px; color: var(--ink); background: var(--bg-active); border-radius: var(--r-small); }
 .tag { font-size: var(--fs-small); color: var(--ink-3); white-space: nowrap; }
@@ -185,11 +184,6 @@ ins { background: var(--side-b-soft); }
   color: var(--ink-2); background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: var(--r-panel); box-shadow: var(--shadow-pop);
 }
 .tip.is-open { visibility: visible; }
-.tip-head { display: flex; align-items: center; gap: var(--s2); color: var(--ink); font-weight: 600; }
-.tip-cols { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s4); margin: var(--s2) 0; }
-.tip-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s2); font-size: var(--fs-small); }
-.tip-row.is-top { color: var(--ink); font-weight: 600; }
-.tip-foot { display: flex; align-items: center; gap: var(--s2); padding-top: var(--s2); font-size: var(--fs-small); border-top: 1px solid var(--line); }
 .xray-pill { display: inline-flex; align-items: center; gap: var(--s1); height: 18px; padding: 0 7px; font-size: var(--fs-small); font-weight: 600; color: var(--on-primary); background: var(--primary); border-radius: 9px; }
 .xray-pill .icon { width: 12px; height: 12px; }
 

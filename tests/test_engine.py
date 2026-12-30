@@ -44,7 +44,6 @@ from difflens.engine.hooks import clamp_token_ids, input_vocab_size
 from difflens.schemas import (
     CheckSpec,
     LayerDLAPoint,
-    ModelRef,
     PromptItem,
     RunProgress,
     SamplingConfig,

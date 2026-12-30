@@ -10,3 +10,4 @@ build/
 *.html
 !src/difflens/web/*.html
 .DS_Store
+.claude/
