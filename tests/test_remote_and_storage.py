@@ -2470,3 +2470,36 @@ def test_browse_local_config_size_limit_and_single_read(
     assert resolved_reads.count((ml_dir / "config.json").resolve()) == 1
     assert resolved_reads.count((app_dir / "config.json").resolve()) == 1
     assert resolved_reads.count((huge_dir / "config.json").resolve()) == 0
+
+
+def test_bundle_summary_includes_error_code_and_preserves_legacy_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_bundle_summary stores error_code for failed runs; old index rows without it are not refilled."""
+    from difflens.schemas import StructuredError
+
+    store = RunStore(home=tmp_path / "store")
+    ok_bundle = _make_sample_bundle(run_id="run_ok_ec", fingerprint="fp_ok_ec")
+    store.save_run(ok_bundle)
+
+    failed_bundle = _make_sample_bundle(run_id="run_fail_ec", fingerprint="fp_fail_ec")
+    failed_bundle.status = "failed"
+    failed_bundle.error = StructuredError(error_code="MODEL_NOT_FOUND", message="Model not found")
+    store.save_run(failed_bundle)
+
+    summaries = {s["run_id"]: s for s in store.list_run_summaries()}
+    assert summaries["run_ok_ec"]["error_code"] is None
+    assert summaries["run_fail_ec"]["error_code"] == "MODEL_NOT_FOUND"
+
+    # Simulate an older index.json row without "error_code" and ensure list_run_summaries does not refill it
+    index = store._read_index()
+    index["runs"]["run_fail_ec"].pop("error_code")
+    store._write_index(index)
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("list_run_summaries should not load run.json to refill missing error_code")
+
+    monkeypatch.setattr(store, "load_run", _boom)
+    legacy_summaries = {s["run_id"]: s for s in store.list_run_summaries()}
+    assert "error_code" not in legacy_summaries["run_fail_ec"]
+    assert "error_code" not in store._read_index()["runs"]["run_fail_ec"]

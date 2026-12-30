@@ -278,6 +278,7 @@ class RunStore:
             "updated_at": bundle.updated_at,
             "duration_sec": bundle.duration_sec,
             "verdict": bundle.verdict,
+            "error_code": bundle.error.error_code if bundle.error else None,
             "model_a": bundle.model_a.raw,
             "model_b": bundle.model_b.raw,
             "mode": bundle.mode,
