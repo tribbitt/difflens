@@ -76,10 +76,13 @@ FL.XrayPanel = class XrayPanel {
 
     FL.fill(this.el,
       h("div", { class: "xray-head" },
+        // Shows only when the panel takes the whole pane. It names the prompt under it, which j and k change.
+        h("button", { type: "button", class: "btn btn-quiet xray-back", title: "Back to the prompt (Esc)", "aria-label": "Back to the prompt", onclick: () => view.closeXray() },
+          icon("chevron", "is-left"), h("span", null, FL.explain.promptTitle(view.prompt, 60))),
         h("h2", null, "X-ray"), FL.helpButton("xray"), tokenChip(t.token_text),
         h("span", { class: "tag" }, `token ${t.pos + 1} of ${view.tokens.length}`),
         h("div", { class: "spacer" }),
-        h("button", { type: "button", class: "btn btn-icon", "aria-label": "Close X-ray", title: "Close (Esc)", onclick: () => view.closeXray() }, icon("close"))),
+        h("button", { type: "button", class: "btn btn-icon xray-close", "aria-label": "Close X-ray", title: "Close (Esc)", onclick: () => view.closeXray() }, icon("close"))),
       h("div", { class: "xray-body" }, this.snippetBlock(ref), this.oddsSection(odds), this.rebranchSection(ref, odds),
         data ? this.layerSections(data) : this.missingLayers(ref), this.technicalDetail(t, ref, data)),
       view.isLiveHost && h("div", { class: "xray-foot" },

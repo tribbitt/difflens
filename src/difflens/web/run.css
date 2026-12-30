@@ -7,7 +7,7 @@
 .guide-note { font-size: var(--fs-small); line-height: 16px; color: var(--ink-2); }
 :root[data-guide="off"] .guide-note { display: none; }
 
-.run { display: grid; grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr); height: 100%; min-width: 0; min-height: 0; }
+.run { container: run / inline-size; display: grid; grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr); height: 100%; min-width: 0; min-height: 0; }
 /* Fixed rows: a hidden progress bar must not move the panes into a row that does not grow. */
 .story { grid-row: 1; }
 .run-progress { grid-row: 2; }
@@ -253,6 +253,8 @@ rt { padding: 0 2px 5px; font: var(--fs-small)/1 var(--mono); color: var(--side-
 }
 .xray-head { display: flex; align-items: center; gap: var(--s2); flex: none; min-height: 46px; padding: var(--s2) var(--s2) var(--s2) var(--s4); background: var(--bg-panel); border-bottom: 1px solid var(--line); }
 .xray-head h2 { font-size: var(--fs-title); }
+.xray-back { display: none; min-width: 0; max-width: 45%; margin-left: calc(-1 * var(--s2)); padding: 0 var(--s2) 0 var(--s1); }
+.xray-back > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .xray-head .tok-chip { flex: 0 1 auto; min-width: 24px; }
 .xray-body { position: relative; flex: 1; min-height: 0; padding-bottom: var(--s5); overflow: auto; }
 .xray-section { display: grid; gap: 10px; padding: var(--s4) var(--s4) 20px; border-bottom: 1px solid var(--line); }
@@ -378,10 +380,22 @@ rt { padding: 0 2px 5px; font: var(--fs-small)/1 var(--mono); color: var(--side-
 /* ---- small windows */
 
 @media (max-height: 760px) { .story .guide-note { display: none; } }
-@media (max-width: 1079px) {
-  :root { --w-prompts: 248px; }
+@media (max-width: 1079px) { :root { --w-prompts: 248px; } }
+/*
+ * The X-ray never covers the prompt it explains. Without room for three panes it takes the place of the prompt
+ * list, and without room for two it takes the whole pane. RunView.PANES has the same widths.
+ */
+@container run (max-width: 1059px) {
+  .has-xray .run-body { grid-template-columns: minmax(0, 1fr) var(--w-xray); }
+  .has-xray .prompts { display: none; }
+}
+@container run (max-width: 799px) {
+  /* Under the panel nothing moves, so the prompt is where it was when the panel closes. */
   .has-xray .run-body { grid-template-columns: var(--w-prompts) minmax(0, 1fr); }
-  .xray { position: absolute; z-index: 20; inset: 0 0 0 auto; width: min(var(--w-xray), 100%); box-shadow: var(--shadow-pop); }
+  .has-xray .prompts { display: flex; }
+  .xray { position: absolute; z-index: 20; inset: 0; border-left: 0; }
+  .xray-head .xray-close { display: none; }
+  .xray-head .xray-back { display: inline-flex; }
 }
 @media (max-width: 860px) { .report-meta { display: none; } }
 @media (max-width: 760px) {
@@ -389,7 +403,7 @@ rt { padding: 0 2px 5px; font: var(--fs-small)/1 var(--mono); color: var(--side-
   .report, .report .run { height: auto; }
   .run-body, .has-xray .run-body { grid-template: auto auto / minmax(0, 1fr); }
   .prompts { max-height: 40vh; border-right: 0; border-bottom: 1px solid var(--line); }
-  .xray { position: fixed; }
+  body:has(.report) .xray { position: fixed; }
   .report-pair { overflow: hidden; }
 }
 @media print {

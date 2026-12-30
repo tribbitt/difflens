@@ -962,7 +962,8 @@ FL.RunView = class RunView {
     const ranked = this.tokens.length ? FL.explain.rankedTokens(this.prompt, this.run) : [];
     const ready = ranked.find((entry) => entry.isReady);
     const entry = ready || ranked[0];
-    const canOpen = RunView.canAutoOpen && ready && matchMedia("(min-width: 1400px)").matches;
+    // Only where the panel fits next to the prompt list, so opening it by itself never hides or covers anything.
+    const canOpen = RunView.canAutoOpen && ready && this.root.clientWidth >= RunView.PANES.three;
     if (!entry || !(this.isXrayOpen || canOpen)) { this.setXrayOpen(false); return; }
     this.setXrayOpen(true);
     this.setToken(entry.token.pos);
@@ -1011,6 +1012,9 @@ FL.RunView = class RunView {
     for (const p of prompts) list.push({ group: "Prompts", text: explain.promptTitle(p), run: () => this.selectPrompt(p.prompt_id), note: `${p.prompt_id}, ${explain.promptStatus(p).label}`, key: "" });
     return list;
   }
+
+  /** Widths of the run pane that hold the prompt list, the prompt and the X-ray, or the prompt and the X-ray. As in run.css. */
+  static PANES = { three: 1060, two: 800 };
 
   /** Until the user closes the X-ray panel. Each run has its own view, so this is shared and lasts until the window closes. */
   static canAutoOpen = true;
