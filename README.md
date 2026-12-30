@@ -1,37 +1,180 @@
 # DiffLens
 
-`git diff` for LLM checkpoints — catch setup bugs in 2 seconds, pinpoint which prompts regressed, and click any flipped token to X-ray the exact layers behind the shift, locally or over SSH.
+DiffLens compares two language models: the one you had, and the one you just trained. It gives both the same prompts, shows
+which answers got worse, and lets you open any token to see the layers where the models part.
 
-## Quick Start
+![A finished run: the prompts on the left, both answers in the middle, and the layers of one token on the right](docs/run.png)
+
+You can use it as a desktop app, in a browser, or from the command line. Runs stay on your machine, in `~/.cache/difflens`.
+
+## Install
+
+You need macOS or Linux, Python 3.11 or later, and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-# Install with ML runtime
+git clone https://github.com/tribbitt/difflens.git
+cd difflens
+uv venv --python 3.12
+source .venv/bin/activate
 uv pip install -e ".[ml]"
-
-# Static preflight (<2s, 0 VRAM)
-difflens check ./base-ckpt ./sft-ckpt
-
-# Zero-GPU eval/rollout diff
-difflens diff --results eval_a.jsonl eval_b.jsonl
-
-# Full GPU checkpoint diff (local or over SSH)
-difflens diff meta-llama/Llama-3.1-8B-Instruct h100:runs/lora-v2
-
-# Launch native desktop app (falls back to browser on headless/SSH machines)
-difflens
-
-# Or open in your web browser explicitly
-difflens --browser
-
-# Install clickable DiffLens.app into ~/Applications (macOS)
-difflens install-app
+difflens doctor
 ```
 
-## Architecture
-- `difflens.desktop`: Native desktop window wrapper (`pywebview` / macOS WKWebView) with native folder/file dialogs, theme sync, window bounds persistence, VRAM cleanup on close, and `DiffLens.app` bundle generator.
-- `difflens.preflight`: Zero-VRAM static checkpoint, tokenizer/template, FSDP/safetensors, LoRA no-op, and VRAM safety checks.
-- `difflens.results_diff`: Zero-GPU rollout/eval diffing and regression ranking.
-- `difflens.engine`: PyTorch/HF/PEFT inference (dual, sequential, single-base LoRA hot-swap), raw-token-ID lockstep diff, Delta Logit Lens, Layer Residual Shift, Block-Level Attention/SSM vs. MLP DLA, Edit & Re-branch, and code snippet export.
-- `difflens.remote`: SSH host discovery, remote doctor, checkpoint probing, GPU leases, and streaming remote worker.
-- `difflens.model_catalog`: Models on this machine for the model picker (recent runs, Hugging Face cache, nearby checkpoints), from folder listings and small JSON files only.
-- `difflens.cli` & `difflens.api`: Co-equal CLI (`--json` agent contract + strict exit codes), token-authenticated FastAPI REST/SSE backend, plain-English desktop UI, and zero-CDN offline HTML report export.
+`difflens doctor` says if torch, transformers, and a GPU are ready. An NVIDIA GPU or Apple silicon is best. The CPU works, but it
+is slow. If you only want to compare saved outputs, `uv pip install -e .` is enough, and leaves out torch.
+
+## First comparison in the app
+
+```bash
+difflens
+```
+
+This opens a window. On a machine with no screen, it starts a server and prints an address. `difflens --browser` uses your
+browser. On macOS, `difflens install-app` puts DiffLens in `~/Applications`.
+
+![The model picker: Model A is set, and a search shows the models on this machine](docs/picker.png)
+
+1. Pick Model A, the baseline, and Model B, the one you want to test. The list has the models of your last runs, your Hugging Face
+   cache, and other checkpoints next to them. You can also type a folder or a Hugging Face name.
+2. Read the Setup card. It checks the files before any weights load, and says what can make the comparison misleading, such as
+   two different chat formats.
+3. Press Compare. The prompts that got worse come first.
+
+To try it with two small models (about 270 MB each), type `HuggingFaceTB/SmolLM2-135M` and `HuggingFaceTB/SmolLM2-135M-Instruct`.
+
+## First comparison in the terminal
+
+```bash
+difflens check HuggingFaceTB/SmolLM2-135M HuggingFaceTB/SmolLM2-135M-Instruct
+difflens diff HuggingFaceTB/SmolLM2-135M HuggingFaceTB/SmolLM2-135M-Instruct
+```
+
+`check` only reads small files. `diff` loads both models and prints a table with a run ID. Use that ID to look closer:
+
+```bash
+difflens list
+difflens show RUN_ID                       # the table again
+difflens show RUN_ID g6                    # both answers for one prompt
+difflens show RUN_ID g6.b.t84 --lens       # the layers of one token
+difflens open RUN_ID                       # the run in the app
+difflens export RUN_ID --html report.html  # one file that opens offline
+```
+
+`g6.b.t84` means prompt `g6`, the answer of Model B, token 84. `difflens show RUN_ID g6 --json` lists the tokens that have layer data.
+
+If both models do not fit in memory, add `--sequential`. For a script or CI, `--fail-on-regression` ends with exit code 10 if a
+prompt got worse.
+
+### Your own prompts
+
+Without a suite, DiffLens uses 15 built-in prompts. Your own prompts say much more about your model. Put one JSON object on each line:
+
+```json
+{"id": "refund-1", "prompt": "Return the order number in this text as JSON: order 4471 arrived broken.", "tag": "guard", "checks": ["json", {"type": "contains", "value": "4471"}]}
+{"id": "tone-1", "prompt": "Write one polite sentence that says the package is late.", "tag": "target", "checks": ["no_loop"]}
+```
+
+```bash
+difflens diff MODEL_A MODEL_B --suite prompts.jsonl
+```
+
+`guard` is for what must keep working, and `target` for what your change should improve. The check types are `json`, `contains`,
+`not_contains`, `regex`, `exact_match`, `min_length`, `max_length`, and `stop_reason`. `no_loop` is short for a `stop_reason` check
+that fails an answer that repeats itself or hits the token limit. To keep a prompt from a run for later, use
+`difflens pin RUN_ID g6 --suite prompts.jsonl`.
+
+## LoRA adapters
+
+Give the base as Model A and the adapter folder as Model B:
+
+```bash
+difflens diff HuggingFaceTB/SmolLM2-135M ./my-adapter
+```
+
+DiffLens reads the name of the base from the adapter. If it is not there, or is wrong, add `--base MODEL`. If A is that
+base, it usually loads only once and serves both sides.
+
+## Models on another machine
+
+Any host that `ssh` can reach without a password prompt works. Write the host, a colon, and the path:
+
+```bash
+difflens doctor gpu-box
+difflens diff gpu-box:runs/base gpu-box:runs/new
+```
+
+The run happens on that machine, and the results come back to yours. Install DiffLens there too, in `~/.venv`, in `~/venv`, or for
+the `python3` on its PATH. `doctor` shows which Python it found. Both models must be on the same machine: DiffLens does not copy
+weights.
+
+## Outputs you already have
+
+If an eval already saved the answers of both models, compare the files. No model loads:
+
+```bash
+difflens diff --results old.jsonl new.jsonl
+```
+
+Each line needs an `id` and an `output`. `prompt`, `tag`, and `passed` are optional:
+
+```json
+{"id": "q1", "prompt": "What is 17 * 24?", "output": "408", "passed": true}
+```
+
+There is no token or layer data for such a run. To get it, run the prompts that got worse with the real models:
+
+```bash
+difflens diff MODEL_A MODEL_B --from-run RUN_ID --only-regressions
+```
+
+## Use it with a coding agent
+
+```bash
+difflens skill
+difflens skill install --dir PATH/TO/SKILL_FOLDER
+```
+
+The first command prints a guide for agents: which commands to run, what the fields mean, and what a run does and does not show.
+The second one saves it as `SKILL.md`. Most commands take `--json`, and their output names the next useful command.
+
+## What the numbers mean
+
+- **Regressed**: Model A passed the checks of a prompt, and Model B failed them.
+- **Disagreement**: both models read the same text, and put a different token first as the next one. The table in the terminal
+  counts only the clear ones, as "Flips".
+- **KL**: how far apart the odds of the two models are for the next token. 0 is the same, and DiffLens treats 0.001 or less as no
+  difference. It can be high when both still choose the same token, if one of them is much less sure.
+- **Split layer**: for one token, the first layer from which the two models lean apart and stay apart until the last layer. A gap
+  that opens earlier and closes again does not count.
+- **Score**: only sets the order of the prompts. It has no meaning of its own.
+
+## Limits
+
+- A run says something about its own prompts and nothing else. "No regressions" on 15 prompts is a small test, not proof.
+- By default each model answers once and always takes its most likely token. Use `--k 5` to sample several answers per prompt and
+  compare how often each model passes.
+- A check is a simple rule. An answer can pass and still be wrong, so read the answers.
+- The layer views show where two models differ. They do not prove what caused it. Early layers are a rough guide.
+- If the models have a different number of layers, their layers do not line up, and there is no clear split.
+- For a run on another machine, only the tokens saved during the run have layer data. Set how many with `--top-n-internals`.
+- `--trust-remote-code` runs Python code that comes with a model. Use it only for models you trust.
+
+## Development
+
+```bash
+uv pip install -e ".[ml,dev]"
+python -m pytest
+```
+
+The tests make their own tiny models and need no GPU. The web page in `src/difflens/web` is plain JavaScript and CSS, with no build
+step.
+
+| Path | What it does |
+| --- | --- |
+| `cli.py`, `api.py`, `desktop.py` | The command line, the local server, and the window |
+| `web/` | The page, and the parts that the HTML report shares with it |
+| `preflight.py` | Checks of the model files before weights load |
+| `model_catalog.py` | The models on this machine, for the picker |
+| `engine/` | Runs the models and reads their layers |
+| `checks.py`, `results_diff.py` | Checks, the order of prompts, and saved outputs |
+| `remote/`, `jobs.py`, `storage.py` | SSH, background runs, and saved runs |
