@@ -2171,3 +2171,45 @@ def test_stale_save_run_never_resurrects_deleted_or_duplicates_edited_annotation
     assert reloaded.annotations[0].label == "expected_change"
     assert store.delete_annotation("run_ann_stale", a1.id) is True
     assert store.load_run("run_ann_stale").annotations == []
+
+
+def test_save_token_internals_does_not_bless_stale_status_sidecar(tmp_path: Path) -> None:
+    """save_token_internals updates status.json's run_version only if the old stamp already matched run.json."""
+    from difflens.schemas import TokenInternals
+
+    store = RunStore(home=tmp_path / "store")
+    bundle = _make_sample_bundle(run_id="run_stale_status", fingerprint="fp_stale_status")
+    bundle.status = "failed"
+    store.save_run(bundle)
+
+    # Simulate a crash that left a stale status.json saying "completed" with an old run_version stamp
+    sfile = store.status_file("run_stale_status")
+    stale_status = json.loads(sfile.read_text(encoding="utf-8"))
+    stale_status["status"] = "completed"
+    stale_status["run_version"] = [0, 0]
+    sfile.write_text(json.dumps(stale_status), encoding="utf-8")
+
+    ti = TokenInternals(
+        token_ref="p1.b.t0",
+        prompt_id="p1",
+        side="b",
+        token_pos=0,
+        token_a_id=1,
+        token_a_text="a",
+        token_b_id=2,
+        token_b_text="b",
+    )
+    store.save_token_internals("run_stale_status", "p1", "p1.b.t0", ti)
+
+    # Stale status.json must NOT have been re-stamped; read_status must still report "failed" from run.json
+    after_sidecar = json.loads(sfile.read_text(encoding="utf-8"))
+    assert after_sidecar["run_version"] == [0, 0]
+    assert store.read_status("run_stale_status")["status"] == "failed"
+
+    # When status.json IS valid (matches run.json), save_token_internals DOES advance run_version
+    bundle_ok = _make_sample_bundle(run_id="run_fresh_status", fingerprint="fp_fresh_status")
+    store.save_run(bundle_ok)
+    store.save_token_internals("run_fresh_status", "p1", "p1.b.t0", ti)
+    st = store.run_file("run_fresh_status").stat()
+    fresh_sidecar = json.loads(store.status_file("run_fresh_status").read_text(encoding="utf-8"))
+    assert fresh_sidecar["run_version"] == [st.st_ino, st.st_mtime_ns]

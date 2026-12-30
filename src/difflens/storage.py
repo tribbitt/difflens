@@ -743,7 +743,7 @@ class RunStore:
         _validate_run_id(run_id)
         rfile = self.run_file(run_id)
         with self._run_lock(run_id):
-            raw, _ = self._read_run_json(run_id)
+            raw, old_version = self._read_run_json(run_id)
             prompts = raw.get("prompts")
             target = None
             if isinstance(prompts, list):
@@ -763,7 +763,10 @@ class RunStore:
             if sfile.is_file():
                 try:
                     status_data = json.loads(sfile.read_text(encoding="utf-8"))
-                    if isinstance(status_data, dict):
+                    if (
+                        isinstance(status_data, dict)
+                        and status_data.get("run_version") == [old_version[0], old_version[1]]
+                    ):
                         st = rfile.stat()
                         status_data["run_version"] = [st.st_ino, st.st_mtime_ns]
                         _atomic_write_json(sfile, status_data, compact=True)
