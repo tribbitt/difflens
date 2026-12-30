@@ -1049,15 +1049,6 @@ def inspect_local_checkpoint(ref: ModelRef, dtype: str = "bf16") -> CheckpointIn
     return info
 
 
-def inspect_local_checkpoint_issues(
-    ref: ModelRef,
-    dtype: str = "bf16",
-) -> tuple[CheckpointInspectInfo, list[tuple[str, str]], list[str]]:
-    """Inspect a local checkpoint and return `(info, corrupt_safetensors, missing_shards)`."""
-    info, extras = _inspect_local_checkpoint_detailed(ref, dtype=dtype)
-    return info, list(extras.corrupt_safetensors), list(extras.missing_shards)
-
-
 def _extract_attached_integrity_issues(
     info: CheckpointInspectInfo,
     extras: _LocalInspectExtras,

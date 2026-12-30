@@ -1688,15 +1688,6 @@ class DiffEngine:
             oov_input_tokens_b=oov_b,
         )
 
-    @staticmethod
-    def _project_trace(
-        accessor: ModelAccessor,
-        trace: PositionTrace,
-        token_a_id: int,
-        token_b_id: int,
-    ) -> _SideInternalsData:
-        return _project_trace_data(accessor, trace, token_a_id, token_b_id)
-
     # ------------------------------------------------------------------
     # Sequential-mode isolated phase helpers (ensures Model A & B are
     # never co-resident in local variables across phase boundaries)
