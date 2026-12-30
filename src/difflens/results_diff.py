@@ -28,11 +28,16 @@ from difflens.schemas import (
     RunProgress,
     SamplingConfig,
     ThresholdConfig,
+    UnmatchedPrompt,
     utcnow_iso,
 )
 from difflens.specs import compute_run_fingerprint
 
 StopReason = Literal["eos", "max_tokens", "loop", "unknown"]
+
+_MAX_UNMATCHED_PER_SIDE = 200
+_MAX_UNMATCHED_PROMPT_CHARS = 500
+_MAX_UNMATCHED_ANSWER_CHARS = 1000
 
 _ID_KEYS = ("id", "prompt_id", "task_id", "doc_id", "index")
 _PROMPT_KEYS = ("prompt", "input", "question")
@@ -382,13 +387,27 @@ def _merge_duplicate_rows(group: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _truncate_preview(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return text[:limit]
+    return text[: limit - 1] + "…"
+
+
 def _pair_rows(
     rows_a: list[dict[str, Any]],
     rows_b: list[dict[str, Any]],
-) -> tuple[list[tuple[str, dict[str, Any], dict[str, Any]]], int, int]:
+) -> tuple[
+    list[tuple[str, dict[str, Any], dict[str, Any]]],
+    int,
+    int,
+    list[tuple[Literal["a", "b"], str, dict[str, Any]]],
+]:
     """Match rows by ID (grouping duplicate IDs into multi-sample lists), or by position if IDs are absent.
 
-    Returns `(paired_rows, unmatched_a_count, unmatched_b_count)`.
+    Returns `(paired_rows, unmatched_a_count, unmatched_b_count, unmatched_rows)` where `unmatched_rows`
+    is capped at `_MAX_UNMATCHED_PER_SIDE` per side while the counts remain exact.
     """
     any_ids_a = any(r["id"] is not None for r in rows_a)
     any_ids_b = any(r["id"] is not None for r in rows_b)
@@ -396,7 +415,12 @@ def _pair_rows(
     if not any_ids_a and not any_ids_b:
         paired = [(f"p{idx}", ra, rb) for idx, (ra, rb) in enumerate(zip(rows_a, rows_b), start=1)]
         min_len = len(paired)
-        return paired, max(0, len(rows_a) - min_len), max(0, len(rows_b) - min_len)
+        unmatched_rows: list[tuple[Literal["a", "b"], str, dict[str, Any]]] = []
+        for idx, ra in enumerate(rows_a[min_len : min_len + _MAX_UNMATCHED_PER_SIDE], start=min_len + 1):
+            unmatched_rows.append(("a", f"p{idx}", ra))
+        for idx, rb in enumerate(rows_b[min_len : min_len + _MAX_UNMATCHED_PER_SIDE], start=min_len + 1):
+            unmatched_rows.append(("b", f"p{idx}", rb))
+        return paired, max(0, len(rows_a) - min_len), max(0, len(rows_b) - min_len), unmatched_rows
 
     groups_a: dict[str, list[dict[str, Any]]] = {}
     order_a: list[str] = []
@@ -408,22 +432,35 @@ def _pair_rows(
         groups_a[pid].append(r)
 
     groups_b: dict[str, list[dict[str, Any]]] = {}
+    order_b: list[str] = []
     for idx, r in enumerate(rows_b, start=1):
         pid = r["id"] if r["id"] is not None else f"p{idx}"
         if pid not in groups_b:
             groups_b[pid] = []
+            order_b.append(pid)
         groups_b[pid].append(r)
 
     paired_by_id: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    unmatched_rows = []
+    unmatched_a = 0
     for pid in order_a:
         if pid in groups_b:
             paired_by_id.append(
                 (pid, _merge_duplicate_rows(groups_a[pid]), _merge_duplicate_rows(groups_b[pid]))
             )
+        else:
+            unmatched_a += 1
+            if unmatched_a <= _MAX_UNMATCHED_PER_SIDE:
+                unmatched_rows.append(("a", pid, _merge_duplicate_rows(groups_a[pid])))
 
-    unmatched_a = sum(1 for pid in groups_a if pid not in groups_b)
-    unmatched_b = sum(1 for pid in groups_b if pid not in groups_a)
-    return paired_by_id, unmatched_a, unmatched_b
+    unmatched_b = 0
+    for pid in order_b:
+        if pid not in groups_a:
+            unmatched_b += 1
+            if unmatched_b <= _MAX_UNMATCHED_PER_SIDE:
+                unmatched_rows.append(("b", pid, _merge_duplicate_rows(groups_b[pid])))
+
+    return paired_by_id, unmatched_a, unmatched_b, unmatched_rows
 
 
 def _file_sha256_short(path: Path) -> str:
@@ -451,7 +488,7 @@ def run_results_diff(
 
     rows_a = load_results_jsonl(path_a)
     rows_b = load_results_jsonl(path_b)
-    paired, unmatched_a, unmatched_b = _pair_rows(rows_a, rows_b)
+    paired, unmatched_a, unmatched_b, unmatched_rows = _pair_rows(rows_a, rows_b)
 
     if not paired:
         raise ValueError(
@@ -581,6 +618,27 @@ def run_results_diff(
     coverage, verdict = summarize_coverage_and_verdict(results, suite_source=suite_source)
     coverage.unmatched_a = unmatched_a
     coverage.unmatched_b = unmatched_b
+    coverage.unmatched = [
+        UnmatchedPrompt(
+            prompt_id=pid,
+            side=side,
+            prompt=_truncate_preview(
+                str(
+                    row["prompt"]
+                    or (suite_by_id[pid].display_prompt() if pid in suite_by_id else "")
+                ),
+                _MAX_UNMATCHED_PROMPT_CHARS,
+            ),
+            answer=_truncate_preview(
+                str(
+                    row["output"]
+                    or (row["samples"][0]["output"] if row["samples"] else "")
+                ),
+                _MAX_UNMATCHED_ANSWER_CHARS,
+            ),
+        )
+        for side, pid, row in unmatched_rows
+    ]
     if unmatched_a > 0 or unmatched_b > 0:
         unmatched_parts: list[str] = []
         if unmatched_a > 0:

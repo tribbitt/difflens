@@ -454,6 +454,13 @@ class RunProgress(BaseModel):
     vram_total_gb: float | None = None
 
 
+class UnmatchedPrompt(BaseModel):
+    prompt_id: str
+    side: Literal["a", "b"]
+    prompt: str = ""
+    answer: str = ""
+
+
 class CoverageSummary(BaseModel):
     total_prompts: int = 0
     guard_prompts: int = 0
@@ -468,6 +475,7 @@ class CoverageSummary(BaseModel):
     loops_b: int = 0
     unmatched_a: int = 0
     unmatched_b: int = 0
+    unmatched: list[UnmatchedPrompt] = Field(default_factory=list)
     non_finite_prompts: int = 0
     failed_prompts: int = 0
     suite_source: str = "smoke_pack"

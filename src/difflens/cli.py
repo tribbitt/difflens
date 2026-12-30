@@ -230,7 +230,7 @@ def format_run_summary_json(
         "model_a": bundle.model_a.raw,
         "model_b": bundle.model_b.raw,
         "verdict": bundle.verdict,
-        "coverage": bundle.coverage.model_dump(),
+        "coverage": bundle.coverage.model_dump(exclude={"unmatched"}),
         "untested_note": bundle.coverage.untested_note,
         "noise_floor_kl": round(bundle.noise_floor_kl, 5),
         "top_prompts": top_items,

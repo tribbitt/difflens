@@ -1740,3 +1740,97 @@ def test_execution_plan_usable_and_requested_peak_vram_fields(
     assert rep_unknown.execution_plan.estimated_peak_vram_gb == est_a
     assert rep_unknown.execution_plan.requested_peak_vram_gb == est_a
     assert rep_unknown.execution_plan.usable_vram_gb == 18.0
+
+
+def test_results_diff_records_bounded_unmatched_prompts_and_keeps_cli_json_bounded(tmp_path: Path) -> None:
+    """results_diff keeps unmatched rows bounded per side and length without affecting verdict/outcomes/CLI JSON."""
+    from difflens.cli import format_run_summary_json
+    from difflens.results_diff import (
+        _MAX_UNMATCHED_ANSWER_CHARS,
+        _MAX_UNMATCHED_PER_SIDE,
+        _MAX_UNMATCHED_PROMPT_CHARS,
+    )
+    from difflens.schemas import CoverageSummary
+    from difflens.storage import RunStore
+
+    # Legacy CoverageSummary without `unmatched` still validates cleanly
+    assert CoverageSummary.model_validate({"total_prompts": 1, "unmatched_a": 2}).unmatched == []
+
+    # Baseline matched-only files to verify verdict/outcomes stay identical
+    base_a = tmp_path / "base_a.jsonl"
+    base_b = tmp_path / "base_b.jsonl"
+    shared_row_a = json.dumps({"id": "shared_1", "prompt": "2+2?", "output": "4", "passed": True})
+    shared_row_b = json.dumps({"id": "shared_1", "prompt": "2+2?", "output": "4", "passed": True})
+    base_a.write_text(shared_row_a + "\n", encoding="utf-8")
+    base_b.write_text(shared_row_b + "\n", encoding="utf-8")
+    baseline = run_results_diff(base_a, base_b)
+
+    # Files with 205 unmatched rows in A (first has huge prompt/answer) and 203 in B
+    extra_a = _MAX_UNMATCHED_PER_SIDE + 5
+    extra_b = _MAX_UNMATCHED_PER_SIDE + 3
+    lines_a = [shared_row_a]
+    for i in range(extra_a):
+        prompt_text = ("P" * (_MAX_UNMATCHED_PROMPT_CHARS + 120)) if i == 0 else f"prompt A {i}"
+        answer_text = ("A" * (_MAX_UNMATCHED_ANSWER_CHARS + 250)) if i == 0 else f"answer A {i}"
+        lines_a.append(json.dumps({"id": f"only_a_{i}", "prompt": prompt_text, "output": answer_text}))
+    lines_b = [shared_row_b]
+    for i in range(extra_b):
+        lines_b.append(json.dumps({"id": f"only_b_{i}", "prompt": f"prompt B {i}", "output": f"answer B {i}"}))
+
+    fa = tmp_path / "a.jsonl"
+    fb = tmp_path / "b.jsonl"
+    fa.write_text("\n".join(lines_a) + "\n", encoding="utf-8")
+    fb.write_text("\n".join(lines_b) + "\n", encoding="utf-8")
+
+    bundle = run_results_diff(fa, fb)
+    assert bundle.verdict == baseline.verdict
+    assert RunStore._bundle_summary(bundle)["outcomes"] == RunStore._bundle_summary(baseline)["outcomes"]
+    assert bundle.coverage.total_prompts == 1
+    assert bundle.coverage.unmatched_a == extra_a
+    assert bundle.coverage.unmatched_b == extra_b
+
+    unmatched = bundle.coverage.unmatched
+    a_items = [u for u in unmatched if u.side == "a"]
+    b_items = [u for u in unmatched if u.side == "b"]
+    assert len(a_items) == _MAX_UNMATCHED_PER_SIDE
+    assert len(b_items) == _MAX_UNMATCHED_PER_SIDE
+    assert a_items[0].prompt_id == "only_a_0"
+    assert len(a_items[0].prompt) == _MAX_UNMATCHED_PROMPT_CHARS
+    assert a_items[0].prompt.endswith("…")
+    assert len(a_items[0].answer) == _MAX_UNMATCHED_ANSWER_CHARS
+    assert a_items[0].answer.endswith("…")
+    assert b_items[0].model_dump() == {
+        "prompt_id": "only_b_0",
+        "side": "b",
+        "prompt": "prompt B 0",
+        "answer": "answer B 0",
+    }
+
+    # CLI --json summary keeps counts but excludes the unmatched list
+    store = RunStore(home=tmp_path / "store")
+    store.save_run(bundle)
+    cli_json = format_run_summary_json(bundle, store)
+    assert cli_json["coverage"]["unmatched_a"] == extra_a
+    assert cli_json["coverage"]["unmatched_b"] == extra_b
+    assert "unmatched" not in cli_json["coverage"]
+
+    # Positional matching (no IDs) also records unmatched trailing rows
+    pos_a = tmp_path / "pos_a.jsonl"
+    pos_b = tmp_path / "pos_b.jsonl"
+    pos_a.write_text(
+        json.dumps({"prompt": "q1", "output": "a1"}) + "\n",
+        encoding="utf-8",
+    )
+    pos_b.write_text(
+        json.dumps({"prompt": "q1", "output": "b1"})
+        + "\n"
+        + json.dumps({"prompt": "q2", "output": "b2"})
+        + "\n",
+        encoding="utf-8",
+    )
+    pos_bundle = run_results_diff(pos_a, pos_b)
+    assert pos_bundle.coverage.unmatched_a == 0
+    assert pos_bundle.coverage.unmatched_b == 1
+    assert [u.model_dump() for u in pos_bundle.coverage.unmatched] == [
+        {"prompt_id": "p2", "side": "b", "prompt": "q2", "answer": "b2"}
+    ]
