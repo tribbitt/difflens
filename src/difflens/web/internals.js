@@ -240,6 +240,8 @@ FL.XrayPanel = class XrayPanel {
       this.readout(scope, view.layers, (l) => [
         h("span", null, `${l.kind.label} `, h("b", null, signed(l.mixer))), view.hasMlp && h("span", null, "MLP ", h("b", null, signed(l.mlp))),
         view.hasMlp && h("span", null, "Total ", h("b", null, signed(l.total)))]),
+      // Its numbers and those of Layer by layer differ for one layer, and an expert will ask why.
+      h("p", { class: "hint" }, "Each part's own push, on the scale of the last layer, so the parts add up to about the final gap. Layer by layer uses each layer's own scale, so its numbers differ."),
     ];
   }
 

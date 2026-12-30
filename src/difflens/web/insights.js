@@ -230,13 +230,19 @@ FL.insights = (() => {
     let step = [];
     let mover = null;
     if (stepAt > 0) {
-      const [dA, dB] = [points[stepAt].gapA - points[stepAt - 1].gapA, points[stepAt].gapB - points[stepAt - 1].gapB];
-      const where = stepAt === splitAt ? `At layer ${points[stepAt].layer} itself` : `The largest change is at layer ${points[stepAt].layer}`;
-      step = [` ${where}: A moves ${FL.num(Math.abs(dA), 1)} logits toward `, toward(dA), ` and B ${FL.num(Math.abs(dB), 1)} toward `, toward(dB), "."];
+      const [before, here] = [points[stepAt - 1], points[stepAt]];
+      const [dA, dB] = [here.gapA - before.gapA, here.gapB - before.gapB];
+      const where = stepAt === splitAt ? `At layer ${here.layer} itself` : `The largest change is at layer ${here.layer}`;
+      // The chart shows shares, and a share near 100% hardly moves when the logits do.
+      const isFlat = [before.leanA, before.leanB, here.leanA, here.leanB].every((v) => Math.max(v, 1 - v) >= 0.97);
+      step = [` ${where}: A moves ${FL.num(Math.abs(dA), 1)} logits toward `, toward(dA), ` and B ${FL.num(Math.abs(dB), 1)} toward `, toward(dB), ".",
+        isFlat ? " Both shares are near 100% there, so the lines look flat." : ""];
       mover = Math.abs(dA) >= Math.abs(dB) ? "a" : "b";
     }
     if (splitAt >= 0) {
-      return view("split", [`Split at layer ${points[splitAt].layer}: from there on, A favors `, toward(last.gapA), " and B favors ", toward(last.gapB), ".", ...step],
+      // "Favors" only for a clear share at the last layer. Under 60% of the two tokens, the side only leans.
+      const verb = (gap) => (Math.max(lean(gap), 1 - lean(gap)) < 0.6 ? "leans slightly to " : "favors ");
+      return view("split", [`Split at layer ${points[splitAt].layer}: from there on, A ${verb(last.gapA)}`, toward(last.gapA), ` and B ${verb(last.gapB)}`, toward(last.gapB), ".", ...step],
         { split: splitAt, splitLayer: points[splitAt].layer, mover });
     }
     if (last.gapA * last.gapB >= 0) return view("unclear", ["No split. At the last layer both favor ", toward(last.gapA), "."]);
