@@ -460,6 +460,7 @@ FL.explain = (() => {
     MISSING_SHARD_FILES: ["blocks", (m) => `${m} is missing weight files`, "The index lists files that are not in the folder. Copy the missing files."],
     LORA_NOOP_ADAPTER: ["blocks", (m) => `The adapter in ${m} does nothing`, "Its weights or its scale are zero, so both models would give the same output. Check that training updated the adapter."],
     LORA_BASE_MISMATCH: ["comparison", () => "The adapter was trained on a different base model", "Changes can come from the base model and not from the adapter. Compare the adapter with the base it was trained on."],
+    LORA_BASE_REVISION_MISMATCH: ["comparison", () => "The adapter was trained on another revision of the base", "The base here is another version of the same Hub model. Changes can come from that version and not from the adapter. Use the revision that the adapter was trained on."],
     CHAT_TEMPLATE_MISMATCH: ["comparison", (m, r) => (r?.model_a?.has_chat_template === false ? "Only Model B uses a chat format" : r?.model_b?.has_chat_template === false ? "Only Model A uses a chat format" : "The models use different chat formats"),
       "One model reads your prompt inside chat tags that the other does not get. This alone can cause large differences, even with the same weights."],
     EOS_TOKEN_DRIFT: ["comparison", () => "The models stop on different tokens", "One model can stop early or keep writing because of this setting, not because of what it learned."],
@@ -528,6 +529,11 @@ FL.explain = (() => {
     RESULTS_FILE_NOT_FOUND: "An eval file was not found",
     RESULTS_DIFF_ERROR: "The eval files could not be compared",
   };
+  const MODEL_FAILURES = {
+    MODEL_NOT_FOUND: "A model was not found",
+    MODEL_ACCESS_DENIED: "No access to a model",
+    MODEL_NETWORK_UNAVAILABLE: "DiffLens could not download a model",
+  };
   const LOAD_ERROR = /from_pretrained|not a valid model|does not appear to have|unrecognized model|config\.json|safetensors|state_dict|trust_remote_code|no such file|can't load|could not load|error loading/i;
 
   /**
@@ -536,6 +542,8 @@ FL.explain = (() => {
    */
   function failureReason(run) {
     const { error_code: code, message = "" } = run.error || {};
+    // The engine writes a short text for these, and keeps its raw error in `details.raw_error`.
+    if (MODEL_FAILURES[code]) return message.trim() || MODEL_FAILURES[code];
     if (FAILURES[code]) return FAILURES[code];
     if (LOAD_ERROR.test(message)) {
       const named = ["a", "b"].filter((key) => [run[`model_${key}`]?.raw, run[`model_${key}`]?.path].some((x) => x && message.includes(x)));
@@ -742,21 +750,11 @@ FL.explain = (() => {
     adapter: { title: "Adapter", text: "A small set of changes on top of a base model.", technical: "LoRA" },
   };
 
-  /** One line under a section title while Guide Mode is on. Warnings do not go here, because they always show. */
+  /** launcher.js still reads `setup`. The run view has no guide notes. */
   const GUIDE_NOTES = {
-    story: "DiffLens gave both models the same prompts, then compared what they wrote.",
-    prompts: "Most important first: regressions, then unexpected changes.",
-    answers: "What each model wrote on its own.",
-    checks: "Rules that each answer must pass. They come from your prompt set.",
-    tokens: "Both models read the same text. The stronger the color, the more their odds for the next token differ.",
-    moments: "These are the tokens where the models differ most. Pick one to look inside.",
-    inside: "Models build each choice in layers. This shows where the two models part.",
-    odds: "The tokens that each model thought most likely here, and how much it wanted each one.",
-    layers: "Each line is one model. A higher line leans more toward the token at the top.",
-    blocks: "Each bar is one part of a layer. It points up or down to the token that it pushes toward.",
-    state: "0% means the models have the same internal state at that layer.",
     setup: "DiffLens checks both models before anything loads, so problems show up now and not in the results.",
   };
+
 
   return {
     GLOSSARY, GUIDE_NOTES,
