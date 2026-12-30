@@ -89,6 +89,8 @@ FL.RunView = class RunView {
       this.rows.clear();
       this.detailKey = null;
     }
+    // A run that ended with no results has nothing to list or show: the story and its panel take the page.
+    this.root.classList.toggle("has-no-results", !this.isRunning && !run.prompts.length);
     const isNewPrompt = !this.promptById(this.state.promptId);
     if (isNewPrompt) Object.assign(this.state, { promptId: this.visiblePrompts()[0]?.prompt_id ?? null, pos: null, form: null });
     this.renderStory();
@@ -228,22 +230,31 @@ FL.RunView = class RunView {
    * command line flags are in the run details. A report has no setup, so it lists the fixes as text.
    */
   failure() {
-    const { h, explain } = FL;
+    const { h, icon, explain } = FL;
     const { run } = this;
     const remedies = run.error?.remedies || [];
+    // The engine's own text, which says the cause, at the top. The headline above it is short.
+    const raw = String(run.error?.details?.raw_error || run.error?.message || "").trim();
+    const error = raw && h("div", { class: "error-text" }, h("pre", { class: "text-block" }, raw),
+      h("button", { type: "button", class: "btn btn-quiet", onclick: async () => { if (await FL.copyText(raw)) this.notify("Copied the error", "good"); } }, icon("copy"), "Copy"));
     const canEdit = this.isLiveHost && run.mode === "gpu_diff" && this.host.onEditRun;
     if (!canEdit) {
-      return remedies.length > 0 && h("ul", { class: "remedies" }, remedies.map((r) => h("li", null, h("code", null, r.flag), ` ${r.note}`)));
+      return [error, remedies.length > 0 && h("ul", { class: "remedies" }, remedies.map((r) => h("li", null, h("code", null, r.flag), ` ${r.note}`)))];
     }
+    // The main button fits the cause: a fix from the engine for memory, other models for a model that did not load,
+    // and the same setup again for anything else.
+    const kind = explain.failureKind(run);
     const isSequential = (run.metadata?.strategy || run.preflight?.execution_plan?.strategy) === "sequential";
-    const actions = [...new Map(remedies.map(explain.remedyAction).filter((a) => a && !(isSequential && Object.keys(a.settings).join() === "sequential"))
+    const actions = kind !== "memory" ? [] : [...new Map(remedies.map(explain.remedyAction).filter((a) => a && !(isSequential && Object.keys(a.settings).join() === "sequential"))
       .map((a) => [a.text, a])).values()];
     const canUnload = this.host.unload && remedies.some((r) => r.flag === "POST /api/worker/unload");
-    return h("div", { class: "fixes" },
-      actions.map((a, i) => h("button", { type: "button", class: `btn ${i ? "" : "btn-primary"}`, onclick: () => this.host.onEditRun(run.run_id, "same", a.settings) }, a.text)),
+    const edit = (text, settings, isMain) => h("button", { type: "button", class: `btn ${isMain ? "btn-primary" : ""}`, onclick: () => this.host.onEditRun(run.run_id, "same", settings) }, text);
+    return [error, h("div", { class: "fixes" },
+      actions.map((a, i) => edit(a.text, a.settings, i === 0)),
       canUnload && h("button", { type: "button", class: "btn", title: "Free the GPU memory that DiffLens holds", onclick: (ev) => this.host.unload(ev.currentTarget) }, "Unload models"),
-      h("button", { type: "button", class: `btn ${actions.length ? "" : "btn-primary"}`, onclick: () => this.host.onEditRun(run.run_id, "same") }, "Change models"));
+      kind === "again" ? edit("Run again…", undefined, true) : edit("Change models", undefined, !actions.length))];
   }
+
 
   /** The run in a few counts, such as "2 regressed, 3 changed, Strong difference". A click on a count filters the prompts. */
   stats({ counts }) {
@@ -299,7 +310,7 @@ FL.RunView = class RunView {
         : `greedy, at most ${sampling.max_new_tokens} tokens`],
       isGpu && FL.isNum(thresholds.confident_flip_margin) && ["Clear favorite", `A's first choice leads its second by ${Math.round(thresholds.confident_flip_margin * 100)} points or more`],
       isGpu && ["Noise floor", `KL ${kl(run.noise_floor_kl)}. A smaller difference counts as near zero.`],
-      run.error && ["Error", `${run.error.error_code}: ${run.error.details?.raw_error || run.error.message}`],
+      run.error && ["Error code", run.error.error_code],
       run.error?.remedies?.length > 0 && ["Fixes for the CLI", run.error.remedies.map((r) => `${r.flag}: ${r.note}`).join("\n")],
       // The engine's note repeats the prompt set and the counts. Its one fixed sentence about what is not tested, in plain words.
       /not covered/.test(run.coverage?.untested_note || "") && ["Not tested", "Long conversations, many turns, and prompts outside this set"],

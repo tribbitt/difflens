@@ -71,6 +71,11 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .takeaways .takeaway { justify-self: start; }
 .remedies { display: grid; gap: var(--s1); }
 .fixes { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.error-text { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: var(--s2); max-width: 1120px; }
+.error-text pre { max-height: 160px; margin: 0; font: var(--fs-small)/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.has-no-results .run-body { display: none; }
+.has-no-results .story { border-bottom: 0; }
+.has-no-results .story-panel { max-height: none; }
 /* run_view.js sets is-stacked when the headline would get less than 480 px: the counts go to a row of their own. */
 .story-strip.is-stacked { grid-template-columns: 26px minmax(0, 1fr) auto; }
 .is-stacked .story-head { grid-column: 2; grid-row: 1; }

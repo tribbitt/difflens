@@ -591,6 +591,20 @@ FL.explain = (() => {
     return "The run stopped with an error";
   }
 
+  const MEMORY_FAILURES = new Set(["OUT_OF_MEMORY", "VRAM_INSUFFICIENT"]);
+  const SETUP_FAILURES = new Set(["PREFLIGHT_FAILED", "CROSS_HOST_REFUSED", "CHECKPOINT_CHANGED", "RESULTS_FILE_NOT_FOUND"]);
+
+  /**
+   * What kind of fix a failed run needs: "memory" (load less at once), "models" (choose other models or files), or
+   * "again" (nothing points at the setup, so run it again).
+   */
+  function failureKind(run) {
+    const { error_code: code, message = "" } = run.error || {};
+    if (MEMORY_FAILURES.has(code)) return "memory";
+    if (MODEL_FAILURES[code] || SETUP_FAILURES.has(code) || LOAD_ERROR.test(message)) return "models";
+    return "again";
+  }
+
   /**
    * What a remedy from the engine changes in the setup, as `{ text, settings }` for a button, or null when it is
    * not a setting. `settings` has the keys of the launcher's request.
@@ -806,7 +820,7 @@ FL.explain = (() => {
     overlap, repeatedPhrase, ending, checkRows, checkShorthand,
     tokenKl, promptKl, explainDivergenceLevel, promptLevel,
     change, summarizeTokenFlip, rankedTokens, agreement, lockstepFormatNote, formatNote, mixerKind, mixerName,
-    promptStatus, summarizePrompt, failureReason, remedyAction, progressMessage,
+    promptStatus, summarizePrompt, failureReason, failureKind, remedyAction, progressMessage,
     explainFinding, summarizePreflight,
     summarizeRun, summarizeRunRow,
   };
