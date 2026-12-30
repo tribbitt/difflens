@@ -1158,6 +1158,7 @@ def cmd_diff(
 
         # 2) GPU diff mode (optionally seeded by --from-run)
         prev_bundle: RunBundle | None = None
+        kept: dict[str, ModelRef] = {}
         if from_run is not None:
             from click.core import ParameterSource
             from difflens.jobs import apply_from_run_settings
@@ -1177,10 +1178,6 @@ def cmd_diff(
                 kept = {side: ref for side in ("model_a", "model_b") if isinstance(ref := inherited[side], ModelRef)}
                 model_a = kept["model_a"].raw if "model_a" in kept else model_a
                 model_b = kept["model_b"].raw if "model_b" in kept else model_b
-                # --base is for both models, so two LoRAs with different bases each find their own.
-                kept_bases = {ref.base_model for ref in kept.values() if ref.base_model}
-                if base is None and len(kept_bases) == 1:
-                    [base] = kept_bases
                 if not dtype_explicit and inherited.get("dtype"):
                     dtype = str(inherited["dtype"])
 
@@ -1195,8 +1192,8 @@ def cmd_diff(
                 suggested_command="difflens diff --help",
             )
 
-        ref_a = parse_model_ref(model_a, base_model=base)
-        ref_b = parse_model_ref(model_b, base_model=base)
+        ref_a = kept["model_a"] if "model_a" in kept else parse_model_ref(model_a, base_model=base)
+        ref_b = kept["model_b"] if "model_b" in kept else parse_model_ref(model_b, base_model=base)
         same_host_ok, exec_host, host_err = validate_same_host(ref_a, ref_b)
         if not same_host_ok:
             _emit_error(
@@ -1292,8 +1289,8 @@ def cmd_diff(
         from difflens.jobs import _compute_job_fingerprint, start_async_diff_job
 
         params: dict[str, Any] = {
-            "model_a": model_a,
-            "model_b": model_b,
+            "model_a": ref_a,
+            "model_b": ref_b,
             "base_model": base,
             "suite": str(suite) if suite else None,
             "from_run": from_run,

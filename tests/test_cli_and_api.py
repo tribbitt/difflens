@@ -2052,8 +2052,98 @@ def test_cli_from_run_keeps_model_paths_and_lora_base(
     monkeypatch.setattr(preflight_mod, "run_preflight", spy)
     _invoke_json("diff", "--from-run", "run_prev", "--plan")
     [(ref_a, ref_b)] = checked
-    assert (ref_a.kind, ref_a.path) == ("local", str(base))
+    assert (ref_a.kind, ref_a.path, ref_a.base_model) == ("local", str(base), None)
     assert (ref_b.kind, ref_b.path, ref_b.base_model) == ("local", str(lora), str(base))
+
+
+def test_cli_from_run_preserves_distinct_lora_bases_ssh_hub_revisions_and_explicit_base(
+    cli_store: RunStore, fake_gpu: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--from-run keeps ModelRef fields directly: two LoRA bases, SSH refs, Hub revisions, and explicit --base."""
+    import difflens.preflight as preflight_mod
+
+    checked: list[tuple[ModelRef, ModelRef, str | None]] = []
+
+    def spy_preflight(ref_a: ModelRef, ref_b: ModelRef, **kwargs: Any) -> PreflightReport:
+        checked.append((ref_a, ref_b, kwargs.get("base_model")))
+        return PreflightReport(
+            ok=True,
+            model_a=CheckpointInspectInfo(ref=ref_a, exists=True, format="hf_safetensors", fingerprint="fa"),
+            model_b=CheckpointInspectInfo(ref=ref_b, exists=True, format="hf_safetensors", fingerprint="fb"),
+            execution_plan=ExecutionPlan(strategy="dual", device="cuda:0", gpu_index=0, safe=True),
+        )
+
+    monkeypatch.setattr(preflight_mod, "run_preflight", spy_preflight)
+
+    # 1. Two LoRAs with different bases (neither adapter_config names a base)
+    base_a, base_b, base_override = tmp_path / "base_a", tmp_path / "base_b", tmp_path / "base_override"
+    lora_a, lora_b = tmp_path / "lora_a", tmp_path / "lora_b"
+    for d in (base_a, base_b, base_override):
+        _write_fake_checkpoint(d)
+    for d in (lora_a, lora_b):
+        d.mkdir()
+        (d / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 8}), encoding="utf-8")
+
+    run_two_loras = _make_rich_bundle("run_two_loras")
+    run_two_loras.model_a = ModelRef(raw="runs/lora_a", kind="local", path=str(lora_a), base_model=str(base_a), is_lora=True)
+    run_two_loras.model_b = ModelRef(raw="runs/lora_b", kind="local", path=str(lora_b), base_model=str(base_b), is_lora=True)
+    cli_store.save_run(run_two_loras)
+
+    checked.clear()
+    _invoke_json("diff", "--from-run", "run_two_loras", "--plan")
+    [(ref_a, ref_b, base_kw)] = checked
+    assert (ref_a.path, ref_a.base_model, ref_a.is_lora) == (str(lora_a), str(base_a), True)
+    assert (ref_b.path, ref_b.base_model, ref_b.is_lora) == (str(lora_b), str(base_b), True)
+    assert base_kw is None
+
+    # Explicit --base overrides both inherited LoRA bases
+    checked.clear()
+    _invoke_json("diff", "--from-run", "run_two_loras", "--base", str(base_override), "--plan")
+    [(ref_a, ref_b, base_kw)] = checked
+    assert ref_a.base_model == str(base_override)
+    assert ref_b.base_model == str(base_override)
+    assert base_kw == str(base_override)
+
+    # 2. SSH refs with distinct per-side bases and explicit --base override
+    run_ssh = _make_rich_bundle("run_ssh_loras")
+    run_ssh.model_a = ModelRef(
+        raw="h100:runs/lora_a", kind="ssh", host="h100", path="runs/lora_a", base_model="h100:runs/base_a", is_lora=True
+    )
+    run_ssh.model_b = ModelRef(
+        raw="h100:runs/lora_b", kind="ssh", host="h100", path="runs/lora_b", base_model="h100:runs/base_b", is_lora=True
+    )
+    cli_store.save_run(run_ssh)
+
+    checked.clear()
+    _invoke_json("diff", "--from-run", "run_ssh_loras", "--plan")
+    [(ref_a, ref_b, base_kw)] = checked
+    assert (ref_a.kind, ref_a.host, ref_a.path, ref_a.base_model, ref_a.is_lora) == (
+        "ssh", "h100", "runs/lora_a", "h100:runs/base_a", True
+    )
+    assert (ref_b.kind, ref_b.host, ref_b.path, ref_b.base_model, ref_b.is_lora) == (
+        "ssh", "h100", "runs/lora_b", "h100:runs/base_b", True
+    )
+    assert base_kw is None
+
+    checked.clear()
+    _invoke_json("diff", "--from-run", "run_ssh_loras", "--base", "h100:runs/new_base", "--plan")
+    [(ref_a, ref_b, base_kw)] = checked
+    assert ref_a.base_model == "h100:runs/new_base"
+    assert ref_b.base_model == "h100:runs/new_base"
+    assert base_kw == "h100:runs/new_base"
+
+    # 3. Hub refs with revisions (even when raw omits @revision)
+    run_hub = _make_rich_bundle("run_hub_rev")
+    run_hub.model_a = ModelRef(raw="org/model", kind="hf_hub", path="org/model", revision="rev-a")
+    run_hub.model_b = ModelRef(raw="org/model@rev-b", kind="hf_hub", path="org/model", revision="rev-b")
+    cli_store.save_run(run_hub)
+
+    checked.clear()
+    _invoke_json("diff", "--from-run", "run_hub_rev", "--plan")
+    [(ref_a, ref_b, base_kw)] = checked
+    assert (ref_a.kind, ref_a.path, ref_a.revision) == ("hf_hub", "org/model", "rev-a")
+    assert (ref_b.kind, ref_b.path, ref_b.revision) == ("hf_hub", "org/model", "rev-b")
+    assert base_kw is None
 
 
 def test_cli_sync_diff_reuses_a_finished_run(

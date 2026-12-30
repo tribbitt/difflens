@@ -90,7 +90,8 @@ def apply_from_run_settings(params: dict[str, Any], prev: RunBundle) -> dict[str
         return merged
     for side, ref in (("a", prev.model_a), ("b", prev.model_b)):
         key = f"model_{side}"
-        if merged.get(key) in (None, ref.raw, ref.path):
+        matches = (None, ref.raw, ref.path) if ref.kind == "local" else (None, ref.raw)
+        if merged.get(key) in matches:
             base = params.get(f"base_model_{side}") or params.get("base_model")
             merged[key] = _portable_ref(ref, base_model=base)
     if merged.get("dtype") is None:

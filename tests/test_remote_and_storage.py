@@ -1447,6 +1447,18 @@ def test_from_run_keeps_models_dtype_and_sampling(tmp_path: Path, monkeypatch: p
     assert changed.metadata["dtype"] == "fp16"
     assert (changed.sampling.k, changed.sampling.max_new_tokens) == (2, 1024)
 
+    # Non-local refs do not match bare .path: local path "runs/a" must not turn into SSH, and unpinned Hub ID drops revision
+    prev_remote = _make_sample_bundle(run_id="run_remote_prev", fingerprint="fp_remote_prev")
+    prev_remote.model_a = ModelRef(raw="h100:runs/a", kind="ssh", host="h100", path="runs/a")
+    prev_remote.model_b = ModelRef(raw="org/model@v1", kind="hf_hub", path="org/model", revision="v1")
+    store.save_run(prev_remote)
+    overridden = jobs_mod.apply_from_run_settings(
+        {"model_a": "runs/a", "model_b": "org/model"},
+        prev_remote,
+    )
+    assert overridden["model_a"] == "runs/a"
+    assert overridden["model_b"] == "org/model"
+
 
 def test_worker_that_cannot_start_marks_the_run_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """P1-12: the run stayed "running" with no PID and blocked every identical request."""
