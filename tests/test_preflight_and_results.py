@@ -1643,3 +1643,100 @@ def test_ssh_remote_probe_collects_v5_added_tokens_and_tokenizer_inspected(tmp_p
     data = json.loads(proc.stdout)
     assert data["tokenizer_inspected"] is True
     assert set(data["added_tokens"]) >= {"<|v5_extra|>", "<|map_tok|>", "<|tok_json_tok|>"}
+
+
+def test_execution_plan_usable_and_requested_peak_vram_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GpuInfo.usable_vram_gb, ExecutionPlan.usable_vram_gb, and requested_peak_vram_gb across all modes."""
+    from difflens.schemas import ExecutionPlan, compute_usable_vram_gb
+
+    # Backwards-compatible optional defaults on legacy serialized plans / GPU info
+    legacy_plan = ExecutionPlan(strategy="dual")
+    assert legacy_plan.usable_vram_gb is None
+    assert legacy_plan.requested_peak_vram_gb is None
+    legacy_gpu = GpuInfo(index=0, name="Legacy", total_vram_gb=24.0, free_vram_gb=20.0)
+    assert legacy_gpu.usable_vram_gb is None
+
+    ckpt_a = _make_hf_safetensors_ckpt(tmp_path / "model_a", weight_seed=1)
+    ckpt_b = _make_hf_safetensors_ckpt(tmp_path / "model_b", weight_seed=2)
+    lora_b = _make_lora_ckpt(tmp_path / "lora_b", base_model=str(ckpt_a))
+
+    # 1. Dual overflows and sequential fits (multi-GPU: CUDA + MPS margin check)
+    gpus_two = [
+        GpuInfo(index=0, name="GPU-20G", total_vram_gb=24.0, free_vram_gb=20.0, backend="cuda"),
+        GpuInfo(index=1, name="Apple Silicon (MPS)", total_vram_gb=16.0, free_vram_gb=12.0, backend="mps"),
+    ]
+    with patch("difflens.preflight.detect_local_gpus", return_value=gpus_two):
+        rep_dual_overflow = run_preflight(str(ckpt_a), str(ckpt_b), dtype="bf16", sequential=False)
+
+    assert len(rep_dual_overflow.gpus) == 2
+    assert rep_dual_overflow.gpus[0].usable_vram_gb == compute_usable_vram_gb(20.0) == 18.0
+    assert rep_dual_overflow.gpus[1].usable_vram_gb == compute_usable_vram_gb(12.0) == 10.5
+
+    plan = rep_dual_overflow.execution_plan
+    assert plan is not None
+    est_a = plan.estimated_model_a_gb
+    est_b = plan.estimated_model_b_gb
+    peak_dual = round(est_a + est_b, 2)
+    peak_seq = round(max(est_a, est_b), 2)
+    assert peak_dual > 18.0 >= peak_seq
+    assert plan.strategy == "sequential"  # suggested fallback unchanged
+    assert plan.estimated_peak_vram_gb == peak_seq  # unchanged for backwards compatibility
+    assert plan.requested_peak_vram_gb == peak_dual  # actual need of current (dual) settings
+    assert plan.usable_vram_gb == 18.0
+    assert plan.requested_peak_vram_gb > plan.usable_vram_gb
+    assert plan.safe is False
+    assert rep_dual_overflow.vram_error is not None
+
+    # 2. Sequential requested (fits)
+    with patch("difflens.preflight.detect_local_gpus", return_value=[gpus_two[0]]):
+        rep_seq = run_preflight(str(ckpt_a), str(ckpt_b), dtype="bf16", sequential=True)
+    assert rep_seq.ok is True
+    assert rep_seq.execution_plan is not None
+    assert rep_seq.execution_plan.strategy == "sequential"
+    assert rep_seq.execution_plan.estimated_peak_vram_gb == peak_seq
+    assert rep_seq.execution_plan.requested_peak_vram_gb == peak_seq
+    assert rep_seq.execution_plan.usable_vram_gb == 18.0
+
+    # 3. Single-base LoRA hot-swap
+    with patch("difflens.preflight.detect_local_gpus", return_value=[gpus_two[0]]):
+        rep_lora = run_preflight(str(ckpt_a), str(lora_b), dtype="bf16", sequential=False)
+    assert rep_lora.ok is True
+    assert rep_lora.execution_plan is not None
+    expected_lora = round(max(rep_lora.execution_plan.estimated_model_a_gb, rep_lora.execution_plan.estimated_model_b_gb) + 0.2, 2)
+    assert rep_lora.execution_plan.strategy == "lora_hot_swap"
+    assert rep_lora.execution_plan.estimated_peak_vram_gb == expected_lora
+    assert rep_lora.execution_plan.requested_peak_vram_gb == expected_lora
+    assert rep_lora.execution_plan.usable_vram_gb == 18.0
+
+    # 4. CPU (no GPU detected): dual, sequential, and hot-swap
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        rep_cpu_dual = run_preflight(str(ckpt_a), str(ckpt_b), dtype="bf16", sequential=False)
+        rep_cpu_seq = run_preflight(str(ckpt_a), str(ckpt_b), dtype="bf16", sequential=True)
+        rep_cpu_lora = run_preflight(str(ckpt_a), str(lora_b), dtype="bf16", sequential=False)
+    for rep_cpu, expected_peak, expected_strat in (
+        (rep_cpu_dual, peak_dual, "cpu"),
+        (rep_cpu_seq, peak_seq, "cpu"),
+        (rep_cpu_lora, expected_lora, "lora_hot_swap"),
+    ):
+        assert rep_cpu.execution_plan is not None
+        assert rep_cpu.execution_plan.strategy == expected_strat
+        assert rep_cpu.execution_plan.device == "cpu"
+        assert rep_cpu.execution_plan.usable_vram_gb is None
+        assert rep_cpu.execution_plan.estimated_peak_vram_gb == expected_peak
+        assert rep_cpu.execution_plan.requested_peak_vram_gb == expected_peak
+
+    # 5. One unknown model (uncached Hub repo on side B)
+    empty_hub = tmp_path / "empty_hf_cache"
+    empty_hub.mkdir()
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(empty_hub))
+    with patch("difflens.preflight.detect_local_gpus", return_value=[gpus_two[0]]):
+        rep_unknown = run_preflight(str(ckpt_a), "uncached-org/unknown-model-v1", dtype="bf16", sequential=False)
+    assert rep_unknown.execution_plan is not None
+    assert rep_unknown.execution_plan.estimate_partial is True
+    assert rep_unknown.execution_plan.unknown_vram_sides == ["b"]
+    assert rep_unknown.execution_plan.safe is False
+    assert rep_unknown.execution_plan.estimated_peak_vram_gb == est_a
+    assert rep_unknown.execution_plan.requested_peak_vram_gb == est_a
+    assert rep_unknown.execution_plan.usable_vram_gb == 18.0

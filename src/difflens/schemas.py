@@ -48,12 +48,26 @@ class StructuredError(BaseModel):
     remedies: list[RemedyOption] = Field(default_factory=list)
 
 
+def compute_usable_vram_gb(free_vram_gb: float) -> float:
+    """Safe usable memory budget after leaving max(10% of free memory, 1.5 GB) headroom.
+
+    On CUDA, this is free dedicated VRAM minus the safety margin. On Apple Silicon MPS,
+    `free_vram_gb` is capped at Metal's recommended working set (~75% of unified RAM minus
+    current MPS allocations) and grounded in OS available/reclaimable unified memory, so
+    `usable_vram_gb` is the safe slice of that unified-memory budget left for DiffLens after
+    reserving headroom for macOS, other apps, and PyTorch allocator/KV-cache spikes.
+    """
+    margin = max(free_vram_gb * 0.10, 1.5)
+    return round(max(0.0, free_vram_gb - margin), 2)
+
+
 class GpuInfo(BaseModel):
     index: int
     name: str
     total_vram_gb: float
     free_vram_gb: float
     used_vram_gb: float = 0.0
+    usable_vram_gb: float | None = None
     backend: Literal["cuda", "mps", "cpu"] = "cuda"
 
 
@@ -66,7 +80,9 @@ class ExecutionPlan(BaseModel):
     estimated_model_a_gb: float = 0.0
     estimated_model_b_gb: float = 0.0
     estimated_peak_vram_gb: float = 0.0
+    requested_peak_vram_gb: float | None = None
     free_vram_gb: float | None = None
+    usable_vram_gb: float | None = None
     safe: bool = True
     estimate_partial: bool = False
     unknown_vram_sides: list[Literal["a", "b"]] = Field(default_factory=list)

@@ -23,6 +23,7 @@ from difflens.schemas import (
     ModelRef,
     RunBundle,
     StructuredError,
+    compute_usable_vram_gb,
     utcnow_iso,
 )
 from difflens.specs import validate_ssh_host
@@ -334,6 +335,7 @@ def parse_nvidia_smi_output(stdout: str) -> list[GpuInfo]:
                 total_vram_gb=total_gb,
                 free_vram_gb=free_gb,
                 used_vram_gb=used_gb,
+                usable_vram_gb=compute_usable_vram_gb(free_gb),
                 backend="cuda",
             )
         )

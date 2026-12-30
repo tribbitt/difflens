@@ -28,6 +28,7 @@ from difflens.schemas import (
     PreflightReport,
     RemedyOption,
     StructuredError,
+    compute_usable_vram_gb,
 )
 from difflens.specs import (
     absolute_if_local_dir,
@@ -149,6 +150,7 @@ def _detect_cuda_via_torch() -> list[GpuInfo] | None:
                     total_vram_gb=total_gb,
                     free_vram_gb=free_gb,
                     used_vram_gb=used_gb,
+                    usable_vram_gb=compute_usable_vram_gb(free_gb),
                     backend="cuda",
                 )
             )
@@ -192,6 +194,7 @@ def _detect_cuda_via_nvidia_smi() -> list[GpuInfo]:
                     total_vram_gb=total_gb,
                     free_vram_gb=free_gb,
                     used_vram_gb=used_gb,
+                    usable_vram_gb=compute_usable_vram_gb(free_gb),
                     backend="cuda",
                 )
             )
@@ -293,6 +296,7 @@ def _detect_mps_via_torch() -> list[GpuInfo]:
                 total_vram_gb=total_gb,
                 free_vram_gb=free_gb,
                 used_vram_gb=used_gb,
+                usable_vram_gb=compute_usable_vram_gb(free_gb),
                 backend="mps",
             )
         ]
@@ -338,6 +342,7 @@ def _detect_mps_via_torch() -> list[GpuInfo]:
                 total_vram_gb=total_gb,
                 free_vram_gb=free_gb,
                 used_vram_gb=used_gb,
+                usable_vram_gb=compute_usable_vram_gb(free_gb),
                 backend="mps",
             )
         ]
@@ -1204,9 +1209,13 @@ def _has_double_bos_hazard(extras: _LocalInspectExtras) -> bool:
 
 
 def _usable_vram_gb(gpu: GpuInfo) -> float:
-    """Leave max(10% of free VRAM, 1.5 GB) safety margin so we never OOM a busy GPU."""
-    margin = max(gpu.free_vram_gb * 0.10, 1.5)
-    return round(max(0.0, gpu.free_vram_gb - margin), 2)
+    """Leave max(10% of free VRAM, 1.5 GB) safety margin so we never OOM a busy GPU.
+
+    On Apple Silicon MPS, `gpu.free_vram_gb` is estimated available/reclaimable unified RAM
+    capped at Metal's recommended working set (~75% of unified RAM minus current MPS allocations),
+    so subtracting this margin yields the safe usable slice of unified memory for DiffLens.
+    """
+    return compute_usable_vram_gb(gpu.free_vram_gb)
 
 
 def _build_vram_remedies(
@@ -2036,6 +2045,8 @@ def run_preflight(
     vram_error: StructuredError | None = None
     execution_plan: ExecutionPlan
 
+    gpus = [g.model_copy(update={"usable_vram_gb": _usable_vram_gb(g)}) for g in gpus]
+
     selected_gpu: GpuInfo | None = None
     if gpus:
         if gpu_index is not None:
@@ -2067,7 +2078,9 @@ def run_preflight(
                 estimated_model_a_gb=est_a,
                 estimated_model_b_gb=est_b,
                 estimated_peak_vram_gb=peak_lora,
+                requested_peak_vram_gb=peak_lora,
                 free_vram_gb=None,
+                usable_vram_gb=None,
                 safe=not vram_unknown,
                 estimate_partial=estimate_partial,
                 unknown_vram_sides=unknown_vram_sides,
@@ -2078,6 +2091,7 @@ def run_preflight(
                 ),
             )
         else:
+            requested_cpu_peak = peak_seq if sequential else peak_dual
             execution_plan = ExecutionPlan(
                 strategy="cpu",
                 host=exec_host,
@@ -2086,8 +2100,10 @@ def run_preflight(
                 dtype=dtype,
                 estimated_model_a_gb=est_a,
                 estimated_model_b_gb=est_b,
-                estimated_peak_vram_gb=peak_seq if sequential else peak_dual,
+                estimated_peak_vram_gb=requested_cpu_peak,
+                requested_peak_vram_gb=requested_cpu_peak,
                 free_vram_gb=None,
+                usable_vram_gb=None,
                 safe=not vram_unknown,
                 estimate_partial=estimate_partial,
                 unknown_vram_sides=unknown_vram_sides,
@@ -2156,7 +2172,9 @@ def run_preflight(
                 estimated_model_a_gb=est_a,
                 estimated_model_b_gb=est_b,
                 estimated_peak_vram_gb=peak_lora,
+                requested_peak_vram_gb=peak_lora,
                 free_vram_gb=selected_gpu.free_vram_gb,
+                usable_vram_gb=usable,
                 safe=fits,
                 estimate_partial=estimate_partial,
                 unknown_vram_sides=unknown_vram_sides,
@@ -2218,7 +2236,9 @@ def run_preflight(
                 estimated_model_a_gb=est_a,
                 estimated_model_b_gb=est_b,
                 estimated_peak_vram_gb=peak_seq,
+                requested_peak_vram_gb=peak_seq,
                 free_vram_gb=selected_gpu.free_vram_gb,
+                usable_vram_gb=usable,
                 safe=fits,
                 estimate_partial=estimate_partial,
                 unknown_vram_sides=unknown_vram_sides,
@@ -2238,7 +2258,9 @@ def run_preflight(
                         estimated_model_a_gb=est_a,
                         estimated_model_b_gb=est_b,
                         estimated_peak_vram_gb=peak_dual,
+                        requested_peak_vram_gb=peak_dual,
                         free_vram_gb=selected_gpu.free_vram_gb,
+                        usable_vram_gb=usable,
                         safe=False,
                         estimate_partial=estimate_partial,
                         unknown_vram_sides=unknown_vram_sides,
@@ -2257,7 +2279,9 @@ def run_preflight(
                         estimated_model_a_gb=est_a,
                         estimated_model_b_gb=est_b,
                         estimated_peak_vram_gb=peak_dual,
+                        requested_peak_vram_gb=peak_dual,
                         free_vram_gb=selected_gpu.free_vram_gb,
+                        usable_vram_gb=usable,
                         safe=True,
                         estimate_partial=False,
                         unknown_vram_sides=[],
@@ -2306,7 +2330,9 @@ def run_preflight(
                     estimated_model_a_gb=est_a,
                     estimated_model_b_gb=est_b,
                     estimated_peak_vram_gb=peak_seq if seq_fits else peak_dual,
+                    requested_peak_vram_gb=peak_dual,
                     free_vram_gb=selected_gpu.free_vram_gb,
+                    usable_vram_gb=usable,
                     safe=False,
                     estimate_partial=estimate_partial,
                     unknown_vram_sides=unknown_vram_sides,
