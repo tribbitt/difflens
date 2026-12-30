@@ -93,7 +93,10 @@ def _inspect_weights(folder: Path) -> dict[str, Any]:
     }
 
 
-def _inspect_folder(folder: Path) -> dict[str, Any]:
+_UNSET: Any = object()
+
+
+def _inspect_folder(folder: Path, *, config: Any = _UNSET) -> dict[str, Any]:
     """Facts about one folder. `state` is "ready", "partial", "no_weights", "bad_config", "not_a_model", "file", "missing" or "unknown"."""
     facts = dict(_NO_FACTS)
     try:
@@ -112,7 +115,8 @@ def _inspect_folder(folder: Path) -> dict[str, Any]:
         return facts
     except ValueError:
         return {**facts, "state": "missing"}
-    config = _read_json(folder / ("adapter_config.json" if is_lora else "config.json"))
+    if config is _UNSET:
+        config = _read_json(folder / ("adapter_config.json" if is_lora else "config.json"))
     if config is None:
         return {**facts, "state": "bad_config", "is_lora": is_lora}
     if is_lora:
@@ -301,7 +305,7 @@ def list_models(store: Any) -> list[dict[str, Any]]:
 
 def browse_folder(host: str, path: str) -> dict[str, Any]:
     """The folders in one folder. On this machine it also has facts about each model, and `exists` is never None."""
-    from difflens.remote.ssh import browse_remote_dir
+    from difflens.remote.ssh import _is_ml_config, browse_remote_dir
 
     if host != "local":
         entries = browse_remote_dir(host, path=path)
@@ -319,12 +323,22 @@ def browse_folder(host: str, path: str) -> dict[str, Any]:
         nearest = next((p for p in folder.absolute().parents if os.path.isdir(p)), Path("/"))
         return {"host": host, "path": path, "exists": False, "nearest": str(nearest), "entries": []}
     os.scandir(folder).close()  # raises if this user cannot read it
-    entries = browse_remote_dir(None, path=path)
+    entries = browse_remote_dir(None, path=path, inspect_config=False)
     for entry in entries:
-        # A half-written config.json is still the sign of a model, and the page then says what is wrong with it.
-        config = Path(entry["path"]) / "config.json"
-        if not entry["is_checkpoint"] and config.is_file() and _read_json(config) is None:
-            entry["is_checkpoint"] = True
-        if entry["is_checkpoint"]:
+        if entry["has_adapter_config"]:
             entry.update(_inspect_folder(Path(entry["path"])))
+        elif entry["has_config"]:
+            cfg = _read_json(Path(entry["path"]) / "config.json")
+            if cfg is None:
+                # A half-written or unreadable config.json is still the sign of a model, and the page then says what is wrong with it.
+                entry["has_config"] = False
+                entry["is_checkpoint"] = True
+                entry.update(_inspect_folder(Path(entry["path"]), config=None))
+            elif _is_ml_config(cfg):
+                entry["has_config"] = True
+                entry["is_checkpoint"] = True
+                entry.update(_inspect_folder(Path(entry["path"]), config=cfg))
+            else:
+                entry["has_config"] = False
+                entry["is_checkpoint"] = False
     return {"host": host, "path": path, "exists": True, "entries": entries, "folder": _inspect_folder(folder)}

@@ -1004,7 +1004,25 @@ if __name__ == "__main__":
 """
 
 
-def browse_remote_dir(host: str | None, path: str = "~") -> list[dict[str, Any]]:
+MAX_BROWSE_CONFIG_BYTES = 16 * 1024 * 1024  # matches model_catalog.MAX_JSON_BYTES
+
+
+def _is_ml_config(cfg_data: Any) -> bool:
+    return isinstance(cfg_data, dict) and (
+        "model_type" in cfg_data
+        or "architectures" in cfg_data
+        or "num_hidden_layers" in cfg_data
+        or "hidden_size" in cfg_data
+    )
+
+
+def browse_remote_dir(
+    host: str | None,
+    path: str = "~",
+    *,
+    inspect_config: bool = True,
+    max_config_bytes: int = MAX_BROWSE_CONFIG_BYTES,
+) -> list[dict[str, Any]]:
     """List directories on local (`host is None or host == 'local'`) or remote SSH host with checkpoint detection."""
     if host is None or host in {"", "local", "localhost"}:
         root = Path(os.path.expanduser(path)).resolve()
@@ -1019,21 +1037,21 @@ def browse_remote_dir(host: str | None, path: str = "~") -> list[dict[str, Any]]
             try:
                 if not child.is_dir():
                     continue
-                has_cfg = (child / "config.json").is_file()
+                cfg_path = child / "config.json"
+                has_cfg = cfg_path.is_file()
                 has_adapter = (child / "adapter_config.json").is_file()
-                is_ml_cfg = False
-                if has_cfg:
-                    try:
-                        cfg_data = json.loads((child / "config.json").read_text(encoding="utf-8"))
-                        if isinstance(cfg_data, dict) and (
-                            "model_type" in cfg_data
-                            or "architectures" in cfg_data
-                            or "num_hidden_layers" in cfg_data
-                            or "hidden_size" in cfg_data
-                        ):
-                            is_ml_cfg = True
-                    except Exception:
-                        is_ml_cfg = False
+                if not inspect_config:
+                    is_ml_cfg = has_cfg
+                else:
+                    is_ml_cfg = False
+                    if has_cfg:
+                        try:
+                            if cfg_path.stat().st_size <= max_config_bytes:
+                                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                                if _is_ml_config(cfg_data):
+                                    is_ml_cfg = True
+                        except Exception:
+                            is_ml_cfg = False
                 entries.append(
                     {
                         "name": child.name,

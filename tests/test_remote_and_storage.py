@@ -2396,3 +2396,77 @@ def test_delete_run_holds_run_lock_and_late_xray_save_is_noop(tmp_path: Path) ->
     assert store.save_token_internals("run_del_xray", "p1", "p1.b.t0", ti) is False
     assert not store.run_dir("run_del_xray").exists()
     assert "run_del_xray" not in store._read_index()["runs"]
+
+
+def test_browse_local_config_size_limit_and_single_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """browse_remote_dir caps config.json size, supports inspect_config=False, and browse_folder reads once."""
+    import difflens.model_catalog as catalog_mod
+    from difflens.remote.ssh import MAX_BROWSE_CONFIG_BYTES
+
+    assert MAX_BROWSE_CONFIG_BYTES == catalog_mod.MAX_JSON_BYTES
+
+    # 1) Valid ML checkpoint
+    ml_dir = tmp_path / "llama-ckpt"
+    ml_dir.mkdir()
+    (ml_dir / "config.json").write_text(
+        '{"model_type": "llama", "architectures": ["LlamaForCausalLM"]}', encoding="utf-8"
+    )
+    (ml_dir / "model.safetensors").write_bytes(b"weights")
+
+    # 2) Non-ML config.json
+    app_dir = tmp_path / "node-app"
+    app_dir.mkdir()
+    (app_dir / "config.json").write_text('{"port": 3000}', encoding="utf-8")
+
+    # 3) Oversized config.json (exceeds a small test cap)
+    huge_dir = tmp_path / "huge-cfg"
+    huge_dir.mkdir()
+    (huge_dir / "config.json").write_text('{"model_type": "llama", "pad": "' + "x" * 2048 + '"}', encoding="utf-8")
+
+    read_paths: list[Path] = []
+    orig_read_text = Path.read_text
+
+    def _spy_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self.name == "config.json":
+            read_paths.append(self)
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _spy_read_text)
+
+    # browse_remote_dir enforces max_config_bytes without reading oversized files
+    entries = browse_remote_dir(None, str(tmp_path), max_config_bytes=1024)
+    by_name = {e["name"]: e for e in entries}
+    assert by_name["llama-ckpt"]["is_checkpoint"] is True
+    assert by_name["llama-ckpt"]["has_config"] is True
+    assert by_name["node-app"]["is_checkpoint"] is False
+    assert by_name["node-app"]["has_config"] is False
+    assert by_name["huge-cfg"]["is_checkpoint"] is False
+    assert by_name["huge-cfg"]["has_config"] is False
+    assert (huge_dir / "config.json").resolve() not in [p.resolve() for p in read_paths]
+
+    # inspect_config=False reads zero config.json files
+    read_paths.clear()
+    raw_entries = browse_remote_dir(None, str(tmp_path), inspect_config=False)
+    assert read_paths == []
+    assert {e["name"] for e in raw_entries if e["has_config"]} == {"llama-ckpt", "node-app", "huge-cfg"}
+
+    # model_catalog.browse_folder reads each child's config.json at most once and respects MAX_JSON_BYTES
+    read_paths.clear()
+    monkeypatch.setattr(catalog_mod, "MAX_JSON_BYTES", 1024)
+    listing = catalog_mod.browse_folder("local", str(tmp_path))
+    by_name = {e["name"]: e for e in listing["entries"]}
+    assert by_name["llama-ckpt"]["is_checkpoint"] is True
+    assert by_name["llama-ckpt"]["has_config"] is True
+    assert by_name["llama-ckpt"]["model_type"] == "llama"
+    assert by_name["llama-ckpt"]["state"] == "ready"
+    assert by_name["node-app"]["is_checkpoint"] is False
+    assert by_name["node-app"]["has_config"] is False
+    assert by_name["huge-cfg"]["is_checkpoint"] is True
+    assert by_name["huge-cfg"]["has_config"] is False
+    assert by_name["huge-cfg"]["state"] == "bad_config"
+    resolved_reads = [p.resolve() for p in read_paths]
+    assert resolved_reads.count((ml_dir / "config.json").resolve()) == 1
+    assert resolved_reads.count((app_dir / "config.json").resolve()) == 1
+    assert resolved_reads.count((huge_dir / "config.json").resolve()) == 0
