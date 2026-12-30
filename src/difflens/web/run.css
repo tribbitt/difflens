@@ -54,7 +54,15 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .story-tab .badge { padding: 0 5px; line-height: 16px; }
 .caret { transform: rotate(90deg); transition: transform var(--fast); }
 [aria-expanded="true"] > .caret { transform: rotate(-90deg); }
-.story-panel { display: grid; gap: var(--s3); max-height: 38vh; padding: var(--s1) var(--s4) var(--s3) 54px; overflow: auto; }
+/*
+ * As tall as it needs, up to most of the window. When it scrolls, a shade at the bottom shows that there is more:
+ * the panel color covers the shade once the end scrolls into view. macOS hides scroll bars until a scroll.
+ */
+.story-panel {
+  display: grid; gap: var(--s3); max-height: 65vh; padding: var(--s1) var(--s4) var(--s3) 54px; overflow: auto;
+  background: linear-gradient(transparent, var(--bg-panel) 70%) bottom / 100% 28px no-repeat local,
+    linear-gradient(transparent, var(--line-strong)) bottom / 100% 16px no-repeat scroll;
+}
 .story-panel { --rise: -4px; transition: opacity var(--enter), translate var(--enter); }
 @starting-style { .story-panel { opacity: 0; translate: 0 var(--rise); } }
 .takeaways { display: grid; gap: 2px; }
@@ -117,6 +125,15 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .detail { container: detail / inline-size; position: relative; display: flex; flex-direction: column; gap: 18px; padding: 18px var(--s5) 36px; overflow: auto; background: var(--bg-window); }
 .detail > * { flex: none; }
 .detail > .empty { flex: 1; }
+/* Sticks to the top of the scrolling prompt, over the pane's 18px top padding. It spans the pane. */
+.prompt-nav {
+  display: none; position: sticky; z-index: 2; top: -18px; align-items: center; gap: 2px; min-width: 0;
+  margin: -18px calc(-1 * var(--s5)) 0; padding: 6px var(--s5) 6px calc(var(--s5) - 6px);
+  font-size: var(--fs-small); color: var(--ink-2); background: var(--bg-window); border-bottom: 1px solid var(--line);
+}
+.prompt-nav .btn-icon { width: 24px; height: 24px; }
+.prompt-nav-count { flex: none; margin: 0 var(--s2) 0 var(--s1); font-weight: 500; color: var(--ink); }
+.prompt-nav-title { min-width: 0; }
 .detail-head { display: flex; align-items: flex-start; gap: var(--s2); min-height: 28px; }
 .detail-title { min-width: 0; padding: 3px 0; font-size: var(--fs-title); line-height: 22px; overflow-wrap: anywhere; }
 .detail-head .btn { padding: 0 var(--s2); }
@@ -408,6 +425,7 @@ rt { padding: 0 2px 5px; white-space: nowrap; font: var(--fs-small)/1 var(--mono
 @container run (max-width: 1059px) {
   .has-xray .run-body { grid-template-columns: minmax(0, 1fr) var(--w-xray); }
   .has-xray .prompts { display: none; }
+  .has-xray .prompt-nav { display: flex; }
 }
 @container run (max-width: 799px) {
   /* Under the panel nothing moves, so the prompt is where it was when the panel closes. */

@@ -211,11 +211,8 @@ FL.XrayPanel = class XrayPanel {
 
   lensSection(view, scope) {
     const { charts } = FL;
-    // The rule for a split is in its own card, at the end of the sentence that names it.
-    const line = view.comparable && charts.headline(view.headline);
-    if (line && view.kind === "split") line.append(" ", FL.helpButton("split"));
     return this.section("Layer by layer", { technical: "Logit lens", help: "layers" },
-      line, this.chartOrReason("lens", view, view.points.length, () => this.lensChart(view, scope)));
+      view.comparable && charts.headline(view.headline), this.chartOrReason("lens", view, view.points.length, () => this.lensChart(view, scope)));
   }
 
   /** Delta logit lens: the gap between the two lines of the layer chart, in logits. In Details. */
@@ -273,11 +270,12 @@ FL.XrayPanel = class XrayPanel {
     const rows = [
       ["Token", `${ref}, ID ${t.token_id}`],
       ["KL(A‖B)", `${kl(insights.tokenKl(t))} (${this.view.levelOf(t).label.toLowerCase()}). Noise floor ${kl(run.noise_floor_kl)}.`],
-      ["Margin in A", `${pct(t.margin_a)} between its first and second choice`],
-      t.is_rank1_flip && ["Rank", `A's first choice is ${t.rank_of_a_top1_in_b ?? "–"} in B. B's is ${t.rank_of_b_top1_in_a ?? "–"} in A.`],
+      ["A's lead", `${pct(t.margin_a)} between its first and second choice`],
+      t.is_rank1_flip && ["Rank", `A's first choice is number ${t.rank_of_a_top1_in_b ?? "–"} for B. B's first choice is number ${t.rank_of_b_top1_in_a ?? "–"} for A.`],
       shape && ["Layers", pair(shape.layersA, shape.layersB)],
       shape && ["Hidden size", pair(shape.hiddenA, shape.hiddenB)],
-      d?.dla_available !== false && FL.isNum(d?.dla_residual_rel_error) && ["Block split error", pct(d.dla_residual_rel_error)],
+      // Only when it matters: the parts of the layers then do not add up to the whole push.
+      d?.dla_available !== false && d?.dla_residual_rel_error >= 0.05 && ["Layer parts", `Their sum is off by ${pct(d.dla_residual_rel_error)} from the whole, so read that chart as rough.`],
     ].filter(Boolean);
     const slot = d && h("div", { class: "detail-charts" });
     const { scope } = this;

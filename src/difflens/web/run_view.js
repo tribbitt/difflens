@@ -269,7 +269,7 @@ FL.RunView = class RunView {
   }
 
   runDetails() {
-    const { h, kl, num } = FL;
+    const { h, kl } = FL;
     const { run } = this;
     const plan = run.preflight?.execution_plan;
     const { metadata: meta = {}, sampling = {}, thresholds = {} } = run;
@@ -277,16 +277,17 @@ FL.RunView = class RunView {
     const rows = [
       ["Model A", run.model_a.raw], run.model_a.base_model && ["Base of A", run.model_a.base_model],
       ["Model B", run.model_b.raw], run.model_b.base_model && ["Base of B", run.model_b.base_model],
-      ["Prompt set", run.coverage?.suite_source],
-      isGpu && ["Ran on", [plan?.host || run.model_a.host || "this computer", meta.device || plan?.device, String(meta.dtype || plan?.dtype || "").replace("torch.", ""), meta.strategy || plan?.strategy].filter(Boolean).join(", ")],
+      ["Prompt set", RunView.suiteName(run.coverage?.suite_source)],
+      isGpu && ["Ran on", [plan?.host || run.model_a.host || "this computer", meta.device || plan?.device, String(meta.dtype || plan?.dtype || "").replace("torch.", ""), RunView.STRATEGIES[meta.strategy || plan?.strategy] || meta.strategy || plan?.strategy].filter(Boolean).join(", ")],
       isGpu && ["Sampling", sampling.mode === "sampled"
         ? `${sampling.k} tries, temperature ${sampling.temperature}, top_p ${sampling.top_p}, seed ${sampling.seed}, at most ${sampling.max_new_tokens} tokens`
         : `greedy, at most ${sampling.max_new_tokens} tokens`],
-      isGpu && ["Thresholds", `confident flip: margin of ${num(thresholds.confident_flip_margin)} in A. Noise floor: KL ${kl(run.noise_floor_kl)}`],
-      run.verdict && ["Engine verdict", FL.arrows(run.verdict)],
+      isGpu && FL.isNum(thresholds.confident_flip_margin) && ["Clear favorite", `A's first choice leads its second by ${Math.round(thresholds.confident_flip_margin * 100)} points or more`],
+      isGpu && ["Noise floor", `KL ${kl(run.noise_floor_kl)}. A smaller difference counts as near zero.`],
       run.error && ["Error", `${run.error.error_code}: ${run.error.details?.raw_error || run.error.message}`],
       run.error?.remedies?.length > 0 && ["Fixes for the CLI", run.error.remedies.map((r) => `${r.flag}: ${r.note}`).join("\n")],
-      run.coverage?.untested_note && ["Not covered", run.coverage.untested_note],
+      // The engine's note repeats the prompt set and the counts. Its one fixed sentence about what is not tested, in plain words.
+      /not covered/.test(run.coverage?.untested_note || "") && ["Not tested", "Long conversations, many turns, and prompts outside this set"],
       ["Run", `${run.run_id}, ${new Date(run.created_at).toLocaleString()}`],
     ].filter(Boolean);
     return h("dl", { class: "facts" }, rows.map(([name, value]) => [h("dt", null, name), h("dd", null, value || "–")]));
@@ -415,6 +416,9 @@ FL.RunView = class RunView {
     else FL.fill(list, h("p", { class: "empty" }, empty));
     list.scrollTop = scroll;
     if (focused?.isConnected) focused.focus({ preventScroll: true });
+    // The count in the bar over the prompt follows the filter and the order.
+    const nav = this.els.detail.querySelector(".prompt-nav");
+    if (nav && this.prompt) nav.replaceWith(this.promptNav(this.prompt) || "");
   }
 
   /** A row from the cache if its prompt shows the same, else a new one. */
@@ -498,6 +502,7 @@ FL.RunView = class RunView {
     // The prompt list already shows the outcome as a badge. Here the sentence says it, with the same tone.
     const { tone, label } = summary.status;
     FL.fill(box,
+      this.promptNav(p),
       h("div", { class: "detail-head" },
         h("h2", { class: "detail-title", title: explain.promptTitle(p, 400) }, explain.promptTitle(p, 160)), h("div", { class: "spacer" }),
         this.isLiveHost && button("pin", "pin", "Pin", "x"), this.isLiveHost && button("annotate", "note", "Annotate", "a")),
@@ -513,6 +518,23 @@ FL.RunView = class RunView {
       this.checks(p),
       this.answers(p),
       this.tokens.length ? this.tokenSection(p) : h("p", { class: "hint" }, this.run.mode === "results_diff" ? "Eval files have no token scores. Compare the models to get them." : "No token scores."));
+  }
+
+  /**
+   * "Prompt 2 of 3" with previous and next, at the top of the prompt while it scrolls. run.css shows it only when
+   * the X-ray takes the place of the prompt list, so the screen still says which prompt this is.
+   */
+  promptNav(p) {
+    const { h, icon, explain } = FL;
+    const list = this.visiblePrompts();
+    const at = list.indexOf(p);
+    if (at < 0 || list.length < 2) return null;
+    const step = (dir, word, key, mark) => h("button", {
+      type: "button", class: "btn btn-icon", title: `${word} prompt (${key})`, "aria-label": `${word} prompt`, disabled: !list[at + dir], onclick: () => this.stepPrompt(dir),
+    }, mark);
+    return h("nav", { class: "prompt-nav", "aria-label": "Prompts" },
+      step(-1, "Previous", "k", icon("chevron", "is-left")), step(1, "Next", "j", icon("chevron")),
+      h("span", { class: "prompt-nav-count" }, `Prompt ${at + 1} of ${list.length}`), h("span", { class: "prompt-nav-title truncate" }, explain.promptTitle(p, 80)));
   }
 
   /** One line, because the chat format can change every answer. Its button shows the prompt and the full sentence `text`. */
@@ -774,10 +796,13 @@ FL.RunView = class RunView {
         // The first disagreement leads, marked as such. The others are in order of KL.
         const rank = isFirst ? "First" : `#${list.filter((e) => !e.isFirst).indexOf(entry) + 1}`;
         const what = isFirst ? "First disagreement" : entry.level.label;
-        const pair = change === "flip" ? [FL.tokenChip(t.top1_text_a), h("span", { class: "muted" }, "→"), FL.tokenChip(t.top1_text_b)] : [FL.tokenChip(t.top1_text_a), h("span", { class: "tag" }, `${explain.percent(t.top1_prob_a)} → ${explain.percent(t.top1_prob_b)}`)];
+        // Two forms: A's first choice → B's, or one first choice for both with A's odds → B's.
+        const [odds, name] = [`${explain.percent(t.top1_prob_a)} → ${explain.percent(t.top1_prob_b)}`, explain.tokenName];
+        const pair = change === "flip" ? [FL.tokenChip(t.top1_text_a), h("span", { class: "muted" }, "→"), FL.tokenChip(t.top1_text_b)] : [FL.tokenChip(t.top1_text_a), h("span", { class: "tag" }, odds)];
+        const form = change === "flip" ? `A put ${name(t.top1_text_a)} first, B put ${name(t.top1_text_b)} first.` : `Both put ${name(t.top1_text_a)} first, A with ${odds.replace(" → ", " and B with ")}.`;
         return h("button", {
           type: "button", class: `moment ${isFirst ? "is-first" : ""}`, "aria-label": `Token ${t.pos + 1}. ${what}. ${insights.plainText(entry.headline)} ${entry.level.klText}. ${action(entry)}.`,
-          title: `Token ${t.pos + 1}: ${what.toLowerCase()}, ${entry.level.klText}. ${action(entry)}.`, "data-pos": t.pos,
+          title: `Token ${t.pos + 1}: ${what.toLowerCase()}, ${entry.level.klText}. ${form} ${action(entry)}.`, "data-pos": t.pos,
           "aria-current": String(this.isXrayOpen && t.pos === this.state.pos), onclick: () => this.openToken(entry.ref),
         }, h("span", { class: "moment-rank" }, rank), h("span", { class: "moment-pair" }, pair), entry.isReady && h("span", { class: "moment-saved", role: "img", title: action(entry), "aria-label": action(entry) }, icon("layers")));
       })));
@@ -951,7 +976,7 @@ FL.RunView = class RunView {
       h("button", { type: "button", class: "btn btn-icon", title: "Remove note", "aria-label": "Remove note", onclick: () => this.removeNote(a) }, icon("trash")));
     return (list.length > 0 || removed) && h("ul", { class: "annotations" },
       list.map((a) => h("li", null,
-        h("span", { class: `badge ${a.label === "regression" ? "is-bad" : ""}` }, names[a.label] || a.label), h("span", { class: "note-text" }, a.note), h("span", { class: "tag" }, a.author), actions(a))),
+        h("span", { class: `badge ${a.label === "regression" ? "is-bad" : ""}` }, names[a.label] || a.label), h("span", { class: "note-text" }, a.note), a.author && a.author !== "user" && h("span", { class: "tag" }, a.author), actions(a))),
       removed && h("li", { class: "is-removed" }, h("span", { class: "muted" }, "Note removed."),
         h("button", { type: "button", class: "link note-undo", onclick: () => this.restoreNote() }, "Undo")));
   }
@@ -1238,6 +1263,16 @@ FL.RunView = class RunView {
 
   /** Order of prompt IDs, with numbers by value: "p2" before "p10". */
   static ID_ORDER = new Intl.Collator(undefined, { numeric: true });
+
+  /** How the models were loaded, in words, by `execution_plan.strategy`. */
+  static STRATEGIES = { dual: "both models loaded together", sequential: "one model at a time", lora_hot_swap: "one base, with the adapter turned on and off", cpu: "on the CPU" };
+
+  /** Where the prompts came from, in words. A file path stays as it is. */
+  static suiteName(source) {
+    const [, runId, part] = String(source ?? "").match(/^from_run:([^:]+)(?::(\w+))?$/) || [];
+    if (runId) return `${part === "regressions" ? "The regressed prompts" : "The prompts"} of run ${runId}`;
+    return source === "smoke_pack" ? "Built-in prompts" : source;
+  }
 
   /** Icon for each tone of an outcome. */
   static MARKS = { bad: "alert", warn: "alert", good: "check", change: "changed", neutral: "equal" };
