@@ -5,6 +5,7 @@ This module only lists folders and reads small JSON files. It never imports torc
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -33,7 +34,7 @@ _OTHER_WEIGHTS = re.compile(r"\.(?:safetensors|pt|pth|ckpt|distcp|gguf)$|^(?:glo
 _NOT_WEIGHTS = re.compile(r"^(?:optimizer|scheduler|scaler|rng_state.*|training_args)\.")
 
 _NO_FACTS: dict[str, Any] = {
-    "state": "unknown", "model_type": None, "is_lora": False, "is_lm": False, "base": None, "size_bytes": None, "saved_at": None,
+    "state": "unknown", "model_type": None, "is_lora": False, "is_lm": False, "base": None, "rank": None, "size_bytes": None, "saved_at": None,
 }
 
 
@@ -110,7 +111,11 @@ def _inspect_folder(folder: Path) -> dict[str, Any]:
     if is_lora:
         config = _read_json(folder / "adapter_config.json") or {}
         base = config.get("base_model_name_or_path")
-        facts.update(is_lora=True, model_type=str(config.get("peft_type") or "lora").lower(), base=str(base) if base else None)
+        rank = config.get("r")
+        facts.update(
+            is_lora=True, model_type=str(config.get("peft_type") or "lora").lower(), base=str(base) if base else None,
+            rank=rank if isinstance(rank, int) else None,
+        )  # fmt: skip
     else:
         config = _read_json(folder / "config.json") or {}
         architectures = config.get("architectures")
@@ -195,7 +200,15 @@ def describe_model(ref: str) -> dict[str, Any]:
     `path` is the folder with the files, so two texts for the same files have the same `path`.
     """
     text = ref.strip()
-    parsed = parse_model_ref(text)
+    try:
+        parsed = parse_model_ref(text)
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        # No file can have such a name, so this is only a text that was not found.
+        is_hub = text.count("/") == 1 and not text.startswith(("/", "~", "."))
+        nothing = {"kind": "hf_hub", "state": "not_downloaded"} if is_hub else {"kind": "local", "state": "missing"}
+        return {**_NO_FACTS, **nothing, "ref": text, "host": None, "path": text, "repo": None}
     out: dict[str, Any] = {"ref": text, "kind": parsed.kind, "host": parsed.host, "path": parsed.path, "repo": None}
     if parsed.kind == "ssh":
         return {**_NO_FACTS, **out}
@@ -291,8 +304,14 @@ def browse_folder(host: str, path: str) -> dict[str, Any]:
         return {"host": host, "path": path, "exists": True if entries else None, "entries": entries}
 
     folder = Path(os.path.expanduser(path))
-    if not folder.is_dir():
-        nearest = next((p for p in folder.absolute().parents if p.is_dir()), Path("/"))
+    try:
+        is_folder = folder.is_dir()
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        is_folder = False
+    if not is_folder:
+        nearest = next((p for p in folder.absolute().parents if os.path.isdir(p)), Path("/"))
         return {"host": host, "path": path, "exists": False, "nearest": str(nearest), "entries": []}
     os.scandir(folder).close()  # raises if this user cannot read it
     entries = browse_remote_dir(None, path=path)

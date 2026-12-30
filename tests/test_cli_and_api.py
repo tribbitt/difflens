@@ -1568,7 +1568,7 @@ def test_model_list_has_each_model_once_and_finds_neighbors(model_client: tuple[
         _write_fake_checkpoint(run_dir / name)
     adapter = run_dir / "adapter"
     adapter.mkdir()
-    adapter_config = {"peft_type": "LORA", "base_model_name_or_path": "org/base"}
+    adapter_config = {"peft_type": "LORA", "r": 4, "base_model_name_or_path": "org/base"}
     (adapter / "adapter_config.json").write_text(json.dumps(adapter_config), encoding="utf-8")
     (adapter / "adapter_model.safetensors").write_bytes(b"0" * 7)
     (run_dir / "logs").mkdir()
@@ -1592,7 +1592,8 @@ def test_model_list_has_each_model_once_and_finds_neighbors(model_client: tuple[
     assert models["h100:runs/a"]["state"] == "unknown"
     assert models[str(run_dir / "checkpoint-1000")]["last_used"] is None
     lora = models[str(adapter)]
-    assert (lora["is_lora"], lora["base"], lora["size_bytes"], lora["state"]) == (True, "org/base", 7, "ready")
+    assert (lora["is_lora"], lora["base"], lora["rank"], lora["state"]) == (True, "org/base", 4, "ready")
+    assert lora["size_bytes"] == 7
 
 
 def test_model_list_skips_names_that_only_failed(model_client: tuple[TestClient, RunStore]) -> None:
@@ -1632,6 +1633,9 @@ def test_describe_model_for_each_kind_of_text(model_client: tuple[TestClient, Ru
     assert describe(str(tmp_path))["state"] == "not_a_model"
     assert describe(str(tmp_path / "nope"))["state"] == "missing"
     assert describe(str(tmp_path / "notes.txt"))["state"] == "file"
+    assert describe(str(tmp_path / ("x" * 500)))["state"] == "missing"
+    assert describe("x" * 500)["state"] == "missing"
+    assert describe("org/" + "x" * 500)["state"] == "not_downloaded"
     assert describe(str(unmerged))["state"] == "unknown"  # the setup check explains these
     (unmerged / "config.json").unlink()
     assert describe(str(unmerged))["state"] == "unknown"
@@ -1659,6 +1663,7 @@ def test_browse_tells_an_empty_folder_from_a_missing_one(
     assert browse(tmp_path / "runs" / "empty")["exists"] is True
     missing = browse(tmp_path / "nope" / "deeper")
     assert (missing["exists"], missing["nearest"]) == (False, str(tmp_path))
+    assert browse(tmp_path / ("x" * 500) / "deeper")["nearest"] == str(tmp_path)
 
     if os.name == "posix" and os.geteuid() != 0:
         (tmp_path / "runs" / "empty").chmod(0)
