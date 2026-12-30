@@ -2263,3 +2263,18 @@ def test_run_records_started_at_and_duration_sec_while_old_runs_stay_none(
     assert done.status == "completed"
     assert isinstance(done.started_at, str) and done.started_at
     assert isinstance(done.duration_sec, float) and done.duration_sec >= 0.0
+
+
+def test_remote_scripts_parse_on_python_36() -> None:
+    """All inline SSH scripts must parse on Python 3.6 (system python3 on older Linux hosts)."""
+    import ast
+    from difflens.remote import ssh as ssh_mod
+
+    scripts = [
+        (name, val)
+        for name, val in vars(ssh_mod).items()
+        if name.endswith("_SCRIPT") and isinstance(val, str)
+    ]
+    assert len(scripts) >= 3
+    for name, src in scripts:
+        ast.parse(src, filename=name, feature_version=(3, 6))

@@ -770,7 +770,12 @@ def main():
         if isinstance(val, str):
             return [val]
         if isinstance(val, dict):
-            return [t for v in val.values() if (t := _extract_tok_str(v)) is not None]
+            out = []
+            for v in val.values():
+                t = _extract_tok_str(v)
+                if t is not None:
+                    out.append(t)
+            return out
         if isinstance(val, list):
             return [_extract_tok_str(x) or str(x) for x in val]
         return []
