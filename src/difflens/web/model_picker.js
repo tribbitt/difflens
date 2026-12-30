@@ -507,6 +507,8 @@ FL.ModelPicker = class ModelPicker {
     return {
       message: rows.length || typed ? note : `No model here matches “${text}”. Type org/model to use one from Hugging Face.`,
       groups: [{ rows: typed ? [typed, ...rows] : rows }],
+      // Enter does not pick the model of the other side, unless its full name was typed.
+      first: typed || isExact || !rows.length ? undefined : Math.max(0, rows.findIndex((row) => !row.takenBy)),
     };
   }
 
