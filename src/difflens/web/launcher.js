@@ -23,6 +23,7 @@ FL.Launcher = class Launcher {
     this.localName = "This computer";
     this.gpus = [];
     this.models = []; // from /api/models/recent
+    this.files = new Map(); // what the server says about each chosen file, by its kind and path
     this.known = new Map(); // what this machine knows about each model, by its text
     this.asked = new Map(); // the requests for `known` that still run
     this.machine = "local"; // where the models are, or null when they are on two machines
@@ -45,8 +46,6 @@ FL.Launcher = class Launcher {
     }), true);
     // An empty page starts in Model A. The app shows the page by changing `hidden`.
     new MutationObserver(() => { this.focusFirst(); this.reveal(); }).observe(root, { attributes: true, attributeFilter: ["hidden"] });
-    // The native window adds its file dialog after the page loads. A browser cannot give the path of a file.
-    FL.desktop.onReady(() => root.querySelectorAll(".pick-file").forEach((button) => { button.hidden = false; }));
   }
 
   // ---------------------------------------------------------------- layout
@@ -55,24 +54,26 @@ FL.Launcher = class Launcher {
     const { h, icon } = FL;
     const { select, segmented } = FL.controls;
     const el = this.el = {};
-    const path = (name, label, placeholder, cls = "") => (el[name] = h("input", {
-      class: `input mono ${cls}`, placeholder, "aria-label": label, spellcheck: "false", autocomplete: "off", autocapitalize: "off",
-    }));
+    /** A file field, and a line under it that says what is wrong with the file. */
+    const file = (name, label, kind, options) => {
+      const types = kind === "suite" ? ["Suite files (*.jsonl;*.json;*.yaml;*.yml)"] : ["JSON Lines (*.jsonl;*.json)"];
+      el[name] = new FL.FilePicker({ label, kind, types, api: this.app.api, onPick: (path) => this.pickFile(name, path), ...options });
+      return [el[name].el, el[`${name}Error`] = h("p", { class: "launch-note is-bad", role: "alert" })];
+    };
     const number = (name, label, placeholder, props, note) => h("label", { class: "field" }, h("span", { class: "field-label" }, label),
       el[name] = h("input", { class: "input", type: "number", placeholder, ...props }), note && h("span", { class: "hint" }, note));
     const toggle = (name, label, note) => h("label", { class: "switch" }, el[name] = h("input", { type: "checkbox", role: "switch" }),
       h("span", null, label, el[`${name}Mark`], h("span", { class: "hint option-note" }, note)));
     for (const name of ["dtype", "gpu", "sequential"]) el[`${name}Mark`] = h("span", { class: "badge option-mark", hidden: true }, "Changed");
     const choose = (name) => () => { this.overrides.delete(name); this.changed(); };
-    /** An input with its buttons inside, at the end. */
-    const box = (input, ...tools) => h("div", { class: "box" }, input, h("div", { class: "box-tools" }, tools));
     /** One side of a comparison: its name, its input, and a line under it. */
     const side = (letter, title, role, ...rest) => h("section", { class: "model", "aria-label": title },
       h("h2", null, h("span", { class: `side is-${letter}`, "aria-hidden": "true" }, letter.toUpperCase()), title, h("span", { class: "tag" }, role)), rest);
     const pair = (first, second, label, onclick) => h("div", { class: "card" }, first,
       h("div", { class: "model-divider" }, h("button", { type: "button", class: "btn swap", title: "Swap A and B", "aria-label": label, onclick }, icon("swap"))), second);
-    const head = (title, note, ...rest) => h("div", { class: "launch-head" },
-      h("div", null, h("h1", { class: "launch-title" }, title), note && h("p", { class: "hint" }, note)), h("div", { class: "spacer" }), rest);
+    /** The title, and one line under it. Both forms have both, so their cards start at the same place. */
+    const head = (title, line, side) => h("div", { class: "launch-head" },
+      h("div", { class: "launch-title-row" }, h("h1", { class: "launch-title" }, title), side), h("div", { class: "launch-line" }, line));
 
     // Models
     el.machine = h("p", { class: "hint run-on" });
@@ -88,6 +89,7 @@ FL.Launcher = class Launcher {
     };
     el.base = new FL.ModelPicker({ label: "Base model of the adapter", source, placeholder: "From the adapter", hint: "Choose one only if it was not found", isOptional: true, onPick: (ref) => this.setModel("base", ref) });
     el.pairs = h("div", { class: "pairs", role: "group", "aria-label": "Recent pairs", hidden: true });
+    el.lead = h("p", { class: "hint" }, "Compare two checkpoints on the same prompts");
     el.pairNote = h("div", { class: "pair-note" });
 
     // Prompts
@@ -96,7 +98,7 @@ FL.Launcher = class Launcher {
     el.suiteNote = h("p", { class: "hint" });
     el.packNote = h("p", { class: "hint prompt-note", hidden: true }, icon("info"), "These prompts expect chat models. A base model often fails them.");
     el.suiteField = h("div", { class: "prompt-set-body", hidden: true },
-      box(path("suite", "Suite file", "/path/to/prompts.jsonl or difflens.yaml", "is-large"), this.fileButton("suite", "Choose a suite file", ["Suite files (*.jsonl;*.json;*.yaml;*.yml)"])),
+      file("suite", "Suite file", "suite", { hint: "A .jsonl or .json file, or a difflens.yaml", onEnter: () => this.next() }),
       h("p", { class: "hint example" }, "One line of a .jsonl suite: ", h("code", null, '{"id": "refund-1", "prompt": "…", "tag": "guard", "checks": ["json"]}')));
     el.pack = h("div", { class: "pack" }, h("p", { class: "empty" }, "Loading prompts"));
     el.preview = h("details", { class: "preview" }, h("summary", null, icon("chevron", "twist"), "Preview prompts"), el.pack);
@@ -136,9 +138,8 @@ FL.Launcher = class Launcher {
       h("div", { class: "setup-foot" }, el.launchNote, el.launch));
 
     el.checkpoints = h("form", { class: "launch-form", novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.launch(); } },
-      head("Compare two models", null, el.machine),
+      head("Compare two models", [el.pairs, el.lead], el.machine),
       h("div", { class: "launch-main" },
-        el.pairs,
         pair(model("modelA", "a", "Baseline"), model("modelB", "b", "Candidate"), "Swap Model A and Model B", () => this.swap()),
         el.pairNote,
         h("section", { class: "card prompt-set", "aria-label": "Prompts to test" },
@@ -147,33 +148,33 @@ FL.Launcher = class Launcher {
         el.advanced),
       el.setup);
 
-    this.buildResults({ path, box, side, pair, head });
+    this.buildResults({ file, side, pair, head });
     FL.fill(this.root, el.checkpoints, el.results);
     this.bind();
     this.renderSuite();
     this.changed();
-    this.renderResults();
+    this.renderFiles();
   }
 
   /** The form for eval files. It uses the same parts as the form for models. */
-  buildResults({ path, box, side, pair, head }) {
+  buildResults({ file, side, pair, head }) {
     const { h } = FL;
     const { el } = this;
     const evalFile = (name, letter, role) => {
       const title = `Eval file ${letter.toUpperCase()}`;
-      return side(letter, title, role, box(path(name, title, `/path/to/results_${letter}.jsonl`, "is-large"), this.fileButton(name, `Choose eval file ${letter.toUpperCase()}`, ["JSON Lines (*.jsonl;*.json)"])), el[`${name}Error`] = h("p", { class: "launch-note is-bad", role: "alert" }));
+      const takenBy = (ref, picker) => [["resultsA", "a"], ["resultsB", "b"]].find(([other]) => el[other] !== picker && el[other]?.value === ref)?.[1];
+      return side(letter, title, role, file(name, title, "results", { takenBy, onEnter: () => this.nextFile() }));
     };
     el.resultsNote = h("p", { class: "launch-note", role: "status" });
     el.launchResults = h("button", { type: "submit", class: "btn btn-primary btn-large" }, "Compare");
     el.results = h("form", { class: "launch-form", novalidate: true, hidden: true, onsubmit: (ev) => { ev.preventDefault(); this.launchResults(); } },
-      head("Compare eval files", "Compare two JSONL output files without loading models"),
+      head("Compare eval files", h("p", { class: "hint" }, "Compare two JSONL output files without loading models")),
       h("div", { class: "launch-main" },
         pair(evalFile("resultsA", "a", "Baseline"), evalFile("resultsB", "b", "Candidate"), "Swap eval file A and eval file B", () => this.swap("resultsA", "resultsB")),
         h("section", { class: "card prompt-set", "aria-label": "Checks" },
           h("div", { class: "prompt-set-head" }, h("div", null, h("h2", null, "Checks", h("span", { class: "tag" }, " · Optional")),
             h("p", { class: "hint" }, "Add checks from a suite file, or use the results in the files."))),
-          h("div", { class: "prompt-set-body" }, box(path("resultsSuite", "Suite file", "/path/to/prompts.jsonl or difflens.yaml", "is-large"),
-            this.fileButton("resultsSuite", "Choose a suite file", ["Suite files (*.jsonl;*.json;*.yaml;*.yml)"])), el.resultsSuiteError = h("p", { class: "launch-note is-bad", role: "alert" })))),
+          h("div", { class: "prompt-set-body" }, file("resultsSuite", "Suite file", "suite", { hint: "A .jsonl or .json file, or a difflens.yaml", isOptional: true })))),
       h("aside", { class: "card setup", "aria-label": "File format" },
         h("div", { class: "setup-head" }, h("h2", null, "File format")),
         h("div", { class: "setup-body" },
@@ -193,24 +194,63 @@ FL.Launcher = class Launcher {
     const { el } = this;
     el.sequential.addEventListener("change", () => { this.overrides.delete("sequential"); this.changed(); });
     for (const name of ["maxTokens", "samples", "temperature", "topP", "seed", "force", "trustRemoteCode"]) el[name].addEventListener("input", () => { this.launchError = null; this.renderAdvanced(); this.renderLaunch(); });
-    el.suite.addEventListener("input", () => { this.launchError = null; this.renderLaunch(); });
-    for (const name of ["resultsA", "resultsB", "resultsSuite"]) el[name].addEventListener("input", () => { this.resultsError = null; this.renderResults(); });
   }
 
-  /** A button that fills one input with the system file dialog. It stays hidden in a browser. */
-  fileButton(name, title, types) {
-    const pick = async () => {
-      const input = this.el[name];
-      try {
-        const chosen = await FL.desktop.pickFile(title, types, input.value.trim() || null);
-        if (!chosen) return;
-        input.value = chosen;
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      } catch (err) {
-        this.app.notify(`The file dialog did not open. Type the path. ${err.message || err}`, "bad");
-      }
-    };
-    return FL.h("button", { type: "button", class: "btn btn-icon pick-file", hidden: true, title, "aria-label": title, onclick: pick }, FL.icon("folder"));
+  // ---------------------------------------------------------------- files
+
+  /** A choice in a file field. The focus then goes to what is left to do. */
+  pickFile(name, path) {
+    this.el[name].value = path;
+    this.launchError = this.resultsError = null;
+    this.files.delete(this.fileKey(name)); // the file can be different now
+    this.renderFiles();
+    if (!path || !this.el[name].el.contains(document.activeElement)) return;
+    if (name === "suite") this.next({ canStart: false }); else if (name !== "resultsSuite") this.nextFile({ canStart: false });
+  }
+
+  fileKey(name) { return `${this.el[name].kind}\n${this.el[name].value}`; }
+
+  /** What the server says about the file in a field: undefined while it is not known, and null if it could not be asked. */
+  fileOf(name) {
+    const { kind, value } = this.el[name];
+    if (!value) return undefined;
+    const key = this.fileKey(name);
+    if (!this.files.has(key)) {
+      this.files.set(key, undefined);
+      this.app.api(`/api/files/describe?kind=${kind}&path=${encodeURIComponent(value)}`).catch(() => null)
+        .then((file) => { this.files.set(key, file); this.renderFiles(); });
+    }
+    return this.files.get(key);
+  }
+
+  renderFiles() {
+    if (this.isPressed) { this.isLate = true; return; }
+    const { el } = this;
+    for (const name of ["suite", "resultsA", "resultsB", "resultsSuite"]) {
+      const file = this.fileOf(name);
+      const path = el[name].value;
+      const rows = file?.count && FL.plural(file.count, el[name].kind === "suite" ? "prompt" : "row");
+      const isTwin = name === "resultsA" || name === "resultsB";
+      const twins = isTwin ? [el.resultsA.value, el.resultsB.value].filter(Boolean).map((ref) => FL.models.place(ref)) : [];
+      el[name].show(path, path ? FL.models.factLine([rows, file?.note].filter(Boolean), FL.models.place(path), twins) : []);
+      el[`${name}Error`].textContent = file?.problem || "";
+    }
+    this.renderCheck();
+    this.renderLaunch();
+    this.renderResults();
+  }
+
+  /** What is wrong with the suite file as `{ text, isBad }`, or null when the prompts are ready. */
+  get suiteProblem() {
+    if (this.suiteKind !== "file") return null;
+    if (!this.el.suite.value) return { text: "Choose a suite file" };
+    return this.fileOf("suite")?.problem ? { text: "Fix the suite file", isBad: true } : null;
+  }
+
+  /** Go to the empty eval file, or start. */
+  nextFile({ canStart = true } = {}) {
+    const empty = [this.el.resultsA, this.el.resultsB].find((picker) => !picker.value);
+    if (empty) empty.open(); else if (canStart) this.launchResults(); else this.el.launchResults.focus();
   }
 
   /** Show "checkpoints" or "results". */
@@ -389,7 +429,7 @@ FL.Launcher = class Launcher {
   swap(a = "modelA", b = "modelB") {
     const [first, second] = [this.el[a], this.el[b]];
     [first.value, second.value] = [second.value, first.value];
-    if (a === "modelA") this.changed(); else this.renderResults();
+    if (a === "modelA") this.changed(); else this.renderFiles();
   }
 
   /** What makes a model the same one in two runs. A Hugging Face model can be a cache path or a name. */
@@ -438,6 +478,7 @@ FL.Launcher = class Launcher {
     const nameIn = (ref, other) => (shortName(ref) === shortName(other) && ref !== other ? `${FL.models.ownPlace(FL.models.place(ref), [FL.models.place(other)])}/${shortName(ref).split("/").pop()}` : shortName(ref));
     const side = (letter) => h("span", { class: `side is-${letter}`, "aria-hidden": "true" }, letter.toUpperCase());
     el.pairs.hidden = pairs.size === 0;
+    el.lead.hidden = pairs.size > 0;
     FL.fill(el.pairs, h("span", { class: "hint" }, "Recent"), h("div", { class: "pair-list" }, [...pairs.values()].slice(0, FL.Launcher.MAX_PAIRS).map(([a, b]) =>
       h("button", { type: "button", class: "pick pair-pick", title: `${idOf(a)} → ${idOf(b)}`, onclick: () => pick(a, b) },
         side("a"), h("span", { class: "truncate" }, nameIn(a, b)), side("b"), h("span", { class: "truncate" }, nameIn(b, a))))));
@@ -503,7 +544,7 @@ FL.Launcher = class Launcher {
     this.renderSuite();
     this.renderModels();
     this.renderLaunch();
-    if (kind === "file") this.el.suite.focus();
+    this.renderCheck();
   }
 
   renderSuite() {
@@ -696,7 +737,9 @@ FL.Launcher = class Launcher {
   checkAgain() {
     this.checked = null;
     this.forget();
+    this.files.clear();
     this.changed();
+    this.renderFiles();
   }
 
   renderCheck() {
@@ -720,13 +763,14 @@ FL.Launcher = class Launcher {
     // For a model that is not here, the line at the top says more than the finding.
     const summary = FL.explain.summarizePreflight({ ...report, findings: report.findings.filter((f) => f.code !== "HF_HUB_UNVERIFIED_OFFLINE") });
     const waiting = [["Model A", el.modelA.value], ["Model B", el.modelB.value]].filter(([, ref]) => this.isUnchecked(ref)).map(([name]) => name);
-    const isWaiting = waiting.length > 0 && summary.tone !== "bad";
+    const suite = summary.tone !== "bad" && this.suiteProblem;
+    const isWaiting = waiting.length > 0 && summary.tone !== "bad" && !suite;
     const notes = summary.groups.reduce((n, g) => n + g.findings.length, 0); // all of them, because the list has all of them
-    const [mark, tone] = isWaiting ? ["info", "muted"] : { bad: ["cross-circle", "is-bad"], warn: ["alert", "is-warn"], neutral: ["check-circle", "is-good"] }[summary.tone];
+    const [mark, tone] = suite ? (suite.isBad ? ["cross-circle", "is-bad"] : ["info", "muted"]) : isWaiting ? ["info", "muted"] : { bad: ["cross-circle", "is-bad"], warn: ["alert", "is-warn"], neutral: ["check-circle", "is-good"] }[summary.tone];
     // Memory has its own section, so findings about loading go there.
     const speed = summary.groups.find((g) => g.scope === "speed");
     FL.fill(el.checkBody, meter,
-      h("p", { class: "setup-verdict" }, icon(mark, tone), isWaiting ? `${waiting.join(" and ")} ${waiting.length > 1 ? "need" : "needs"} a download` : summary.tone !== "bad" && notes ? `Ready · ${FL.plural(notes, "note")}` : summary.headline),
+      h("p", { class: "setup-verdict" }, icon(mark, tone), suite ? suite.text : isWaiting ? `${waiting.join(" and ")} ${waiting.length > 1 ? "need" : "needs"} a download` : summary.tone !== "bad" && notes ? `Ready · ${FL.plural(notes, "note")}` : summary.headline),
       isWaiting && h("p", { class: "hint" }, `${waiting.length > 1 ? "They are" : "It is"} downloaded and checked when the run starts.`),
       summary.groups.filter((g) => g !== speed).map((g) => this.findingGroup(g)),
       this.memory(report, speed),
@@ -744,11 +788,13 @@ FL.Launcher = class Launcher {
   /** One finding. A click shows what it means. One that stops the run is open from the start, because the user must act on it. */
   finding(f, mark, tone, isOpen = false) {
     const { h, icon } = FL;
+    // This code has several causes, such as a config.json that cannot be read. Only the fix knows which one it is.
+    const text = f.code === "CHECKPOINT_INVALID_FORMAT" ? f.fix
+      : f.code === "VRAM_INSUFFICIENT" && !this.checked?.report?.vram_error?.remedies?.length ? "Free some memory, or choose smaller models." : f.meaning;
     return h("li", null, h("details", { class: "finding", open: isOpen },
       h("summary", null, icon(mark, tone), h("span", null, f.title), icon("chevron", "twist")),
       h("div", { class: "finding-body" },
-        // This code has several causes, such as a config.json that cannot be read. Only the fix knows which one it is.
-        h("p", { class: "finding-text" }, (f.code === "CHECKPOINT_INVALID_FORMAT" && f.fix) || f.meaning || f.fix),
+        h("p", { class: "finding-text" }, text || f.fix),
         h("details", { class: "finding-raw" }, h("summary", null, icon("chevron", "twist"), "Details"),
           h("p", { class: "finding-text is-raw" }, h("code", null, f.code), " ", FL.arrows(f.raw))))));
   }
@@ -761,35 +807,51 @@ FL.Launcher = class Launcher {
     const plan = isUseful ? report.execution_plan : null;
     if (!plan && !speed) return null;
     const strategies = { dual: "Loads both models at once.", lora_hot_swap: "Loads the base once and switches the adapter.", sequential: "Loads one model at a time.", cpu: "Runs on the CPU, which is slow." };
-    const share = plan?.free_vram_gb > 0 ? Math.min(1, plan.estimated_peak_vram_gb / plan.free_vram_gb) : null;
+    // When both models do not fit, the plan has the numbers of the fix. The error has the need of the options as they are.
+    const detail = report.vram_error?.details || {};
+    const [need, strategy] = FL.isNum(detail.dual_peak_vram_gb) ? [detail.dual_peak_vram_gb, "dual"] : [plan?.estimated_peak_vram_gb, plan?.strategy];
+    const usable = plan?.usable_vram_gb ?? detail.usable_vram_gb ?? null;
+    const free = plan?.free_vram_gb;
+    const room = usable ?? free;
+    const isOver = Boolean(report.vram_error) && FL.isNum(room) && need > room;
     const remedies = [...new Map([...(report.vram_error?.remedies || []), ...(plan?.remedies || [])].map((r) => [r.flag, r])).values()];
     return h("section", { class: "setup-group memory", "aria-label": "Memory" },
       h("h3", null, "Memory"),
       plan && [
-        h("div", { class: "memory-line", title: plan.note }, h("span", null, `Needs ${isPartial ? "at least" : "about"} ${num(plan.estimated_peak_vram_gb, 1)} GB`), FL.isNum(plan.free_vram_gb) && h("span", { class: "tag" }, `${num(plan.free_vram_gb, 1)} GB free`)),
-        share !== null && h("div", { class: `meter ${plan.safe === false ? "is-over" : ""}`, role: "img", "aria-label": `${Math.round(share * 100)}% of the free memory` }, h("i", { style: { width: `${share * 100}%` } })),
-        h("p", { class: "hint", title: [plan.host || this.localName, plan.device, plan.dtype].filter(Boolean).join(", ") }, strategies[plan.strategy]),
+        h("div", { class: "memory-line" }, h("span", null, `Needs ${isPartial ? "at least" : "about"} ${num(need, 1)} GB`), FL.isNum(room) && h("span", { class: "tag" }, `${num(room, 1)} GB ${usable === null ? "free" : "usable"}`)),
+        isOver ? h("div", { class: "meter is-split", role: "img", "aria-label": `${num(need - room, 1)} GB too much` }, h("i", { style: { width: `${(100 * room) / need}%` } }), h("i", { class: "over" }))
+          : room > 0 && h("div", { class: "meter", role: "img", "aria-label": `${Math.round((100 * need) / room)}% of the ${usable === null ? "free" : "usable"} memory` }, h("i", { style: { width: `${Math.min(100, (100 * need) / room)}%` } })),
+        h("p", { class: "hint", title: [plan.host || this.localName, plan.device, plan.dtype].filter(Boolean).join(", ") }, strategies[strategy],
+          usable !== null && FL.isNum(free) && ` ${num(free, 1)} GB is free, and ${num(free - usable, 1)} GB of it stays in reserve.`),
       ],
-      remedies.length > 0 && h("ul", { class: "memory-options" }, remedies.map((r) => this.remedy(r))),
+      remedies.length > 0 && h("ul", { class: "memory-options" }, remedies.map((r) => this.remedy(r, report))),
       speed && h("ul", null, speed.findings.map((f) => this.finding(f, "info", "muted"))));
   }
 
   /** A way to use less memory. One that maps to an option on this page gets a button that sets it. */
-  remedy(r) {
-    const { h } = FL;
+  remedy(r, report) {
+    const { h, num } = FL;
     const { el } = this;
     const gpu = r.flag.match(/--gpu (\d+)/)?.[1];
     const dtype = r.flag.match(/--dtype (\w+)/)?.[1];
     const isSequential = r.flag.includes("--sequential");
     const canApply = (!gpu || this.gpus.some((g) => String(g.index) === gpu)) && Boolean(gpu || dtype || isSequential);
     const title = [gpu && `Use GPU ${gpu}`, isSequential && "Load one model at a time", dtype && `Use ${dtype}`].filter(Boolean).join(". ") || r.flag;
+    const card = (report.gpus || []).find((g) => String(g.index) === gpu);
+    const less = report.vram_error?.details?.sequential_peak_vram_gb;
+    const text = [
+      card && `It has ${num(card.free_vram_gb, 1)} GB free.`,
+      isSequential && `Needs ${FL.isNum(less) ? `about ${num(less, 1)} GB` : "less memory"}, but takes longer.`,
+      dtype && `Needs less memory than ${el.dtype.value}.`,
+      r.preserves_measurement ? "The results stay the same." : "This can change the results.",
+    ].filter(Boolean).join(" ");
     const apply = () => {
       if (gpu) el.gpu.value = gpu;
       if (dtype) el.dtype.value = dtype;
       if (isSequential) el.sequential.checked = true;
       this.changed();
     };
-    return h("li", null, h("div", null, h("b", { title: r.flag }, title), h("p", { class: "finding-text" }, `${r.note} ${r.preserves_measurement ? "The results stay the same." : "This can change the results."}`)),
+    return h("li", null, h("div", null, h("b", { title: r.flag }, title), h("p", { class: "finding-text" }, gpu || dtype || isSequential ? text : r.note)),
       canApply && h("button", { type: "button", class: "btn", onclick: apply }, "Apply"));
   }
 
@@ -881,7 +943,7 @@ FL.Launcher = class Launcher {
       const { counts } = FL.explain.summarizePreflight(this.checked.report);
       return counts.blocks ? `${FL.plural(counts.blocks, "problem")} to fix above.` : "The check failed.";
     }
-    if (this.suiteKind === "file" && !el.suite.value.trim()) return "Choose a suite file.";
+    if (this.suiteProblem) return `${this.suiteProblem.text}.`;
     if (this.suiteKind === "same" && !this.fromRun.prompts?.length) return "That run has no prompts. Choose other prompts.";
     if (this.suiteKind === "run" && !this.fromRun.prompts.some((p) => p.check_delta === "pass->fail")) return "That run has no regressions. Choose other prompts.";
     return null;
@@ -911,7 +973,7 @@ FL.Launcher = class Launcher {
       const run = await this.app.api("/api/runs/diff", {
         method: "POST",
         body: {
-          ...this.request(), suite: this.suiteKind === "file" ? this.el.suite.value.trim() : null,
+          ...this.request(), suite: this.suiteKind === "file" ? this.el.suite.value : null,
           from_run: isFromRun ? this.fromRun.run_id : null, only_regressions: this.suiteKind === "run",
           force: this.el.force.checked, trust_remote_code: this.el.trustRemoteCode.checked, sampling: this.sampling(),
         },
@@ -927,19 +989,26 @@ FL.Launcher = class Launcher {
 
   renderResults() {
     const { el } = this;
-    const [a, b] = [el.resultsA.value.trim(), el.resultsB.value.trim()];
-    const blocker = !a || !b ? (a ? "Choose eval file B." : b ? "Choose eval file A." : "Choose two eval files.") : null;
-    el.launchResults.disabled = this.isLaunching || blocker !== null;
+    el.launchResults.setAttribute("aria-disabled", String(this.isLaunching || this.resultsBlocker !== null));
     el.launchResults.textContent = this.isLaunching ? "Comparing" : "Compare";
     const at = this.resultsError && this.fieldOf(this.resultsError);
-    for (const name of ["resultsA", "resultsB", "resultsSuite"]) el[`${name}Error`].textContent = name !== at ? "" : /No such file/.test(this.resultsError) ? "There is no file at this path." : this.resultsError;
+    if (at) el[`${at}Error`].textContent = this.resultsError;
     el.resultsNote.classList.toggle("is-bad", Boolean(this.resultsError) && !at);
-    el.resultsNote.textContent = at ? "Fix the file above." : this.resultsError || blocker || "";
+    el.resultsNote.textContent = at ? "Fix the file above." : this.resultsError || this.resultsBlocker || "";
+  }
+
+  /** Why the button for eval files is off, or null when it is on. */
+  get resultsBlocker() {
+    const { el } = this;
+    const [a, b] = [el.resultsA.value, el.resultsB.value];
+    if (!a || !b) return a ? "Choose eval file B." : b ? "Choose eval file A." : "Choose two eval files.";
+    const bad = [["resultsA", "eval file A"], ["resultsB", "eval file B"], ["resultsSuite", "the suite file"]].filter(([name]) => this.fileOf(name)?.problem);
+    return bad.length ? `Fix ${bad.map(([, text]) => text).join(" and ")}.` : null;
   }
 
   /** The field whose file an error names, by its path or else by its file name. Null when that is not clear. */
   fieldOf(error) {
-    const files = ["resultsA", "resultsB", "resultsSuite"].map((name) => [name, this.el[name].value.trim()]).filter(([, path]) => path);
+    const files = ["resultsA", "resultsB", "resultsSuite"].map((name) => [name, this.el[name].value]).filter(([, path]) => path);
     for (const textOf of [(path) => path, (path) => path.split("/").pop()]) {
       const named = files.filter(([, path]) => textOf(path) && error.includes(textOf(path)));
       if (named.length === 1) return named[0][0];
@@ -949,14 +1018,14 @@ FL.Launcher = class Launcher {
 
   async launchResults() {
     const { el } = this;
-    if (this.isLaunching || !el.resultsA.value.trim() || !el.resultsB.value.trim()) return;
+    if (this.isLaunching || this.resultsBlocker) return;
     this.resultsError = null;
     this.isLaunching = true;
     this.renderResults();
     try {
       const run = await this.app.api("/api/runs/results-diff", {
         method: "POST",
-        body: { results_a_path: el.resultsA.value.trim(), results_b_path: el.resultsB.value.trim(), suite_path: el.resultsSuite.value.trim() || null },
+        body: { results_a_path: el.resultsA.value, results_b_path: el.resultsB.value, suite_path: el.resultsSuite.value || null },
       });
       this.app.openRun(run.run_id);
     } catch (err) {

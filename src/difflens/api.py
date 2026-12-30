@@ -75,6 +75,24 @@ def load_suite_checked(path: str | Path | None) -> tuple[list[PromptItem], DiffL
         raise ValueError(str(exc)) from exc
 
 
+def _read_suite(path: Path) -> tuple[int, str | None]:
+    """Row count of a suite, and a note about what is unusual in it."""
+    prompts, _, source = load_suite_checked(path)
+    empty = sum(1 for p in prompts if not p.prompt and not p.messages)
+    if empty:
+        return len(prompts), f"{empty} without a prompt"
+    return len(prompts), "Uses the built-in prompts" if source.endswith("(smoke_pack)") else None
+
+
+def _read_results(path: Path) -> tuple[int, str | None]:
+    """Row count of an eval file, and a note about rows that have no answer."""
+    from difflens.results_diff import load_results_jsonl
+
+    rows = load_results_jsonl(path)
+    empty = sum(1 for row in rows if not row["output"])
+    return len(rows), f"{empty} without an output" if empty else None
+
+
 def pin_to_suite_file(suite_path: str | Path, item: PromptItem) -> Path:
     """Pin a prompt into a suite file, and report a malformed file or path as a ValueError."""
     try:
@@ -618,6 +636,15 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
         except (ValueError, OSError, RuntimeError) as exc:  # RuntimeError: `~name` for a user that does not exist
             raise HTTPException(status_code=400, detail=_printable(exc)) from exc
 
+    @app.get("/api/files/describe", dependencies=[Depends(verify_token)])
+    def api_describe_file(
+        kind: Literal["suite", "results"], path: str = Query(min_length=1, max_length=4096)
+    ) -> dict[str, Any]:
+        from difflens.input_files import describe_file
+
+        described = describe_file(path, kind, _read_suite if kind == "suite" else _read_results)
+        return {**described, "problem": described["problem"] and _printable(described["problem"])}
+
     # ------------------------------------------------------------------
     # Hosts & environment
     # ------------------------------------------------------------------
@@ -649,11 +676,17 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
             ) from exc
 
     @app.get("/api/hosts/{host}/browse", dependencies=[Depends(verify_token)])
-    def api_host_browse(host: str, path: str = Query(default="~")) -> dict[str, Any]:
+    def api_host_browse(
+        host: str, path: str = Query(default="~"), files: Literal["suite", "results"] | None = None
+    ) -> dict[str, Any]:
+        from difflens.input_files import list_files
         from difflens.model_catalog import browse_folder
 
         try:
-            return browse_folder(host, path)
+            listing = browse_folder(host, path)
+            if files is not None and host == "local" and listing["exists"]:
+                listing["entries"] += list_files(Path(path).expanduser(), files)
+            return listing
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except PermissionError as exc:

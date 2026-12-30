@@ -1715,6 +1715,67 @@ def test_browse_tells_an_empty_folder_from_a_missing_one(
     assert client.get("/api/hosts/h100/browse", params={"path": "/x"}).json()["exists"] is None
 
 
+def test_describe_file_says_what_a_run_would_reject(model_client: tuple[TestClient, RunStore], tmp_path: Path) -> None:
+    client, _ = model_client
+
+    def describe(kind: str, name: str, text: str | bytes | None = None) -> dict[str, Any]:
+        path = tmp_path / name
+        if text is not None:
+            path.write_bytes(text if isinstance(text, bytes) else text.encode())
+        res = client.get("/api/files/describe", params={"kind": kind, "path": str(path)})
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert str(tmp_path) not in (body["problem"] or ""), "the page shows the text at the field, so it has no path"
+        return body
+
+    good = describe("suite", "good.jsonl", '{"id": "a", "prompt": "x", "checks": ["json"]}\n\n{"id": "b", "prompt": "y"}\n')
+    assert (good["count"], good["note"], good["problem"]) == (2, None, None)
+    assert describe("suite", "no-prompt.jsonl", '{"id": "a"}\n')["note"] == "1 without a prompt"
+    assert "line 2" in describe("suite", "broken.jsonl", '{"id": "a", "prompt": "x"}\n{"id": \n')["problem"]
+    assert describe("suite", "list.jsonl", "[1]\n")["problem"].startswith("Line 1")
+    assert "nope" in describe("suite", "check.jsonl", '{"id": "a", "prompt": "x", "checks": ["nope"]}\n')["problem"]
+    assert describe("suite", "row.json", '[{"prompt": "x"}]')["problem"].startswith("id: ")
+    assert describe("suite", "plain.yaml", "sampling: {k: 1}\n")["note"] == "Uses the built-in prompts"
+    assert "gone.jsonl" in client.get(
+        "/api/files/describe",
+        params={"kind": "suite", "path": str(_write_text(tmp_path / "names.yaml", "suite: gone.jsonl\n"))},
+    ).json()["problem"]
+    assert describe("suite", "empty.jsonl", "")["problem"] == "The file has no rows."
+    assert describe("suite", "notes.txt", "x")["problem"].startswith("Unsupported suite file format")
+    assert describe("suite", "bytes.jsonl", b"\xff\xfe\x00")["problem"] == "The file is not UTF-8 text."
+    assert describe("suite", "missing.jsonl")["problem"] == "There is no file at this path."
+    assert describe("suite", "x" * 500)["problem"]
+    (tmp_path / "folder").mkdir()
+    assert describe("suite", "folder")["problem"].startswith("This is a folder")
+
+    results = describe("results", "eval.jsonl", '{"id": "a", "output": "x"}\n{"id": "b"}\n')
+    assert (results["count"], results["note"], results["problem"]) == (2, "1 without an output", None)
+    assert "line 1" in describe("results", "eval-broken.jsonl", "nope\n")["problem"]
+    assert client.get("/api/files/describe", params={"kind": "other", "path": "x"}).status_code == 422
+    assert client.get("/api/files/describe", params={"kind": "suite", "path": "x"}, headers={"X-DiffLens-Token": "x"}).status_code == 401
+
+
+def _write_text(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_browse_lists_files_only_when_asked(model_client: tuple[TestClient, RunStore], tmp_path: Path) -> None:
+    client, _ = model_client
+    folder = tmp_path / "evals"
+    (folder / "inner").mkdir(parents=True)
+    for name in ("a.jsonl", "suite.yaml", "photo.png"):
+        _write_text(folder / name, "{}")
+
+    def names(**params: str) -> set[str]:
+        listing = client.get("/api/hosts/local/browse", params={"path": str(folder), **params}).json()
+        return {e["name"] for e in listing["entries"]}
+
+    assert names() == {"inner"}
+    assert names(files="results") == {"inner", "a.jsonl"}
+    assert names(files="suite") == {"inner", "a.jsonl", "suite.yaml"}
+
+
 # ---------------------------------------------------------------------------
 # LLM-nativeness: run discovery, truthful errors, bounded output
 # ---------------------------------------------------------------------------

@@ -68,6 +68,7 @@ FL.models = (() => {
 
   function size(bytes) {
     if (!bytes) return null;
+    if (bytes < 1000) return FL.plural(bytes, "byte");
     const [value, unit] = bytes >= 1e9 ? [bytes / 1e9, "GB"] : bytes >= 1e6 ? [bytes / 1e6, "MB"] : [bytes / 1e3, "KB"];
     return `${value.toFixed(value < 10 ? 1 : 0)} ${unit}`;
   }
@@ -102,7 +103,7 @@ FL.models = (() => {
     return { text: isOffline ? `Can’t reach ${host}` : `${host} gave an error`, detail };
   }
 
-  return { HF_URL, HUB_NAME, parsePath, hostOf, shortName, shortPath, place, ownPlace, factLine, size, params, problem, facts, elsewhere, sshProblem };
+  return { HF_URL, HUB_NAME, parsePath, hostOf, shortName, shortPath, place, ownPlace, nearPlace, factLine, size, params, problem, facts, elsewhere, sshProblem };
 })();
 
 FL.ModelPicker = class ModelPicker {
@@ -232,6 +233,11 @@ FL.ModelPicker = class ModelPicker {
 
   // ---------------------------------------------------------------- the closed field
 
+  nameOf(ref) { return ref ? FL.models.shortName(ref) : ""; }
+
+  /** True for an entry of a folder that is a choice. Another one opens. */
+  isChoice(entry) { return Boolean(entry.is_checkpoint); }
+
   get value() { return this.ref; }
   set value(ref) { this.show(ref); }
 
@@ -239,11 +245,11 @@ FL.ModelPicker = class ModelPicker {
   show(ref, line = [], { isBad = false, more = [] } = {}) {
     const { input, factsLine } = this;
     this.ref = ref;
-    const name = ref ? FL.models.shortName(ref) : "";
+    const name = this.nameOf(ref);
     this.field.title = [ref, more.join(" · ")].filter(Boolean).join("\n");
     this.el.classList.toggle("is-filled", Boolean(ref));
     this.copyButton.hidden = !ref;
-    const what = FL.models.hostOf(ref) === null ? "name" : "path";
+    const what = FL.models.parsePath(ref) || !FL.models.HUB_NAME.test(ref) ? "path" : "name";
     this.copyButton.title = `Copy the ${what}`;
     this.copyButton.setAttribute("aria-label", `Copy the ${what} of ${this.label}`);
     if (this.clearButton) this.clearButton.hidden = !ref;
@@ -273,7 +279,7 @@ FL.ModelPicker = class ModelPicker {
     this.described.clear();
     const { input, panel, el } = this;
     if (input.value !== text) input.value = text;
-    input.placeholder = this.ref ? FL.models.shortName(this.ref) : this.placeholder;
+    input.placeholder = this.nameOf(this.ref) || this.placeholder;
     input.setAttribute("aria-expanded", "true");
     el.classList.add("is-open");
     if (panel.classList.contains("is-leaving")) FL.comeBack(panel); else panel.hidden = false;
@@ -308,7 +314,7 @@ FL.ModelPicker = class ModelPicker {
     this.input.setAttribute("aria-expanded", "false");
     this.input.removeAttribute("aria-activedescendant");
     this.input.placeholder = this.placeholder;
-    this.input.value = this.ref ? FL.models.shortName(this.ref) : "";
+    this.input.value = this.nameOf(this.ref);
   }
 
   /** The user went to another control. A path or a name that was typed in full is a choice. Search words are not. */
@@ -338,7 +344,7 @@ FL.ModelPicker = class ModelPicker {
   isPlainFolder(ref) {
     const { folder, name } = ModelPicker.split(FL.models.parsePath(ref).path);
     const entry = this.folders.get(FL.models.parsePath(ref).prefix + folder)?.entries?.find((e) => e.name === name);
-    return Boolean(entry && !entry.is_checkpoint);
+    return Boolean(entry && !this.isChoice(entry));
   }
 
   /** The folder of a path with its last slash, and the name after it. */
@@ -468,7 +474,7 @@ FL.ModelPicker = class ModelPicker {
   /** The system dialog only sees this machine. A browser has no such dialog, so there the list shows the folders. */
   async chooseFolder() {
     const where = FL.models.parsePath(this.ref);
-    const parent = where?.host === "local" ? ModelPicker.split(where.path.replace(/\/+$/, "")).folder : ModelPicker.lastFolder || "~/";
+    const parent = where?.host === "local" ? ModelPicker.split(where.path.replace(/\/+$/, "")).folder : this.constructor.lastFolder || "~/";
     if (!FL.desktop.available) { this.go(parent); return; }
     this.close();
     try {
@@ -566,7 +572,7 @@ FL.ModelPicker = class ModelPicker {
       this.readFolder(base, host, folder || "~");
       return { message: `Reading ${here}`, groups: [] };
     }
-    if (host === "local") ModelPicker.lastFolder = folder;
+    if (host === "local") this.constructor.lastFolder = folder;
 
     if (listing.error) {
       const ref = this.typedRef();
@@ -582,7 +588,7 @@ FL.ModelPicker = class ModelPicker {
     const shown = listing.entries.filter((e) => name.startsWith(".") || !e.name.startsWith("."));
     const starts = shown.filter((e) => e.name.toLowerCase().startsWith(typed));
     const matches = starts.length ? starts : shown.filter((e) => e.name.toLowerCase().includes(typed));
-    matches.sort((a, b) => (b.name === name) - (a.name === name) || b.is_checkpoint - a.is_checkpoint || a.name.localeCompare(b.name, undefined, { numeric: true }));
+    matches.sort((a, b) => (b.name === name) - (a.name === name) || this.isChoice(b) - this.isChoice(a) || a.name.localeCompare(b.name, undefined, { numeric: true }));
     const rows = matches.map((entry) => this.folderRow(entry, base, name));
     if (!name) return this.openFolder({ listing, prefix, folder, rows });
     return rows.length ? { groups: [{ rows }] } : this.noFolder({ listing, host, path, base, name, here });
@@ -638,12 +644,14 @@ FL.ModelPicker = class ModelPicker {
     return /^(?:|~|(?:.*\/)?\.\.?)\/$/.test(folder) ? `${folder}../` : folder.replace(/[^/]*\/$/, "") || (folder.startsWith("/") ? "/" : "~/");
   }
 
+  browseUrl(host, path) { return `/api/hosts/${encodeURIComponent(host)}/browse?path=${encodeURIComponent(path)}`; }
+
   async readFolder(base, host, path) {
     if (this.reading?.has(base)) return;
     (this.reading ??= new Set()).add(base);
     let listing;
     try {
-      listing = await this.source.api(`/api/hosts/${encodeURIComponent(host)}/browse?path=${encodeURIComponent(path)}`);
+      listing = await this.source.api(this.browseUrl(host, path));
     } catch (err) {
       listing = { error: err.message };
     }

@@ -6,9 +6,11 @@
   display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: var(--s5); align-items: start;
   width: min(1080px, 100%); margin: 0 auto; padding: var(--launch-top) var(--s5) var(--s5);
 }
-.launch-head { grid-column: 1 / -1; display: flex; align-items: flex-end; gap: var(--s4); }
+.launch-head { grid-column: 1 / -1; display: grid; gap: var(--s2); }
+.launch-title-row { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--s4); }
+.launch-line { display: flex; align-items: center; min-height: 24px; } /* the height of a recent pair */
 .launch-title { font-size: var(--fs-display); line-height: 28px; }
-.launch-head > :first-child { flex: none; }
+.launch-title { flex: none; }
 .run-on { min-width: 0; line-height: 20px; overflow-wrap: anywhere; text-align: right; }
 .run-on b { font-weight: 500; color: var(--ink-2); }
 .launch-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s4); }
@@ -21,12 +23,7 @@
 .swap { position: absolute; top: 50%; right: var(--s4); width: 26px; height: 26px; padding: 0; color: var(--ink-2); border-radius: 50%; transform: translateY(-50%); }
 .swap .icon { width: 14px; height: 14px; }
 
-/* An input with its buttons inside, at the end. */
-.box { position: relative; min-width: 0; }
-.box-tools { position: absolute; inset: 0 var(--s1) 0 auto; display: flex; align-items: center; }
-.box .input:has(+ .box-tools > :not([hidden])) { padding-right: 36px; }
-
-/* ---- model picker */
+/* ---- model picker and file picker */
 
 .picker { position: relative; min-width: 0; }
 .picker-field { display: flex; align-items: center; gap: var(--s1); height: 52px; padding: 0 var(--s2) 0 var(--s3); cursor: pointer; background: var(--bg-well); border: 1px solid var(--line-strong); border-radius: var(--r-control); transition: border-color var(--fast), box-shadow var(--fast); }
@@ -75,6 +72,7 @@
 .picker-into { display: grid; place-items: center; width: 24px; height: 24px; color: var(--ink-3); border-radius: var(--r-inner); }
 .picker-into:hover { color: var(--ink); background: var(--bg-hover); }
 .picker-actions { display: flex; flex-wrap: wrap; flex: none; padding: var(--s1); border-top: 1px solid var(--line); }
+.picker-actions:empty { display: none; }
 .picker-action { display: flex; align-items: center; gap: 6px; height: var(--h-control); padding: 0 var(--s2); color: var(--ink-2); border-radius: var(--r-control); cursor: pointer; }
 .picker-action.is-at { color: var(--ink); }
 .picker-action .icon { color: var(--ink-3); }
@@ -83,7 +81,7 @@
 
 .pick { flex: 0 1 auto; min-width: 48px; height: 24px; padding: 0 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-small); color: var(--ink-2); border: 1px solid var(--line); border-radius: 12px; }
 .pick:hover { color: var(--ink); background: var(--bg-hover); border-color: var(--line-strong); }
-.pairs { display: flex; gap: var(--s2); min-width: 0; margin-bottom: calc(-1 * var(--s1)); }
+.pairs { display: flex; gap: var(--s2); min-width: 0; }
 .pairs > .hint { flex: none; line-height: 24px; }
 .pair-list { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .pairs[hidden] { display: none; }
@@ -133,7 +131,7 @@
 
 /* ---- setup check */
 
-.setup { position: sticky; top: var(--s5); display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr); max-height: calc(100vh - var(--h-topbar) - var(--launch-top) - 96px); overflow: hidden; }
+.setup { position: sticky; top: var(--s5); display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr); max-height: calc(100vh - var(--h-topbar) - var(--launch-top) - 104px); overflow: hidden; }
 .setup-head { display: flex; align-items: center; gap: var(--s2); min-height: 44px; padding: var(--s2) var(--s2) var(--s1) var(--s4); }
 .setup-head .hint { padding-right: var(--s2); }
 .setup-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); align-content: start; min-height: 0; padding: 0 var(--s4) var(--s4); overflow: auto; }
@@ -155,6 +153,9 @@
 .setup .finding-text.is-raw { color: var(--ink-3); }
 .memory { display: grid; gap: 6px; }
 .memory-line { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s2); }
+/* The whole bar is what the run needs. The last part is what is too much. */
+.meter.is-split { display: flex; gap: 2px; }
+.meter > .over { flex: 1; background: var(--bad); }
 .memory-options { display: grid; gap: var(--s3); margin-top: var(--s1); }
 .memory-options li { display: flex; align-items: flex-start; gap: var(--s2); }
 .memory-options li > div { flex: 1; min-width: 0; }
