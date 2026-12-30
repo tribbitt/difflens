@@ -687,9 +687,58 @@ def _normalize_str_list(val: Any) -> list[str]:
         return []
     if isinstance(val, str):
         return [val]
+    if isinstance(val, dict):
+        out: list[str] = []
+        for v in val.values():
+            tok = _extract_token_str(v)
+            if tok is not None:
+                out.append(tok)
+        return out
     if isinstance(val, list):
-        return [str(x) for x in val]
+        out = []
+        for x in val:
+            tok = _extract_token_str(x)
+            out.append(tok if tok is not None else str(x))
+        return out
     return []
+
+
+def _collect_added_tokens(
+    tok_cfg: dict[str, Any] | None,
+    special_map: dict[str, Any] | None,
+    added_tokens_json: dict[str, Any] | None,
+    tok_json: dict[str, Any] | None,
+) -> list[str]:
+    """Extract added/special tokens across both transformers 4.x and 5.x tokenizer files."""
+    added_set: set[str] = set()
+    if added_tokens_json:
+        added_set.update(str(k) for k in added_tokens_json.keys())
+    if tok_cfg:
+        atd = tok_cfg.get("added_tokens_decoder")
+        if isinstance(atd, dict):
+            for entry in atd.values():
+                if isinstance(entry, dict) and isinstance(entry.get("content"), str):
+                    added_set.add(entry["content"])
+        for t in _normalize_str_list(tok_cfg.get("additional_special_tokens")):
+            added_set.add(t)
+        for t in _normalize_str_list(tok_cfg.get("extra_special_tokens")):
+            added_set.add(t)
+    if special_map:
+        for t in _normalize_str_list(special_map.get("additional_special_tokens")):
+            added_set.add(t)
+    if tok_json:
+        raw_added = tok_json.get("added_tokens")
+        if isinstance(raw_added, list):
+            for entry in raw_added:
+                if isinstance(entry, dict) and isinstance(entry.get("content"), str):
+                    added_set.add(entry["content"])
+    return sorted(added_set)
+
+
+def _is_tokenizer_inspected(info: CheckpointInspectInfo) -> bool:
+    if info.tokenizer_inspected is not None:
+        return info.tokenizer_inspected
+    return bool(info.added_tokens) or info.has_chat_template is not None
 
 
 def _inspect_local_checkpoint_detailed(
@@ -702,6 +751,12 @@ def _inspect_local_checkpoint_detailed(
         fp = fingerprint_hub_model(ref.path, ref.revision)
         cfg = _try_read_hf_cached_json(ref.path, "config.json", ref.revision)
         tok_cfg = _try_read_hf_cached_json(ref.path, "tokenizer_config.json", ref.revision)
+        special_map = _try_read_hf_cached_json(ref.path, "special_tokens_map.json", ref.revision)
+        added_tokens_json = _try_read_hf_cached_json(ref.path, "added_tokens.json", ref.revision)
+        tok_json = _try_read_hf_cached_json(ref.path, "tokenizer.json", ref.revision)
+        tokenizer_inspected = any(x is not None for x in (tok_cfg, special_map, added_tokens_json, tok_json))
+        if tokenizer_inspected:
+            extras.hf_hub_cached = True
 
         architecture: str | None = None
         model_type: str | None = None
@@ -760,6 +815,8 @@ def _inspect_local_checkpoint_detailed(
             extras.eos_token_str = _extract_token_str(tok_cfg.get("eos_token"))
             extras.pad_token_str = _extract_token_str(tok_cfg.get("pad_token"))
 
+        added_tokens_hub = _collect_added_tokens(tok_cfg, special_map, added_tokens_json, tok_json)
+
         return (
             CheckpointInspectInfo(
                 ref=ref,
@@ -777,6 +834,8 @@ def _inspect_local_checkpoint_detailed(
                 bos_token_id=bos_token_id,
                 eos_token_id=eos_token_id,
                 pad_token_id=pad_token_id,
+                added_tokens=added_tokens_hub,
+                tokenizer_inspected=tokenizer_inspected,
                 base_model_name_or_path=ref.base_model,
                 fingerprint=fp,
             ),
@@ -857,31 +916,40 @@ def _inspect_local_checkpoint_detailed(
     if gen_cfg is None and local_base_dir is not None:
         gen_cfg = _read_json_if_exists(local_base_dir / "generation_config.json")
 
-    # Tokenizer metadata (prefer checkpoint dir, fall back to local base dir for LoRA)
+    # Tokenizer metadata: a LoRA adapter without tokenizer files loads its base model's tokenizer
     tok_dir = p if p.is_dir() else p.parent
-    tok_cfg = _read_json_if_exists(tok_dir / "tokenizer_config.json")
-    special_map = _read_json_if_exists(tok_dir / "special_tokens_map.json")
-    added_tokens_json = _read_json_if_exists(tok_dir / "added_tokens.json")
-    if tok_cfg is None and local_base_dir is not None:
-        tok_cfg = _read_json_if_exists(local_base_dir / "tokenizer_config.json")
-    if special_map is None and local_base_dir is not None:
-        special_map = _read_json_if_exists(local_base_dir / "special_tokens_map.json")
-    if added_tokens_json is None and local_base_dir is not None:
-        added_tokens_json = _read_json_if_exists(local_base_dir / "added_tokens.json")
-
-    # A LoRA adapter without tokenizer files loads the tokenizer of its base model, so it also gets the
-    # chat template of the base model. The adapter folder alone says nothing about the template.
+    has_own_tokenizer = not is_lora or any((p / name).is_file() for name in _TOKENIZER_FILES)
+    tok_cfg: dict[str, Any] | None = None
+    special_map: dict[str, Any] | None = None
+    added_tokens_json: dict[str, Any] | None = None
+    tok_json: dict[str, Any] | None = None
     template_dir: Path | None = tok_dir
     hub_template: str | None = None
     template_known = True
-    if is_lora and not any((p / name).is_file() for name in _TOKENIZER_FILES):
+
+    if has_own_tokenizer:
+        tok_cfg = _read_json_if_exists(tok_dir / "tokenizer_config.json")
+        special_map = _read_json_if_exists(tok_dir / "special_tokens_map.json")
+        added_tokens_json = _read_json_if_exists(tok_dir / "added_tokens.json")
+        tok_json = _read_json_if_exists(tok_dir / "tokenizer.json")
+    else:
         template_dir = local_base_dir
-        if local_base_dir is None:
+        if local_base_dir is not None:
+            tok_cfg = _read_json_if_exists(local_base_dir / "tokenizer_config.json")
+            special_map = _read_json_if_exists(local_base_dir / "special_tokens_map.json")
+            added_tokens_json = _read_json_if_exists(local_base_dir / "added_tokens.json")
+            tok_json = _read_json_if_exists(local_base_dir / "tokenizer.json")
+        else:
             hub_base = ref.base_model or (adapter_cfg or {}).get("base_model_name_or_path")
             base_revision = (adapter_cfg or {}).get("revision") or None
             if isinstance(hub_base, str) and "/" in hub_base:
                 tok_cfg = _try_read_hf_cached_json(hub_base, "tokenizer_config.json", base_revision)
+                special_map = _try_read_hf_cached_json(hub_base, "special_tokens_map.json", base_revision)
+                added_tokens_json = _try_read_hf_cached_json(hub_base, "added_tokens.json", base_revision)
+                tok_json = _try_read_hf_cached_json(hub_base, "tokenizer.json", base_revision)
                 hub_template, template_known = _read_hf_cached_chat_template(hub_base, base_revision)
+
+    tokenizer_inspected = any(x is not None for x in (tok_cfg, special_map, added_tokens_json, tok_json))
 
     # Chat template
     has_chat_template: bool | None = None
@@ -919,21 +987,8 @@ def _inspect_local_checkpoint_detailed(
             chat_template_hash = hashlib.sha256(ct_str.encode("utf-8")).hexdigest()[:16]
             extras.chat_template_text = ct_str
 
-    # Added tokens
-    added_set: set[str] = set()
-    if added_tokens_json:
-        added_set.update(str(k) for k in added_tokens_json.keys())
-    if tok_cfg:
-        atd = tok_cfg.get("added_tokens_decoder")
-        if isinstance(atd, dict):
-            for entry in atd.values():
-                if isinstance(entry, dict) and isinstance(entry.get("content"), str):
-                    added_set.add(entry["content"])
-        for t in _normalize_str_list(tok_cfg.get("additional_special_tokens")):
-            added_set.add(t)
-    if special_map:
-        for t in _normalize_str_list(special_map.get("additional_special_tokens")):
-            added_set.add(t)
+    # Added tokens (handles both transformers 4.x tokenizer_config.json and 5.x tokenizer.json / extra_special_tokens)
+    added_tokens_list = _collect_added_tokens(tok_cfg, special_map, added_tokens_json, tok_json)
 
     # Architecture & token IDs from config.json (+ generation_config.json fallback)
     architecture: str | None = None
@@ -1029,7 +1084,8 @@ def _inspect_local_checkpoint_detailed(
         bos_token_id=bos_token_id,
         eos_token_id=eos_token_id,
         pad_token_id=pad_token_id,
-        added_tokens=sorted(added_set),
+        added_tokens=added_tokens_list,
+        tokenizer_inspected=tokenizer_inspected,
         base_model_name_or_path=base_model_name_or_path,
         lora_r=lora_r,
         lora_alpha=lora_alpha,
@@ -1538,8 +1594,9 @@ def run_preflight(
                 )
             )
 
-        # Vocab size / added special tokens mismatch
-        added_diff = set(info_a.added_tokens) != set(info_b.added_tokens)
+        # Vocab size / added special tokens mismatch (never fire without two inspected sides)
+        both_toks_inspected = _is_tokenizer_inspected(info_a) and _is_tokenizer_inspected(info_b)
+        added_diff = both_toks_inspected and (set(info_a.added_tokens) != set(info_b.added_tokens))
         vocab_diff = (
             info_a.vocab_size is not None
             and info_b.vocab_size is not None
@@ -1827,6 +1884,10 @@ def run_preflight(
         and info_b.estimated_vram_gb is None
     )
     vram_unknown = a_vram_unknown or b_vram_unknown
+    unknown_vram_sides: list[Literal["a", "b"]] = [
+        side_key for side_key, is_unk in (("a", a_vram_unknown), ("b", b_vram_unknown)) if is_unk
+    ]
+    estimate_partial = vram_unknown
     unknown_label = ""
     if vram_unknown:
         if a_vram_unknown and b_vram_unknown:
@@ -1850,6 +1911,11 @@ def run_preflight(
 
     est_a = info_a.estimated_vram_gb or 0.0
     est_b = info_b.estimated_vram_gb or 0.0
+    partial_prefix = (
+        f"Partial memory estimate ({unknown_label} size unknown)"
+        if (vram_unknown and (est_a > 0.0 or est_b > 0.0))
+        else f"VRAM size unknown ({unknown_label})"
+    )
     peak_lora = round(max(est_a, est_b) + 0.2, 2) if (est_a > 0.0 or est_b > 0.0) else 0.0
     peak_seq = round(max(est_a, est_b), 2)
     peak_dual = round(est_a + est_b, 2)
@@ -1890,8 +1956,10 @@ def run_preflight(
                 estimated_peak_vram_gb=peak_lora,
                 free_vram_gb=None,
                 safe=not vram_unknown,
+                estimate_partial=estimate_partial,
+                unknown_vram_sides=unknown_vram_sides,
                 note=(
-                    f"VRAM size unknown ({unknown_label}) — verify memory headroom manually (no GPU detected; running on CPU)."
+                    f"{partial_prefix} — verify memory headroom manually (no GPU detected; running on CPU)."
                     if vram_unknown
                     else "No local GPU detected; single-base LoRA hot-swap will run on CPU."
                 ),
@@ -1908,8 +1976,10 @@ def run_preflight(
                 estimated_peak_vram_gb=peak_seq if sequential else peak_dual,
                 free_vram_gb=None,
                 safe=not vram_unknown,
+                estimate_partial=estimate_partial,
+                unknown_vram_sides=unknown_vram_sides,
                 note=(
-                    f"VRAM size unknown ({unknown_label}) — verify memory headroom manually (no GPU detected; running on CPU)."
+                    f"{partial_prefix} — verify memory headroom manually (no GPU detected; running on CPU)."
                     if vram_unknown
                     else "No GPU detected; running on CPU."
                 ),
@@ -1957,7 +2027,7 @@ def run_preflight(
                 )
             elif vram_unknown:
                 plan_note = (
-                    f"VRAM size unknown ({unknown_label}) — verify GPU headroom manually "
+                    f"{partial_prefix} — verify GPU headroom manually "
                     f"({selected_gpu.free_vram_gb:.1f} GB free on {device})."
                 )
             else:
@@ -1975,6 +2045,8 @@ def run_preflight(
                 estimated_peak_vram_gb=peak_lora,
                 free_vram_gb=selected_gpu.free_vram_gb,
                 safe=fits,
+                estimate_partial=estimate_partial,
+                unknown_vram_sides=unknown_vram_sides,
                 note=plan_note,
                 remedies=remedies,
             )
@@ -2017,7 +2089,7 @@ def run_preflight(
                 )
             elif vram_unknown:
                 plan_note = (
-                    f"VRAM size unknown ({unknown_label}) — verify GPU headroom manually "
+                    f"{partial_prefix} — verify GPU headroom manually "
                     f"({selected_gpu.free_vram_gb:.1f} GB free on {device})."
                 )
             else:
@@ -2035,6 +2107,8 @@ def run_preflight(
                 estimated_peak_vram_gb=peak_seq,
                 free_vram_gb=selected_gpu.free_vram_gb,
                 safe=fits,
+                estimate_partial=estimate_partial,
+                unknown_vram_sides=unknown_vram_sides,
                 note=plan_note,
                 remedies=remedies,
             )
@@ -2053,8 +2127,10 @@ def run_preflight(
                         estimated_peak_vram_gb=peak_dual,
                         free_vram_gb=selected_gpu.free_vram_gb,
                         safe=False,
+                        estimate_partial=estimate_partial,
+                        unknown_vram_sides=unknown_vram_sides,
                         note=(
-                            f"VRAM size unknown ({unknown_label}) — verify GPU headroom manually "
+                            f"{partial_prefix} — verify GPU headroom manually "
                             f"({selected_gpu.free_vram_gb:.1f} GB free on {device})."
                         ),
                     )
@@ -2070,6 +2146,8 @@ def run_preflight(
                         estimated_peak_vram_gb=peak_dual,
                         free_vram_gb=selected_gpu.free_vram_gb,
                         safe=True,
+                        estimate_partial=False,
+                        unknown_vram_sides=[],
                         note=f"Dual load fits (~{peak_dual:.1f} GB <= {usable:.1f} GB usable on {device}).",
                     )
             else:
@@ -2117,6 +2195,8 @@ def run_preflight(
                     estimated_peak_vram_gb=peak_seq if seq_fits else peak_dual,
                     free_vram_gb=selected_gpu.free_vram_gb,
                     safe=False,
+                    estimate_partial=estimate_partial,
+                    unknown_vram_sides=unknown_vram_sides,
                     note=(
                         f"Dual load (~{peak_dual:.1f} GB) exceeds usable VRAM ({usable:.1f} GB on {device}); "
                         + (

@@ -1287,3 +1287,65 @@ def test_lora_base_matches_hub_repo_against_cached_snapshot_and_flags_revision_d
         assert "LORA_BASE_REVISION_MISMATCH" in codes_rev
         assert "LORA_HOT_SWAP_ELIGIBLE" not in codes_rev
         assert _detect_lora_hot_swap(parse_model_ref(str(snap_old)), parse_model_ref(str(lora)))[0] is None
+
+
+def test_vocab_mismatch_handles_transformers5_format_lora_base_and_uninspected_hub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VOCAB_SIZE_MISMATCH must read v5 tokenizer.json/extra_special_tokens, inherit base for LoRA, and not fire on uninspected Hub repos."""
+    # Base uses v4 tokenizer_config.json with added_tokens_decoder
+    base = _make_hf_safetensors_ckpt(tmp_path / "base")
+    _write_json(
+        base / "tokenizer_config.json",
+        {
+            "added_tokens_decoder": {
+                "0": {"content": "<|endoftext|>"},
+                "1": {"content": "<|im_start|>"},
+                "2": {"content": "<|im_end|>"},
+            },
+            "additional_special_tokens": ["<|im_start|>", "<|im_end|>"],
+        },
+    )
+
+    # LoRA with transformers 5 tokenizer format (extra_special_tokens + tokenizer.json added_tokens, no added_tokens_decoder)
+    lora_v5 = _make_lora_ckpt(tmp_path / "lora_v5", base_model=str(base))
+    _write_json(
+        lora_v5 / "tokenizer_config.json",
+        {"extra_special_tokens": ["<|im_start|>", "<|im_end|>"]},
+    )
+    _write_json(
+        lora_v5 / "tokenizer.json",
+        {
+            "added_tokens": [
+                {"id": 0, "content": "<|endoftext|>"},
+                {"id": 1, "content": "<|im_start|>"},
+                {"id": 2, "content": "<|im_end|>"},
+            ]
+        },
+    )
+
+    # LoRA without tokenizer files inherits base tokenizer
+    lora_no_tok = _make_lora_ckpt(tmp_path / "lora_no_tok", base_model=str(base))
+
+    # Uncached Hub model (neither config nor tokenizer in cache)
+    monkeypatch.setattr("huggingface_hub.try_to_load_from_cache", lambda *a, **kw: None)
+    gpu = GpuInfo(index=0, name="Test GPU", total_vram_gb=24.0, free_vram_gb=20.0, backend="cuda")
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[gpu]):
+        rep_v5 = run_preflight(str(base), str(lora_v5))
+        assert not any(f.code == "VOCAB_SIZE_MISMATCH" for f in rep_v5.findings)
+        assert rep_v5.model_b.added_tokens == rep_v5.model_a.added_tokens
+        assert rep_v5.execution_plan is not None and rep_v5.execution_plan.estimate_partial is False
+
+        rep_notok = run_preflight(str(base), str(lora_no_tok))
+        assert not any(f.code == "VOCAB_SIZE_MISMATCH" for f in rep_notok.findings)
+        assert rep_notok.model_b.added_tokens == rep_notok.model_a.added_tokens
+
+        # Uncached Hub model B: VOCAB_SIZE_MISMATCH must NOT fire, and memory estimate must be marked partial
+        rep_uncached = run_preflight(str(base), "org/not-in-cache-model")
+        assert not any(f.code == "VOCAB_SIZE_MISMATCH" for f in rep_uncached.findings)
+        assert rep_uncached.model_b.tokenizer_inspected is False
+        assert rep_uncached.execution_plan is not None
+        assert rep_uncached.execution_plan.estimate_partial is True
+        assert rep_uncached.execution_plan.unknown_vram_sides == ["b"]
+        assert "Partial memory estimate" in rep_uncached.execution_plan.note

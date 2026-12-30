@@ -63,6 +63,8 @@ class ExecutionPlan(BaseModel):
     estimated_peak_vram_gb: float = 0.0
     free_vram_gb: float | None = None
     safe: bool = True
+    estimate_partial: bool = False
+    unknown_vram_sides: list[Literal["a", "b"]] = Field(default_factory=list)
     note: str = ""
     remedies: list[RemedyOption] = Field(default_factory=list)
 
@@ -98,6 +100,7 @@ class CheckpointInspectInfo(BaseModel):
     eos_token_id: int | list[int] | None = None
     pad_token_id: int | None = None
     added_tokens: list[str] = Field(default_factory=list)
+    tokenizer_inspected: bool | None = None
     base_model_name_or_path: str | None = None
     lora_r: int | None = None
     lora_alpha: float | None = None
