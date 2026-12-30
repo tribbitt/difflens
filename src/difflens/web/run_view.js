@@ -1,0 +1,880 @@
+"use strict";
+
+/*
+ * Run view: the story of a run, its prompts, and one prompt in detail. internals.js has the X-ray panel.
+ * The live app and the offline report both use it. All sentences come from explainer.js and insights.js.
+ *
+ * `new FL.RunView(container, run, host)`. `host` is what the page can do:
+ *   mode                 "live" or "report"
+ *   api(path, options)   request to the server. Null in a report, which hides every control that needs it
+ *   notify(text, kind)   short message
+ *   onXray(isOpen)       the X-ray panel opened or closed
+ *   onRunChange(run)     the view itself changed the run, or loaded it again. Not called for `update`
+ *   onRerunRegressions(runId)   start again with only the prompts that broke
+ *   onSelect(promptId, ref)     the selected prompt or X-ray token changed
+ *   onExport()           save the report. Only the command palette uses it, because the page has a button
+ *   openRun(runId)       not used here
+ */
+FL.RunView = class RunView {
+  constructor(container, run, host = {}) {
+    const { h } = FL;
+    this.root = container;
+    this.host = host;
+    this.run = null;
+    this.state = { filter: "all", sort: "impact", skipThink: false, showChanges: true, promptId: null, pos: null, form: null, notes: null };
+    this.openBlocks = new Set(); // keys of the open <think> blocks
+    this.isPromptOpen = false;
+    this.isXrayOpen = false;
+
+    this.els = {
+      story: h("header", { class: "story" }),
+      progress: h("div", { class: "run-progress", hidden: true }),
+      prompts: h("nav", { class: "prompts", "aria-label": "Prompts" }),
+      detail: h("section", { class: "detail", "aria-label": "Prompt" }),
+      xray: h("aside", { class: "xray", "aria-label": "X-ray", hidden: true }),
+    };
+    const { story, progress, prompts, detail, xray } = this.els;
+    container.classList.add("run");
+    container.replaceChildren(story, progress, h("div", { class: "run-body" }, prompts, detail, xray));
+    this.xray = new FL.XrayPanel(xray, this);
+
+    this.life = new AbortController();
+    const { signal } = this.life;
+    document.addEventListener("keydown", (ev) => this.handleKey(ev), { signal });
+    // The hover card does not move with the text under it.
+    detail.addEventListener("scroll", FL.hideTip, { signal, passive: true });
+    if (run) this.update(run);
+  }
+
+  /** Stop the requests and the listeners, and empty the container. */
+  destroy() {
+    this.life.abort();
+    this.xray.cancelRequest();
+    FL.hideTip();
+    this.setXrayOpen(false);
+    this.root.replaceChildren();
+    this.run = null;
+  }
+
+  // ---------------------------------------------------------------- data
+
+  /** Show a run. The same run again keeps the selection, so call this for each refresh while a run is live. */
+  update(run) {
+    const before = this.run;
+    const isSame = before?.run_id === run.run_id;
+    this.run = run;
+    // While a run is live, most updates only move the progress bar. Leave open menus and the focus alone.
+    if (isSame && run.prompts === before.prompts && run.status === before.status) { this.renderProgress(); return; }
+    if (isSame) {
+      this.keepInternals(before);
+    } else {
+      this.xray.cancelRequest();
+      this.setXrayOpen(false);
+      Object.assign(this.state, { filter: "all", sort: "impact", skipThink: false, promptId: null, pos: null, form: null, notes: null });
+      this.openBlocks.clear();
+      this.detailKey = null;
+    }
+    const isNewPrompt = !this.promptById(this.state.promptId);
+    if (isNewPrompt) Object.assign(this.state, { promptId: this.visiblePrompts()[0]?.prompt_id ?? null, pos: null, form: null });
+    this.renderStory();
+    this.renderProgress();
+    this.renderPrompts();
+    // A finished prompt only gains layers, so skip equal ones, and never draw over an open form.
+    if (this.detailKey !== this.currentDetailKey() && !this.state.form) this.renderDetail();
+    if (isNewPrompt) this.autoOpenXray();
+  }
+
+  /** Layers that the user loaded can be missing from a copy of the run that the server read before. */
+  keepInternals(before) {
+    for (const p of this.run.prompts) {
+      const old = before.prompts.find((o) => o.prompt_id === p.prompt_id);
+      if (old && old !== p) p.internals = { ...old.internals, ...p.internals };
+    }
+  }
+
+  currentDetailKey() {
+    const p = this.prompt;
+    return p ? [this.run.run_id, p.prompt_id, p.triage_score, (p.lockstep_tokens || []).length, Object.keys(p.internals || {}).length].join("|") : `${this.run.run_id}|${this.run.status}`;
+  }
+
+  promptById(id) { return this.run?.prompts.find((p) => p.prompt_id === id) || null; }
+  get prompt() { return this.promptById(this.state.promptId); }
+  get tokens() { return this.prompt?.lockstep_tokens || []; }
+  /** The model that wrote the compared text. */
+  get side() { return this.prompt?.lockstep_source === "a" ? "a" : "b"; }
+  get token() { return this.tokens.find((t) => t.pos === this.state.pos) || null; }
+  refOf(token) { return `${this.prompt.prompt_id}.${this.side}.t${token.pos}`; }
+  internalsOf(ref) { return this.prompt?.internals?.[ref] || null; }
+  levelOf(t) { return FL.insights.level(t.kl, { token: t, noiseFloor: this.run.noise_floor_kl }); }
+
+  /** The models put different tokens first. Leaves out reasoning if the user does. */
+  isDisagreement(t) { return t.is_rank1_flip && FL.insights.tokenKl(t) !== null && !(this.state.skipThink && t.segment === "think"); }
+
+  get isRunning() { return this.run?.status === "running" || this.run?.status === "queued"; }
+  get isLiveHost() { return this.host.mode !== "report" && Boolean(this.host.api); }
+  /** Layers and re-branch need a server and two checkpoints. */
+  get canCompute() { return this.isLiveHost && this.run.mode === "gpu_diff"; }
+
+  notify(text, kind) { this.host.notify?.(text, kind); }
+  call(path, options) { return this.host.api(`/api/runs/${encodeURIComponent(this.run.run_id)}${path}`, options); }
+  callToken(ref, action, options) { return this.call(`/tokens/${encodeURIComponent(ref)}/${action}`, options); }
+
+  addInternals(ref, data) {
+    const prompt = this.run?.prompts.find((p) => ref.startsWith(`${p.prompt_id}.`) && p.lockstep_tokens?.some((t) => ref === `${p.prompt_id}.${p.lockstep_source}.t${t.pos}`));
+    if (!prompt) return;
+    (prompt.internals ||= {})[ref] = data;
+    this.host.onRunChange?.(this.run);
+    if (prompt !== this.prompt) return;
+    this.detailKey = this.currentDetailKey();
+    const t = this.tokens.find((o) => this.refOf(o) === ref);
+    this.tokenEls.get(t.pos)?.replaceWith(this.tokenNode(t));
+    this.renderMoments();
+  }
+
+  // ---------------------------------------------------------------- story
+
+  renderStory() {
+    const { h, icon, explain } = FL;
+    const { run } = this;
+    const story = explain.summarizeRun(run);
+    const marks = { bad: "alert", warn: "alert", good: "check", change: "changed", neutral: story.level === "unfinished" ? "info" : "equal" };
+    const point = ({ text, promptId }) => h("li", null, promptId
+      ? h("button", { type: "button", class: "takeaway", title: "Open this prompt", onclick: () => this.selectPrompt(promptId) }, text, icon("chevron"))
+      : h("span", { class: "takeaway" }, text));
+    const [first, rest] = [story.takeaways.slice(0, 3), story.takeaways.slice(3)];
+    const warnings = (run.preflight?.findings || []).filter((f) => f.severity !== "info").length;
+    const { notes } = this.state;
+    const tab = (key, text, count) => h("button", { type: "button", class: "story-tab", "aria-expanded": String(notes === key), onclick: () => { this.state.notes = notes === key ? null : key; this.renderStory(); } },
+      icon("chevron", "twist"), text, count > 0 && h("span", { class: "badge is-warn" }, count));
+    const broke = run.prompts.filter((p) => p.check_delta === "pass->fail").length;
+    const canRerun = this.isLiveHost && run.mode === "gpu_diff" && !this.isRunning && broke > 0 && this.host.onRerunRegressions;
+
+    FL.fill(this.els.story,
+      h("span", { class: `story-mark is-${story.tone}` }, icon(marks[story.tone])),
+      h("div", { class: "story-head" }, h("h1", { class: "story-title" }, story.headline), FL.charts.guideNote("story")),
+      run.prompts.length > 0 && this.metrics(story),
+      h("div", { class: "story-body" },
+        first.length > 0 && h("ul", { class: "takeaways" }, first.map(point)),
+        this.remedies(),
+        h("div", { class: "story-tabs" }, warnings > 0 && tab("setup", "Setup notes", warnings), tab("details", "Run details"),
+          canRerun && h("button", { type: "button", class: "story-tab", onclick: () => this.host.onRerunRegressions(run.run_id) }, icon("swap"), `Run the ${broke === 1 ? "broken prompt" : `${broke} broken prompts`} again`))),
+      notes && h("div", { class: "story-notes" }, notes === "setup" ? this.setupNotes() : [rest.length > 0 && h("ul", { class: "takeaways" }, rest.map(point)), this.runDetails()]));
+  }
+
+  remedies() {
+    const { h } = FL;
+    const list = this.run.error?.remedies || [];
+    return list.length > 0 && h("ul", { class: "remedies" }, list.map((r) => h("li", null, h("code", null, r.flag), ` ${r.note} `,
+      h("span", { class: "muted" }, r.preserves_measurement ? "Keeps the measurement the same." : "Changes the measurement."))));
+  }
+
+  metrics({ counts }) {
+    const { h, insights } = FL;
+    const { prompts } = this.run;
+    const checked = prompts.filter((p) => p.check_delta && p.check_delta !== "none");
+    const broke = checked.filter((p) => p.check_delta === "pass->fail").length;
+    const of = (n, total) => `${n} of ${total}`;
+    const cell = (label, value, note, tone = "") => h("div", { class: "metric", title: note }, h("dt", null, label), h("dd", { class: tone }, value));
+    const kls = prompts.map((p) => insights.promptKl(p)).filter(FL.isNum).sort((a, b) => a - b);
+    const median = kls.length ? (kls[(kls.length - 1) >> 1] + kls[kls.length >> 1]) / 2 : null;
+    const level = insights.level(median, { noiseFloor: this.run.noise_floor_kl });
+    const words = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
+    const changed = prompts.filter((p) => words(p.text_a) !== words(p.text_b)).length;
+    return h("dl", { class: "metrics" },
+      checked.length ? [
+        cell("Broke", of(broke, checked.length), "Checked prompts that A passed and B failed", broke ? "is-bad" : "is-zero"),
+        cell("Fixed", of(counts.fixed, checked.length), "Checked prompts that A failed and B passed", counts.fixed ? "is-good" : "is-zero"),
+      ] : cell("Checks", "None", "No prompt has a check to pass or fail", "is-zero"),
+      cell("Answers changed", of(changed, prompts.length), "Prompts where the two answers are not the same text", changed ? "" : "is-zero"),
+      median === null ? cell("Difference", "–", this.run.mode === "results_diff" ? "Results files have no token scores" : "No token was scored", "is-zero")
+        : cell("Difference", level.shortLabel, `The typical prompt: ${level.label.toLowerCase()}, median ${level.klText}`, level.step ? "" : "is-zero"));
+  }
+
+  setupNotes() {
+    const { h, icon } = FL;
+    const look = { blocks: ["alert", "is-bad"], comparison: ["alert", "is-warn"], training: ["info", "muted"], speed: ["info", "muted"] };
+    const finding = (f) => h("li", { title: `${f.code}: ${f.raw}` }, icon(...look[f.scope]), h("div", { class: "finding-text" }, h("b", null, f.title), h("p", null, f.meaning)));
+    return FL.explain.summarizePreflight(this.run.preflight).groups.map((group) =>
+      h("div", { class: "note-group" }, h("h3", null, group.title), h("ul", { class: "findings" }, group.findings.map(finding))));
+  }
+
+  runDetails() {
+    const { h, kl, num } = FL;
+    const { run } = this;
+    const plan = run.preflight?.execution_plan;
+    const { metadata: meta = {}, sampling = {}, thresholds = {} } = run;
+    const isGpu = run.mode === "gpu_diff";
+    const rows = [
+      ["Model A", run.model_a.raw], run.model_a.base_model && ["Base of A", run.model_a.base_model],
+      ["Model B", run.model_b.raw], run.model_b.base_model && ["Base of B", run.model_b.base_model],
+      ["Prompt set", run.coverage?.suite_source],
+      isGpu && ["Ran on", [plan?.host || run.model_a.host || "this computer", meta.device || plan?.device, String(meta.dtype || plan?.dtype || "").replace("torch.", ""), meta.strategy || plan?.strategy].filter(Boolean).join(", ")],
+      isGpu && ["Sampling", sampling.mode === "sampled"
+        ? `${sampling.k} tries, temperature ${sampling.temperature}, top_p ${sampling.top_p}, seed ${sampling.seed}, at most ${sampling.max_new_tokens} tokens`
+        : `greedy, at most ${sampling.max_new_tokens} tokens`],
+      isGpu && ["Thresholds", `confident flip: margin of ${num(thresholds.confident_flip_margin)} in A. Noise floor: KL ${kl(run.noise_floor_kl)}`],
+      run.verdict && ["Engine verdict", FL.arrows(run.verdict)],
+      run.coverage?.untested_note && ["Not covered", run.coverage.untested_note],
+      ["Run", `${run.run_id}, ${new Date(run.created_at).toLocaleString()}`],
+    ].filter(Boolean);
+    return h("dl", { class: "facts" }, rows.map(([name, value]) => [h("dt", null, name), h("dd", null, value || "–")]));
+  }
+
+  renderProgress() {
+    const { h, duration, num } = FL;
+    const box = this.els.progress;
+    box.hidden = !this.isRunning;
+    if (box.hidden) { FL.fill(box); return; }
+    const p = this.run.progress || {};
+    const [total, done] = [p.total_prompts || 0, p.completed_prompts || 0];
+    const isKnown = total > 0 && done > 0;
+    const stages = { queued: "Waiting to start", preflight: "Checking the setup", loading: "Loading the models", running: "Comparing", internals: "Reading the layers" };
+    FL.fill(box,
+      h("div", { class: "progress-row" },
+        h("b", null, stages[p.stage] || "Working"), total > 0 && h("span", null, `${done} of ${total} prompts`),
+        h("span", { class: "muted truncate" }, p.message || ""), h("div", { class: "spacer" }),
+        p.eta_sec > 0 && h("span", { class: "muted" }, `about ${duration(p.eta_sec)} left`),
+        FL.isNum(p.vram_used_gb) && h("span", { class: "muted" }, `${num(p.vram_used_gb, 1)}${p.vram_total_gb ? ` of ${num(p.vram_total_gb, 1)}` : ""} GB`),
+        this.isLiveHost && h("button", { type: "button", class: "btn", onclick: (ev) => { ev.currentTarget.disabled = true; this.cancelRun(); } }, "Cancel run")),
+      h("div", { class: `meter ${isKnown ? "" : "is-waiting"}`, role: "progressbar", "aria-label": "Run progress", "aria-valuemin": 0, "aria-valuemax": total || 1, "aria-valuenow": isKnown ? done : null },
+        h("i", { style: { width: isKnown ? `${(done / total) * 100}%` : "100%" } })));
+  }
+
+  async cancelRun() {
+    const { run } = this;
+    try {
+      const { cancelled } = await this.call("/cancel", { method: "POST" });
+      if (!cancelled) this.notify("The run had already stopped");
+      const fresh = await this.call("");
+      if (this.run !== run && this.run?.run_id !== run.run_id) return; // another run opened in the meantime
+      this.update(fresh);
+      this.host.onRunChange?.(fresh);
+    } catch (err) {
+      this.notify(err.message, "bad");
+      if (this.run) this.renderProgress();
+    }
+  }
+
+  // ---------------------------------------------------------------- prompts
+
+  matches(p) { return this.state.filter === "all" || FL.explain.promptStatus(p).key === this.state.filter || (this.state.filter === "broke" && p.check_delta === "pass->fail"); }
+
+  visiblePrompts() {
+    const byId = (a, b) => a.prompt_id.localeCompare(b.prompt_id, undefined, { numeric: true });
+    const kl = (p) => FL.insights.promptKl(p, this.state) ?? -1;
+    const order = {
+      impact: (a, b) => (b.triage_score || 0) - (a.triage_score || 0),
+      difference: (a, b) => kl(b) - kl(a),
+      id: byId,
+    }[this.state.sort];
+    return (this.run?.prompts || []).filter((p) => this.matches(p)).sort((a, b) => order(a, b) || byId(a, b));
+  }
+
+  setView(patch) {
+    Object.assign(this.state, patch);
+    this.renderPrompts();
+    if ("skipThink" in patch) this.renderDetail();
+  }
+
+  renderPrompts() {
+    const { h, explain, controls } = FL;
+    const { prompts } = this.run;
+    const { filter, sort } = this.state;
+    const count = (key) => prompts.filter((p) => (key === "broke" ? p.check_delta === "pass->fail" : explain.promptStatus(p).key === key)).length;
+    const filters = [["all", "All prompts", prompts.length], ...[["broke", "Broke"], ["changed", "Changed"], ["both_failed", "Both failed"], ["fixed", "Fixed"], ["same", "Same"], ["unreliable", "Invalid numbers"]]
+      .map(([key, text]) => [key, text, count(key)]).filter(([key, , n]) => key !== "unreliable" || n > 0)];
+    const rows = this.visiblePrompts();
+    const scroll = this.els.prompts.querySelector(".prompt-list")?.scrollTop || 0;
+    const empty = this.isRunning ? "Prompts show here as they finish." : prompts.length ? "No prompts match this filter." : "This run has no prompt results.";
+    const list = h("div", { class: "prompt-list" }, rows.length ? rows.map((p) => this.promptRow(p)) : h("p", { class: "empty" }, empty));
+    FL.fill(this.els.prompts,
+      prompts.length > 1 && h("div", { class: "prompts-head" },
+        controls.select({ label: "Show", options: filters, value: filter, onChange: (value) => this.setView({ filter: value }) }),
+        controls.select({ label: "Sort by", options: [["impact", "Impact"], ["difference", "Difference"], ["id", "Prompt ID"]], value: sort, onChange: (value) => this.setView({ sort: value }) })),
+      prompts.length > 1 && sort === "impact" && FL.charts.guideNote("prompts"), list);
+    list.scrollTop = scroll;
+  }
+
+  promptRow(p) {
+    const { h, explain } = FL;
+    const level = explain.promptLevel(p, this.run, this.state);
+    return h("button", {
+      type: "button", class: "prompt-row", "aria-current": String(p.prompt_id === this.state.promptId), "data-id": p.prompt_id,
+      title: `${p.prompt_id}: ${explain.promptTitle(p, 400)}`, onclick: () => this.selectPrompt(p.prompt_id),
+    }, h("span", { class: "prompt-title" }, explain.promptTitle(p, 90)),
+      h("span", { class: "prompt-facts" }, this.statusBadge(p), p.lockstep_source !== "none" && FL.charts.klMeter(level)));
+  }
+
+  statusBadge(p) {
+    const { label, tone } = FL.explain.promptStatus(p);
+    return FL.h("span", { class: `badge is-${tone}` }, label);
+  }
+
+  selectPrompt(id) {
+    if (!this.promptById(id)) return;
+    if (id !== this.state.promptId) {
+      if (!this.matches(this.promptById(id))) this.setView({ filter: "all" });
+      this.xray.cancelRequest();
+      FL.hideTip();
+      Object.assign(this.state, { promptId: id, pos: null, form: null });
+      this.openBlocks.clear();
+      this.isPromptOpen = false;
+      for (const row of this.els.prompts.querySelectorAll("[data-id]")) row.setAttribute("aria-current", String(row.dataset.id === id));
+      this.renderDetail();
+      this.els.detail.scrollTop = 0;
+      this.autoOpenXray();
+      if (matchMedia("(max-width: 760px)").matches) this.els.detail.scrollIntoView();
+    }
+    const row = [...this.els.prompts.querySelectorAll("[data-id]")].find((el) => el.dataset.id === id);
+    if (row) this.reveal(row, this.els.prompts.querySelector(".prompt-list"));
+    this.host.onSelect?.(id, this.isXrayOpen && this.token ? this.refOf(this.token) : null);
+  }
+
+  stepPrompt(dir) {
+    const list = this.visiblePrompts();
+    const at = list.findIndex((p) => p.prompt_id === this.state.promptId);
+    const next = list[at < 0 ? 0 : at + dir];
+    if (next) this.selectPrompt(next.prompt_id);
+  }
+
+  // ---------------------------------------------------------------- one prompt
+
+  renderDetail() {
+    const { h, icon, explain } = FL;
+    const p = this.prompt;
+    const box = this.els.detail;
+    this.detailKey = this.currentDetailKey();
+    this.tokenEls = new Map();
+    this.trace = this.stream = this.momentsBox = this.stepLabel = null;
+    if (!p) {
+      FL.fill(box, h("p", { class: "empty" }, this.isRunning ? "The first prompt opens here when it finishes." : this.run.prompts.length ? "Choose a prompt." : "Nothing to compare."));
+      return;
+    }
+    const tag = { guard: "Must keep working", target: "Should improve" }[p.tag];
+    const button = (kind, name, text, key) => h("button", {
+      type: "button", class: "btn btn-quiet", title: `${text} (${key})`, "aria-expanded": String(this.state.form === kind), onclick: () => this.toggleForm(kind),
+    }, icon(name), h("span", null, text));
+    const summary = explain.summarizePrompt(p, this.run);
+    const format = explain.formatNote(p, this.run);
+    const showPrompts = () => { this.isPromptOpen = true; this.renderDetail(); this.reveal(box.querySelector(".asked"), box); };
+    // The token section below has the disagreements. Only name the token here if a sentence about its layers follows.
+    const isOwn = (text) => !/^(Biggest disagreement|The models never disagreed)/.test(text);
+    const more = summary.details.filter(isOwn);
+    const last = summary.details.length - 1;
+    if (summary.top?.isFlip && last >= 0 && isOwn(summary.details[last]) && !isOwn(summary.details[last - 1] ?? "")) {
+      more[more.length - 1] = `Inside the models, at token ${summary.top.token.pos + 1}: ${summary.details[last]}`;
+    }
+
+    FL.fill(box,
+      h("div", { class: "detail-head" },
+        h("h2", { class: "detail-title", title: explain.promptTitle(p, 400) }, explain.promptTitle(p, 160)), this.statusBadge(p), h("div", { class: "spacer" }),
+        this.isLiveHost && button("pin", "pin", "Pin", "x"), this.isLiveHost && button("annotate", "note", "Annotate", "a")),
+      h("p", { class: "detail-tags tag" }, [p.prompt_id, tag, p.category].filter(Boolean).join(" · ")),
+      this.state.form && this.renderForm(),
+      this.annotationList(p),
+      h("div", { class: "summary" }, h("p", { class: "summary-text" }, summary.text), more.map((text) => h("p", null, text))),
+      format && h("div", { class: "notice is-info" }, icon("info"), h("p", null, format, " This alone can change the answers. ", h("button", { type: "button", class: "link", onclick: showPrompts }, "See what each model read"))),
+      summary.note && h("p", { class: "notice" }, icon("alert"), summary.note),
+      this.promptBlock(p),
+      this.answers(p),
+      this.checks(p),
+      this.tokens.length ? this.tokenSection(p) : h("p", { class: "hint" }, this.run.mode === "results_diff" ? "Results files have no token scores. Compare the two checkpoints to see where the models part." : "This prompt has no token scores."));
+  }
+
+  promptBlock(p) {
+    const { h, icon, plural } = FL;
+    const [a, b] = [p.rendered_prompt_a, p.rendered_prompt_b];
+    const isDifferent = p.rendered_prompt_match === false && a !== null && b !== null;
+    const [countA, countB] = [p.prompt_token_count_a, p.prompt_token_count_b];
+    const counts = !countA && !countB ? "" : countA === countB ? plural(countA, "token") : `${countA} tokens in A, ${countB} in B`;
+    const messages = p.original_prompt?.messages || [];
+    const asked = messages.length > 1 ? messages.map((m) => `${m.role}: ${m.content}`).join("\n\n") : p.prompt_text;
+    return h("details", { class: "asked", open: this.isPromptOpen, ontoggle: (ev) => { this.isPromptOpen = ev.target.open; } },
+      h("summary", null, icon("chevron", "twist"), "Full prompt", counts && h("span", { class: "tag" }, counts)),
+      h("pre", { class: "text-block prompt-text" }, asked),
+      isDifferent && [
+        h("p", { class: "hint" }, "What each model read, with its chat tags. ", h("del", null, "Only A"), " ", h("ins", null, "Only B")),
+        h("pre", { class: "text-block prompt-text" }, FL.diffText(a, b).map(([op, text]) => (op === "=" ? text : h(op === "-" ? "del" : "ins", null, text)))),
+      ]);
+  }
+
+  sectionHead(title, help, ...controls) {
+    const { h } = FL;
+    return h("div", { class: "section-head" }, h("h3", null, title), help && FL.helpButton(help), h("div", { class: "spacer" }), controls);
+  }
+
+  // ---- answers
+
+  answers(p) {
+    const { h, explain } = FL;
+    const [a, b] = [String(p.text_a ?? ""), String(p.text_b ?? "")];
+    const isSame = a === b;
+    const { showChanges } = this.state;
+    const runs = isSame || !showChanges ? null : FL.diffText(a, b);
+    const toggle = !isSame && h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: showChanges, onchange: (ev) => { this.state.showChanges = ev.target.checked; this.renderDetail(); } }), "Mark changed words");
+    const names = explain.names(this.run);
+    const card = (key, text) => {
+      const end = explain.ending(p, key);
+      return h("article", { class: "answer", "aria-label": `Answer of model ${key.toUpperCase()}` },
+        h("div", { class: "answer-head" }, FL.charts.side(key), h("b", { class: "truncate", title: this.run[`model_${key}`].raw }, names[key])),
+        h("div", { class: "answer-body" }, text ? this.answerText(key, text, p[`segments_${key}`], runs) : h("span", { class: "muted" }, "This model wrote nothing.")),
+        end.kind !== "unknown" && h("div", { class: `answer-foot ${end.kind === "loop" ? "is-bad" : ""}` }, end.text.charAt(0).toUpperCase() + end.text.slice(1)));
+    };
+    return h("section", { class: `block answers-block ${this.tokens.length ? "" : "is-tall"}` },
+      this.sectionHead("Answers", "answers", isSame ? h("span", { class: "tag" }, "Both models wrote the same text") : toggle), FL.charts.guideNote("answers"),
+      h("div", { class: "answers" }, card("a", a), card("b", b)));
+  }
+
+  /** The text of one answer, with changed words marked and its reasoning folded. */
+  answerText(key, text, segments, runs) {
+    const { h, icon, charts } = FL;
+    const [own, tag] = key === "a" ? ["-", "del"] : ["+", "ins"];
+    // Ranges of this text that the other answer does not have. A space between two changed words joins them.
+    const marks = [];
+    let at = 0;
+    for (const [op, part] of runs || []) {
+      if (op !== "=" && op !== own) continue;
+      if (op === own) marks.push([at, at + part.length]);
+      at += part.length;
+    }
+    const joined = [];
+    for (const [from, to] of marks) {
+      const last = joined[joined.length - 1];
+      if (last && /^[^\S\n]*$/.test(text.slice(last[1], from))) last[1] = to;
+      else joined.push([from, to]);
+    }
+    /** `text` from `from` to `to`, with its marks. */
+    const slice = (from, to) => {
+      const nodes = [];
+      let done = from;
+      for (const [start, end] of joined) {
+        const [s0, s1] = [Math.max(start, done), Math.min(end, to)];
+        if (s1 <= s0) continue;
+        nodes.push(text.slice(done, s0));
+        // A mark on an empty line would show as a colored stub.
+        for (const piece of text.slice(s0, s1).split(/(\n+)/)) nodes.push(/^\n*$/.test(piece) ? piece : h(tag, null, piece));
+        done = s1;
+      }
+      nodes.push(text.slice(done, to));
+      return nodes;
+    };
+
+    // Empty lines at the start look like a layout fault, so show that the model wrote them.
+    const lead = text.match(/^\n+/)?.[0].length || 0;
+    const nodes = [lead > 0 && h("span", { class: "newline", title: `The answer starts with ${FL.plural(lead, "line break")}` }, "↵".repeat(lead), "\n")];
+    let from = 0;
+    (segments?.length ? segments : [{ kind: "answer", text }]).forEach((segment, i) => {
+      const to = Math.min(text.length, from + segment.text.length);
+      const body = slice(Math.max(from, lead), to);
+      if (segment.kind === "think") {
+        const id = `${key}:${i}`;
+        nodes.push(this.thinkButton(id, [FL.plural(segment.text.length, "character")], charts.sparkline(segment.kl_sparkline)), this.openBlocks.has(id) ? h("div", { class: "think-text" }, body) : "\n");
+      } else if (segment.kind === "tool") {
+        nodes.push(h("span", { class: "tool-text" }, h("span", { class: "tag" }, icon("branch"), "Tool call"), "\n", body));
+      } else {
+        nodes.push(h("span", null, body));
+      }
+      from = to;
+    });
+    if (from < text.length) nodes.push(slice(Math.max(from, lead), text.length));
+    return nodes;
+  }
+
+  thinkButton(id, facts, spark) {
+    const { h, icon } = FL;
+    const isOpen = this.openBlocks.has(id);
+    return h("button", {
+      type: "button", class: "think", "aria-expanded": String(isOpen),
+      onclick: (ev) => { ev.stopPropagation(); if (isOpen) this.openBlocks.delete(id); else this.openBlocks.add(id); this.renderDetail(); },
+    }, icon("chevron", "twist"), "Reasoning", facts.filter(Boolean).map((text) => h("span", { class: "tag" }, text)), spark);
+  }
+
+  // ---- checks
+
+  checks(p) {
+    const { h, icon, explain, charts } = FL;
+    const rows = explain.checkRows(p);
+    if (!rows.length) return h("p", { class: "hint" }, `This prompt has no checks, so nothing here says which answer is better.${this.isLiveHost ? " Pin it to add one." : ""}`);
+    const cell = (passed) => h("td", null, passed === null ? h("span", { class: "muted" }, "not run")
+      : h("span", { class: `check ${passed ? "is-good" : "is-bad"}` }, icon(passed ? "check" : "cross"), passed ? "Pass" : "Fail"));
+    const head = (key) => h("th", null, h("span", { class: "check" }, charts.side(key), h("span", { class: "sr" }, `Model ${key.toUpperCase()}`)));
+    return h("section", { class: "block" },
+      h("table", { class: "checks" },
+        h("thead", null, h("tr", null, h("th", null, h("span", { class: "check" }, "Checks")), head("a"), head("b"))),
+        h("tbody", null, rows.map((row) => h("tr", { title: [row.name, row.detail].filter(Boolean).join(": ") }, h("td", null, row.asks), cell(row.a), cell(row.b))))),
+      charts.guideNote("checks"));
+  }
+
+  // ---- tokens
+
+  tokenSection(p) {
+    const { h, icon, charts, explain, insights, kl } = FL;
+    const { skipThink } = this.state;
+    const { tokens } = this;
+    const steps = tokens.filter((t) => this.isDisagreement(t)).length;
+    const reasoning = insights.reasoningHeadline(p);
+    const mean = explain.promptLevel(p, this.run, this.state);
+    const [writer, other] = this.side === "a" ? ["A", "B"] : ["B", "A"];
+    // Flat bars would only look like a fault. The text above says that nothing changed.
+    const isFlat = tokens.every((t) => this.levelOf(t).step === 0);
+    const hasSaved = Object.keys(p.internals || {}).length > 0;
+
+    this.trace = charts.klTrace(p, {
+      selectedPos: this.state.pos, skipThink,
+      onHover: (t, rect) => FL.showTip(this.tokenCard(t), rect), onLeave: FL.hideTip,
+      onPick: (t) => { FL.hideTip(); this.openToken(this.refOf(t)); },
+    });
+    this.stream = h("div", {
+      class: "stream", tabindex: 0, role: "group",
+      "aria-label": `Tokens that model ${writer} wrote. Use the left and right arrow keys to move, and Enter to open the X-ray.`,
+    }, this.streamNodes(p));
+    this.wireStream(this.stream);
+    this.momentsBox = h("div", { class: "moments" });
+
+    const node = h("section", { class: "block" },
+      this.sectionHead("Token-by-token comparison", "lockstep",
+        reasoning && h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: skipThink, onchange: (ev) => this.setView({ skipThink: ev.target.checked }) }), "Skip reasoning"),
+        steps > 0 && h("div", { class: "stepper" },
+          h("button", { type: "button", class: "btn btn-icon", title: "Previous disagreement (p)", "aria-label": "Previous disagreement", onclick: () => this.stepDisagreement(-1) }, icon("chevron", "is-left")),
+          this.stepLabel = h("span", { "aria-live": "polite" }),
+          h("button", { type: "button", class: "btn btn-icon", title: "Next disagreement (n)", "aria-label": "Next disagreement", onclick: () => this.stepDisagreement(1) }, icon("chevron")))),
+      h("p", { class: "context" }, explain.lockstepContext(p, this.run)),
+      h("p", { class: "agreement" }, h("b", null, explain.agreement(p).text), mean.kl !== null && h("span", { class: "muted", title: mean.detail }, ` On average: ${mean.label.toLowerCase()}, KL ${kl(mean.kl)}.`), " ", FL.helpButton("kl")),
+      reasoning && charts.headline(reasoning),
+      this.momentsBox,
+      isFlat ? null : h("div", { class: "trace" }, h("div", { class: "trace-title" }, "Difference at each token. Taller means further apart."), this.trace),
+      this.stream,
+      h("div", { class: "legend" },
+        !isFlat && [["is-moderate", "Noticeable shift"], ["is-large", "Strong disagreement"], ["is-extreme", "Completely different choice"]].map(([cls, text]) => h("span", { class: "legend-item" }, h("i", { class: `swatch tok ${cls}` }), text)),
+        tokens.some((t) => insights.tokenKl(t) === null) && h("span", { class: "legend-item" }, h("i", { class: "swatch tok is-unknown" }), "Could not be measured"),
+        hasSaved && h("span", { class: "legend-item" }, icon("layers"), "Layers saved"),
+        steps > 0 && h("span", { class: "legend-item" }, `Small text above a token: what Model ${other} expected`)),
+      charts.guideNote("tokens"));
+    this.renderMoments();
+    this.showStep();
+    return node;
+  }
+
+  /** The tokens to open first, so nobody has to find the X-ray by chance. */
+  renderMoments() {
+    const { h, icon, explain, insights } = FL;
+    if (!this.momentsBox) return;
+    const list = insights.moments(this.prompt, this.run, 5, this.state);
+    if (!list.length) {
+      const top = explain.rankedTokens(this.prompt, this.run)[0];
+      FL.fill(this.momentsBox, top && h("p", { class: "calm" }, "No token stands out. The odds are close everywhere.", h("button", { type: "button", class: "btn", onclick: () => this.openToken(top.ref) }, icon("layers"), "Look inside anyway")));
+      return;
+    }
+    const action = (entry) => (entry.isReady ? "Inspect layers" : this.canCompute ? "Load layers" : "See the odds");
+    FL.fill(this.momentsBox,
+      h("div", { class: "moments-head" }, h("h4", null, "Biggest moments")), FL.charts.guideNote("moments"),
+      h("div", { class: "moment-list" }, list.map((entry, i) => {
+        const { token: t, change } = entry;
+        const pair = change === "flip" ? [FL.tokenChip(t.top1_text_a), " → ", FL.tokenChip(t.top1_text_b)] : [FL.tokenChip(t.top1_text_a), h("span", { class: "tag" }, ` ${explain.percent(t.top1_prob_a)} → ${explain.percent(t.top1_prob_b)}`)];
+        return h("button", {
+          type: "button", class: `moment ${entry.isReady ? "is-ready" : ""}`, "aria-label": `${insights.plainText(entry.headline)} ${entry.level.label}. ${action(entry)}.`, "data-pos": t.pos,
+          "aria-current": String(this.isXrayOpen && t.pos === this.state.pos), onclick: () => this.openToken(entry.ref),
+        }, h("span", { class: "moment-rank" }, `#${i + 1}`), h("span", { class: "moment-pair" }, pair), h("span", { class: "moment-level" }, entry.level.label),
+          h("span", { class: "moment-action" }, icon("layers"), action(entry), icon("chevron")));
+      })));
+  }
+
+  streamNodes(p) {
+    const { h, charts, insights, kl, plural } = FL;
+    const nodes = [];
+    for (const group of insights.segments(p)) {
+      if (group.kind !== "think") { nodes.push(group.tokens.map((t) => this.tokenNode(t))); continue; }
+      const id = `stream:${group.tokens[0].pos}`;
+      nodes.push(this.thinkButton(id, [plural(group.tokens.length, "token"), group.meanKl !== null && `KL ${kl(group.meanKl)}`], charts.sparkline(group.tokens.map(insights.tokenKl))));
+      if (this.openBlocks.has(id)) nodes.push(h("span", { class: "think-text" }, group.tokens.map((t) => this.tokenNode(t))));
+      nodes.push("\n");
+    }
+    // Scores can stop before the end of a long answer. Never drop text.
+    const text = String(p[`text_${this.side}`] ?? "");
+    const scored = this.tokens.map((t) => t.token_text).join("");
+    if (text.length > scored.length && text.startsWith(scored)) nodes.push(h("span", { class: "muted", title: "This part was not scored" }, text.slice(scored.length)));
+    return nodes;
+  }
+
+  tokenNode(t) {
+    const { h, icon, tokenText } = FL;
+    const { level, change } = { level: this.levelOf(t), change: FL.insights.change(t) };
+    const isSaved = Boolean(this.internalsOf(this.refOf(t)));
+    const shown = t.token_text ? t.token_text.replace(/\n/g, "↵\n") : "∅";
+    const cut = shown.includes("\n") ? shown.indexOf("\n") : shown.length; // a <ruby> cannot hold a line break
+    const other = this.side === "a" ? t.top1_text_b : t.top1_text_a;
+    const isMuted = this.state.skipThink && t.segment === "think";
+    // The break goes last, so the icon stays with its token and code keeps its indents.
+    const el = h("span", {
+      class: ["tok", !isMuted && level.tintClass, isSaved && "is-saved", t.is_confident_flip && !isMuted && change === "flip" && "is-flip", t.pos === this.state.pos && "is-cursor"].filter(Boolean).join(" "), "data-pos": t.pos,
+    }, change === "flip" && !isMuted ? h("ruby", null, shown.slice(0, cut), h("rt", null, tokenText(other))) : shown.slice(0, cut), isSaved && icon("layers"), shown.slice(cut));
+    this.tokenEls.set(t.pos, el);
+    return el;
+  }
+
+  wireStream(stream) {
+    const tokenAt = (ev) => {
+      const el = ev.target.closest?.(".tok");
+      return el ? [this.tokens.find((t) => t.pos === Number(el.dataset.pos)), el] : [];
+    };
+    stream.addEventListener("pointerover", (ev) => {
+      const [t, el] = tokenAt(ev);
+      if (t) FL.showTip(this.tokenCard(t), el.getClientRects()[0] || el.getBoundingClientRect());
+      else FL.hideTip();
+    });
+    stream.addEventListener("pointerleave", FL.hideTip);
+    stream.addEventListener("click", (ev) => {
+      const [t] = tokenAt(ev);
+      if (!t || String(getSelection())) return; // the user selected text to copy it
+      FL.hideTip();
+      this.openToken(this.refOf(t));
+    });
+  }
+
+  /** Hover card: what each model expected at one token. */
+  tokenCard(t) {
+    const { h, icon, charts, insights } = FL;
+    const isSaved = Boolean(this.internalsOf(this.refOf(t)));
+    const view = insights.choices(t, null, this.run, { limit: 4 });
+    const level = this.levelOf(t);
+    return h("div", { class: "token-card" }, charts.headline(view.headline), charts.choicesTable(view, { isCompact: true }),
+      h("div", { class: "token-card-foot" }, h("span", { class: "xray-pill" }, icon("layers"), "X-ray"), isSaved ? "Click to see its layers" : this.canCompute ? "Click to load its layers" : "Click for all odds", h("span", { class: "spacer" }), `${level.shortLabel}${level.kl === null ? "" : `, ${level.klText}`}`));
+  }
+
+  // ---------------------------------------------------------------- pin and annotate
+
+  toggleForm(kind) {
+    this.state.form = this.state.form === kind ? null : kind;
+    this.renderDetail();
+    this.els.detail.querySelector(".inline-form input:not([type=hidden])")?.focus();
+  }
+
+  renderForm() {
+    const { h, controls } = FL;
+    const p = this.prompt;
+    const isPin = this.state.form === "pin";
+    const field = (label, control, cls) => h("label", { class: `field ${cls || ""}` }, h("span", { class: "field-label" }, label), control);
+    const choice = (label, name, value, options) => h("div", { class: "field" }, h("span", { class: "field-label" }, label), controls.select({ label, name, value, options }));
+    const submit = async (ev) => {
+      ev.preventDefault();
+      const form = ev.currentTarget;
+      const data = Object.fromEntries(new FormData(form));
+      const button = form.querySelector("[type=submit]");
+      const { run } = this;
+      button.disabled = true;
+      try {
+        if (isPin) {
+          const saved = await this.call("/pin", { method: "POST", body: { prompt_id: p.prompt_id, suite_path: data.suite_path.trim() || "difflens.yaml", tag: data.tag, check: data.check.trim() || null } });
+          this.notify(`Pinned ${saved.prompt_id} to ${saved.suite_path}`, "good");
+        } else {
+          const saved = await this.call("/annotations", { method: "POST", body: { prompt_id: p.prompt_id, label: data.label, note: data.note.trim() } });
+          (run.annotations ||= []).push(saved);
+          this.host.onRunChange?.(run);
+        }
+        this.state.form = null;
+        this.renderDetail();
+      } catch (err) {
+        button.disabled = false;
+        form.querySelector(".form-error").textContent = err.message;
+      }
+    };
+    return h("form", { class: "inline-form", onsubmit: submit },
+      isPin ? [
+        field("Prompt file", h("input", { class: "input", name: "suite_path", value: "difflens.yaml", spellcheck: "false" }), "is-wide"),
+        choice("What to expect", "tag", p.tag, [["guard", "Must keep working"], ["target", "Should improve"], ["neutral", "No expectation"]]),
+        field("Add a check (optional)", h("input", { class: "input", name: "check", placeholder: "json, no_loop, contains:text", spellcheck: "false" }), "is-wide"),
+      ] : [
+        choice("What this change is", "label", "expected_change", [["expected_change", "Expected change"], ["regression", "Regression"], ["noise", "Noise"], ["investigate", "Needs a look"], ["other", "Other"]]),
+        field("Note", h("input", { class: "input", name: "note", placeholder: "Why this changed", autocomplete: "off" }), "is-wide"),
+      ],
+      h("button", { type: "submit", class: "btn btn-primary" }, isPin ? "Pin prompt" : "Save note"),
+      h("button", { type: "button", class: "btn", onclick: () => this.toggleForm(this.state.form) }, "Cancel"),
+      h("p", { class: "form-error is-bad", role: "alert" }));
+  }
+
+  annotationList(p) {
+    const { h } = FL;
+    const names = { expected_change: "Expected change", regression: "Regression", noise: "Noise", investigate: "Needs a look", other: "Note" };
+    const list = (this.run.annotations || []).filter((a) => a.prompt_id === p.prompt_id);
+    return list.length > 0 && h("ul", { class: "annotations" }, list.map((a) => h("li", null,
+      h("span", { class: `badge ${a.label === "regression" ? "is-bad" : ""}` }, names[a.label] || a.label), h("span", null, a.note), h("span", { class: "tag" }, a.author))));
+  }
+
+  // ---------------------------------------------------------------- selected token
+
+  setToken(pos, { reveal = false, card = false } = {}) {
+    this.tokenEls.get(this.state.pos)?.classList.remove("is-cursor");
+    this.state.pos = pos;
+    const t = this.token;
+    if (!t) return;
+    if (!this.tokenEls.has(pos)) { // inside a closed reasoning block
+      const group = FL.insights.segments(this.prompt).find((g) => g.tokens.includes(t));
+      this.openBlocks.add(`stream:${group.tokens[0].pos}`);
+      this.renderDetail();
+    }
+    const el = this.tokenEls.get(pos);
+    el.classList.add("is-cursor");
+    this.trace.select(pos);
+    this.showStep();
+    this.markMoment();
+    if (reveal) this.reveal(el, this.els.detail);
+    if (card) FL.showTip(this.tokenCard(t), el.getClientRects()[0]);
+    if (this.isXrayOpen) this.xray.follow();
+  }
+
+  /** Scroll only `pane`. `scrollIntoView` also moves the parts around it, and those must stay in place. */
+  reveal(el, pane) {
+    const [box, view] = [el.getBoundingClientRect(), pane.getBoundingClientRect()];
+    if (pane.scrollHeight <= pane.clientHeight) { // on a phone the page scrolls, and not the pane
+      if (box.top < 0 || box.bottom > innerHeight) el.scrollIntoView({ block: "center" });
+      return;
+    }
+    if (box.top >= view.top + 24 && box.bottom <= view.bottom - 24) return;
+    pane.scrollTop += box.height > view.height / 2 ? box.top - view.top - 24 : (box.top + box.bottom - view.top - view.bottom) / 2;
+  }
+
+  markMoment() {
+    for (const el of this.momentsBox?.querySelectorAll(".moment") || []) el.setAttribute("aria-current", String(this.isXrayOpen && Number(el.dataset.pos) === this.state.pos));
+  }
+
+  showStep() {
+    if (!this.stepLabel) return;
+    const list = this.tokens.filter((t) => this.isDisagreement(t));
+    const at = list.findIndex((t) => t.pos === this.state.pos);
+    this.stepLabel.textContent = at < 0 ? FL.plural(list.length, "disagreement") : `${at + 1} of ${list.length}`;
+  }
+
+  stepToken(dir) {
+    const shown = this.tokens.filter((t) => this.tokenEls.has(t.pos));
+    const at = shown.findIndex((t) => t.pos === this.state.pos);
+    const next = shown[at < 0 ? 0 : Math.min(shown.length - 1, Math.max(0, at + dir))];
+    if (next) this.setToken(next.pos, { reveal: true, card: !this.isXrayOpen });
+  }
+
+  /** Go to the next or previous disagreement, and on to other prompts past the ends. */
+  stepDisagreement(dir) {
+    const next = (p, from) => {
+      const list = (p.lockstep_tokens || []).filter((t) => this.isDisagreement(t));
+      return dir > 0 ? list.find((t) => t.pos > from) : list.reverse().find((t) => t.pos < from);
+    };
+    const here = this.prompt && next(this.prompt, this.state.pos ?? (dir > 0 ? -1 : Infinity));
+    if (here) { this.setToken(here.pos, { reveal: true, card: !this.isXrayOpen }); return; }
+    const list = this.visiblePrompts();
+    for (let i = list.findIndex((p) => p.prompt_id === this.state.promptId) + dir; i >= 0 && i < list.length; i += dir) {
+      const found = next(list[i], dir > 0 ? -1 : Infinity);
+      if (found) { this.selectPrompt(list[i].prompt_id); this.setToken(found.pos, { reveal: true, card: !this.isXrayOpen }); return; }
+    }
+    this.notify(dir > 0 ? "No more disagreements" : "No earlier disagreements");
+  }
+
+  // ---------------------------------------------------------------- X-ray panel
+
+  setXrayOpen(isOpen) {
+    if (this.isXrayOpen === isOpen) return;
+    this.isXrayOpen = isOpen;
+    this.root.classList.toggle("has-xray", isOpen);
+    this.els.xray.hidden = !isOpen;
+    this.host.onXray?.(isOpen);
+    if (!isOpen) this.markMoment();
+  }
+
+  /** Open the X-ray for a token, such as "g2.b.t0". Its odds show at once. Its layers load if they are not saved. */
+  openToken(ref) {
+    const [, promptId, side, pos] = String(ref).match(/^(.+)\.([ab])\.t(\d+)$/) || [];
+    const prompt = this.promptById(promptId);
+    if (!prompt?.lockstep_tokens?.some((t) => t.pos === Number(pos)) || (prompt.lockstep_source === "a" ? "a" : "b") !== side) return;
+    if (promptId !== this.state.promptId) this.selectPrompt(promptId);
+    this.setXrayOpen(true);
+    this.setToken(Number(pos), { reveal: true });
+    this.host.onSelect?.(promptId, ref);
+    if (!this.internalsOf(ref)) this.xray.load();
+  }
+
+  /**
+   * After the prompt changed: show its most important token. On a wide window, a prompt with saved layers opens the
+   * panel by itself. This never starts a computation.
+   */
+  autoOpenXray() {
+    const ranked = this.tokens.length ? FL.explain.rankedTokens(this.prompt, this.run) : [];
+    const ready = ranked.find((entry) => entry.isReady);
+    const entry = ready || ranked[0];
+    const canOpen = RunView.canAutoOpen && ready && matchMedia("(min-width: 1400px)").matches;
+    if (!entry || !(this.isXrayOpen || canOpen)) { this.setXrayOpen(false); return; }
+    this.setXrayOpen(true);
+    this.setToken(entry.token.pos);
+  }
+
+  /** Close the panel for the user. It does not open by itself again, also not for other runs. Returns false if it was closed. */
+  closeXray() {
+    if (!this.isXrayOpen) return false;
+    RunView.canAutoOpen = false;
+    this.xray.cancelRequest();
+    this.xray.rebranch = null;
+    const hadFocus = this.els.xray.contains(document.activeElement);
+    this.setXrayOpen(false);
+    if (hadFocus) this.stream?.focus({ preventScroll: true });
+    this.host.onSelect?.(this.state.promptId, null);
+    return true;
+  }
+
+  toggleXray() {
+    if (this.closeXray()) return;
+    const ranked = this.tokens.length ? FL.explain.rankedTokens(this.prompt, this.run) : [];
+    const t = this.token || (ranked.find((entry) => entry.isReady) || ranked[0])?.token;
+    if (t) this.openToken(this.refOf(t));
+    else this.notify("This prompt has no token scores, so there is nothing to X-ray");
+  }
+
+  // ---------------------------------------------------------------- commands and keys
+
+  /** Rows for the command palette: `{ group, text, run, note, key }`. */
+  searchCommands() {
+    if (!this.run) return [];
+    const { explain } = FL;
+    const { prompts, run_id: runId } = this.run;
+    const list = [];
+    const add = (text, run, note = "", key = "") => list.push({ group: "This run", text, run, note, key });
+    if (this.host.onExport && prompts.length) add("Export HTML", () => this.host.onExport());
+    if (this.isLiveHost && this.isRunning) add("Cancel the run", () => this.cancelRun());
+    if (this.tokens.length) add(this.isXrayOpen ? "Close X-ray" : "Open X-ray", () => this.toggleXray(), "", "i");
+    if (prompts.length > 1) {
+      add("Show all prompts", () => this.setView({ filter: "all" }));
+      add("Show prompts that broke", () => this.setView({ filter: "broke" }), "Regressions Only");
+      add("Show prompts that changed", () => this.setView({ filter: "changed" }));
+    }
+    if (this.isLiveHost && !this.isRunning && this.host.onRerunRegressions && prompts.some((p) => p.check_delta === "pass->fail")) add("Run the broken prompts again", () => this.host.onRerunRegressions(runId));
+    for (const p of prompts) list.push({ group: "Prompts", text: explain.promptTitle(p), run: () => this.selectPrompt(p.prompt_id), note: `${p.prompt_id}, ${explain.promptStatus(p).label}`, key: "" });
+    return list;
+  }
+
+  /** Until the user closes the X-ray panel. Each run has its own view, so this is shared and lasts until the window closes. */
+  static canAutoOpen = true;
+
+  static KEYS = [
+    ["j / k", "Next or previous prompt"], ["n / p", "Next or previous disagreement"], ["← / →", "Move by one token, or by one layer in a chart"],
+    ["i", "Open or close the X-ray"], ["Enter", "X-ray the selected token"], ["e", "Try another token (in the X-ray)"],
+    ["x", "Pin the prompt to a prompt file"], ["a", "Annotate the prompt"], ["Esc", "Close the open form or panel"],
+  ];
+
+  /** Handle a shortcut. The view listens on the page itself, so the host does not need to call this. */
+  handleKey(ev) {
+    if (!this.run || ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (this.root.closest("[hidden]") || document.querySelector("dialog[open]")) return;
+    const isForm = FL.isTyping(ev.target);
+    const isControl = ev.target.closest?.("button, summary, a, input");
+    const act = {
+      Escape: (this.xray.rebranch || this.state.form || this.isXrayOpen) && (() => { if (this.xray.closeRebranch()) return; if (this.state.form) this.toggleForm(this.state.form); else this.closeXray(); }),
+      j: () => this.stepPrompt(1), k: () => this.stepPrompt(-1),
+      n: () => this.stepDisagreement(1), p: () => this.stepDisagreement(-1),
+      ArrowLeft: this.tokens.length && (() => this.stepToken(-1)), ArrowRight: this.tokens.length && (() => this.stepToken(1)),
+      Enter: !isControl && this.token && (() => this.openToken(this.refOf(this.token))),
+      i: () => this.toggleXray(),
+      e: this.isXrayOpen && this.canCompute && (() => this.xray.startRebranch()),
+      x: this.isLiveHost && this.prompt && (() => this.toggleForm("pin")), a: this.isLiveHost && this.prompt && (() => this.toggleForm("annotate")),
+    }[ev.key];
+    if (!act || (isForm && ev.key !== "Escape")) return;
+    ev.preventDefault();
+    FL.hideTip();
+    act();
+  }
+};

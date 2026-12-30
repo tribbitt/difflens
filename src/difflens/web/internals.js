@@ -1,0 +1,347 @@
+"use strict";
+
+/*
+ * X-ray panel: the odds of one token, then its layers, then re-branch and technical detail.
+ *
+ * `view` is the RunView. It owns the selected token, the requests, and whether the panel is open. insights.js writes
+ * each headline from the same object that its chart draws. The odds card needs only the token, so it shows before
+ * the layers load, and also for tokens that have no saved layers.
+ */
+FL.XrayPanel = class XrayPanel {
+  constructor(el, view) {
+    this.el = el;
+    this.view = view;
+    this.lensMode = "lean";
+    this.openParts = new Set(); // the <details> that the user opened, kept when the token changes
+    this.layerAt = null; // { ref, index }: the layer under the pointer, kept when the panel draws again
+    this.rebranch = null; // { ref, forcedId, isCustom, max, status, result, error }
+    this.request = null; // AbortController of the layers request in flight
+    this.loadError = null;
+    this.snippet = null;
+  }
+
+  /** Follow the selected token. Shows saved layers, and does not start a computation. */
+  follow() {
+    this.cancelRequest();
+    this.render();
+  }
+
+  cancelRequest() {
+    this.request?.abort();
+    this.request = null;
+    this.loadError = null;
+  }
+
+  /** Close the re-branch form. Returns false if none was open. */
+  closeRebranch() {
+    if (!this.rebranch) return false;
+    this.rebranch = null;
+    this.render();
+    return true;
+  }
+
+  /** Compute the layers of the selected token. Loads both models if they are not in memory. */
+  async load() {
+    const { view } = this;
+    if (!view.canCompute || !view.token) return;
+    this.cancelRequest();
+    const request = this.request = new AbortController();
+    const ref = view.refOf(view.token);
+    this.render();
+    try {
+      view.addInternals(ref, await view.callToken(ref, "internals", { signal: request.signal }));
+    } catch (err) {
+      if (request !== this.request) return;
+      this.loadError = err.message;
+    }
+    if (request !== this.request) return;
+    this.request = null;
+    this.render();
+  }
+
+  // ---------------------------------------------------------------- panel
+
+  render() {
+    const { h, icon, tokenChip } = FL;
+    const { view } = this;
+    const t = view.token;
+    if (!t) return;
+    const ref = view.refOf(t);
+    const data = view.internalsOf(ref);
+    if (this.rebranch && this.rebranch.ref !== ref) this.rebranch = null;
+    const isSameToken = this.shownRef === ref;
+    const scroll = isSameToken ? this.el.querySelector(".xray-body")?.scrollTop || 0 : 0;
+    this.shownRef = ref;
+    const odds = FL.insights.choices(t, data, view.run, { limit: 5 });
+
+    FL.fill(this.el,
+      h("div", { class: "xray-head" },
+        h("h2", null, "X-ray"), FL.helpButton("xray"), tokenChip(t.token_text),
+        h("span", { class: "tag" }, `token ${t.pos + 1} of ${view.tokens.length}`),
+        h("div", { class: "spacer" }),
+        h("button", { type: "button", class: "btn btn-icon", "aria-label": "Close X-ray", title: "Close (Esc)", onclick: () => view.closeXray() }, icon("close"))),
+      h("div", { class: "xray-body" }, this.snippetBlock(ref), this.oddsSection(odds), this.rebranchSection(ref, odds),
+        data ? this.layerSections(data) : this.missingLayers(ref), this.technicalDetail(t, ref, data)),
+      view.isLiveHost && h("div", { class: "xray-foot" },
+        view.canCompute && h("button", { type: "button", class: "btn", title: "Force another token here, and let both models continue", onclick: () => this.startRebranch() }, icon("branch"), "Try another token", FL.kbd("e")),
+        h("button", { type: "button", class: "btn btn-quiet", title: "Copy Python code that repeats this measurement", onclick: () => this.copySnippet(ref) }, icon("copy"), "Copy Python")));
+    this.el.querySelector(".xray-body").scrollTop = scroll;
+  }
+
+  section(title, { technical, help, note, control }, ...body) {
+    const { h } = FL;
+    return h("section", { class: "xray-section" },
+      h("div", { class: "section-head" }, h("h3", { title: technical }, title), help && FL.helpButton(help), h("div", { class: "spacer" }), control),
+      typeof note === "string" ? FL.charts.guideNote(note) : note, body);
+  }
+
+  /** A closed part of the panel. It stays open for the next token once the user opens it. */
+  fold(key, cls, summary, ...body) {
+    const { h, icon } = FL;
+    return h("details", { class: cls, open: this.openParts.has(key), ontoggle: (ev) => { if (ev.target.open) this.openParts.add(key); else this.openParts.delete(key); } },
+      h("summary", null, icon("chevron", "twist"), summary), body);
+  }
+
+  oddsSection(odds) {
+    const { h, charts, icon } = FL;
+    const action = this.view.canCompute && ((row) => h("button", {
+      type: "button", class: "btn btn-icon", title: "Force this token here, and let both models continue", "aria-label": `Force the token ${FL.explain.tokenName(row.text)}`, onclick: () => this.startRebranch(row.id),
+    }, icon("branch")));
+    return this.section("What did each model want here?", { note: "odds" },
+      charts.headline(odds.headline), charts.choicesTable(odds, { action }));
+  }
+
+  missingLayers(ref) {
+    const { h, icon } = FL;
+    const { canCompute } = this.view;
+    if (this.request) {
+      return h("div", { class: "xray-state", role: "status" }, h("div", { class: "meter is-waiting" }, h("i")),
+        h("p", null, "Reading the layers of both models."), h("p", { class: "hint" }, "The first token loads both models, which can take a minute. Later tokens are quick."));
+    }
+    const error = this.loadError || this.view.prompt.internals_errors?.[ref];
+    return h("div", { class: "xray-state" },
+      error && h("p", { class: "notice is-bad" }, icon("alert"), error),
+      !canCompute ? h("p", null, "The layers of this token were not saved in this run.") : [
+        h("p", null, "See what happened inside both models at this token."),
+        h("button", { type: "button", class: "btn btn-primary", onclick: () => this.load() }, icon("layers"), error ? "Try again" : "Compute layers"),
+        h("p", { class: "hint" }, "Loads both models the first time. This can take a minute."),
+      ],
+      this.savedTokens(ref));
+  }
+
+  /** The other tokens of this prompt that open at once. */
+  savedTokens(ref) {
+    const { h, icon } = FL;
+    const saved = FL.explain.rankedTokens(this.view.prompt, this.view.run).filter((entry) => entry.isReady && entry.ref !== ref).slice(0, 4);
+    return saved.length > 0 && h("div", { class: "saved-tokens" }, h("span", { class: "hint" }, "Layers are saved for:"),
+      saved.map(({ token, ref: other }) => h("button", { type: "button", class: "btn", onclick: () => this.view.openToken(other) }, icon("layers"), FL.tokenChip(token.token_text), `token ${token.pos + 1}`)));
+  }
+
+  // ---------------------------------------------------------------- layers
+
+  layerSections(d) {
+    const { charts, insights } = FL;
+    const { run } = this.view;
+    const lens = insights.leans(d, run);
+    const last = this.layerAt?.ref === d.token_ref ? this.layerAt.index : null;
+    const scope = charts.layerScope(last ?? (lens.split >= 0 ? lens.split : lens.widest));
+    scope.subscribe((index) => { this.layerAt = { ref: d.token_ref, index }; });
+    return [
+      this.lensSection(lens, scope),
+      this.pushSection(d, insights.pushes(d, run), scope),
+      this.driftSection(insights.drift(d, run), scope),
+      FL.h("p", { class: "caveat" }, insights.summarizeInternals(d, run).caveat),
+    ];
+  }
+
+  readout(scope, points, cells) {
+    const { h } = FL;
+    const out = h("div", { class: "readout", "aria-live": "polite" });
+    scope.subscribe((i) => {
+      const p = points[Math.min(i, points.length - 1)];
+      FL.fill(out, h("b", { class: "readout-layer" }, `L${p.layer}`), cells(p));
+    });
+    return out;
+  }
+
+  /**
+   * The chart of a view, or the reason why there is none. A chart of layers that do not line up can mislead, so it
+   * stays closed until the user asks for it.
+   */
+  chartOrReason(key, view, count, draw) {
+    const { h, icon } = FL;
+    if (view.comparable) return draw();
+    const reason = view.reason && this.fold(`${key}-reason`, "fold", "Technical reason", h("p", { class: "hint mono" }, view.reason));
+    const anyway = !view.reason && count > 0 && this.fold(`${key}-chart`, "fold", "Show the chart anyway", draw());
+    return [h("p", { class: "notice is-info" }, icon("info"), h("span", null, FL.charts.parts(view.headline))), reason, anyway];
+  }
+
+  lensSection(view, scope) {
+    const { h, charts, pct, signed, tokenChip, controls } = FL;
+    const isDelta = this.lensMode === "delta";
+    const leaning = (key, value) => h("span", { class: "readout-side" }, charts.side(key), tokenChip(value >= 0.5 ? view.tokenB : view.tokenA), h("b", null, pct(Math.max(value, 1 - value))));
+    const draw = () => [
+      isDelta ? charts.deltaChart(view, { scope }) : charts.leanChart(view, { scope }),
+      this.readout(scope, view.points, (p) => (isDelta ? [h("span", null, "Difference ", h("b", null, `${signed(p.delta)} logits`))] : [leaning("a", p.leanA), leaning("b", p.leanB)])),
+    ];
+    return this.section(view.kind === "same" ? "How did each layer lean?" : "Where did the answer change?", {
+      technical: "Logit lens, and Delta Logit Lens", help: "layers", note: view.comparable && (isDelta ? h("p", { class: "guide-note" }, "The gap between the two lines of the Lean view, in logits. A gap of 1 makes a token about 2.7 times as likely.") : "layers"),
+      control: view.comparable && controls.segmented("Layer view", [["lean", "Lean", "How each model splits 100% between the two tokens"], ["delta", "Δ logit", "Difference (Δ logit): the gap between the two lines"]], this.lensMode, (mode) => { this.lensMode = mode; this.render(); }),
+    }, view.comparable && charts.headline(view.headline), this.chartOrReason("lens", view, view.points.length, draw));
+  }
+
+  pushSection(d, view, scope) {
+    const { h, charts, signed } = FL;
+    const legend = [...view.kinds.map((kind) => [kind.key, kind.label]), view.hasMlp && ["mlp", "MLP"]].filter(Boolean);
+    const draw = () => [
+      charts.pushChart(view, { scope, tokenA: d.token_a_text, tokenB: d.token_b_text }),
+      h("div", { class: "legend" }, legend.map(([key, text]) => h("span", { class: "legend-item" }, h("i", { class: `swatch is-${key}` }), text))),
+      this.readout(scope, view.layers, (l) => [
+        h("span", null, `${l.kind.label} `, h("b", null, signed(l.mixer))), view.hasMlp && h("span", null, "MLP ", h("b", null, signed(l.mlp))),
+        view.hasMlp && h("span", null, "Total ", h("b", null, signed(l.total)))]),
+    ];
+    return this.section("Which layers pushed the answer?", { technical: "Block-Level Attention vs MLP DLA (direct logit attribution), in logits", help: "blocks", note: view.comparable && "blocks" },
+      view.comparable && charts.headline(view.headline), this.chartOrReason("push", view, view.layers.length, draw));
+  }
+
+  /** The headline is always in sight, so most readers do not need to open the chart. */
+  driftSection(view, scope) {
+    const { h, charts, num, pct } = FL;
+    return this.section("How far apart are the hidden states?", { technical: "Residual Stream Shift", help: "state", note: view.comparable && "state" },
+      charts.headline(view.headline),
+      view.comparable && this.fold("drift", "fold", "Show distance by layer",
+        charts.driftChart(view, { scope }),
+        this.readout(scope, view.points, (p) => [
+          h("span", null, "Distance ", h("b", null, p.distance === null ? "–" : pct(p.distance))),
+          h("span", null, "L2 ", h("b", null, num(p.source.l2_delta))), h("span", null, "Cosine ", h("b", null, num(p.cosine, 4)))]),
+        h("p", { class: "hint" }, "Distance is the L2 distance as a share of the size of A's hidden state. Cosine is 1 when both point the same way.")));
+  }
+
+  // ---------------------------------------------------------------- technical detail
+
+  technicalDetail(t, ref, d) {
+    const { h, kl, pct } = FL;
+    const { run } = this.view;
+    const shape = d && FL.insights.leans(d, run).shape;
+    const pair = (a, b) => `A ${a ?? "unknown"}, B ${b ?? "unknown"}`;
+    const rows = [
+      ["Token", `${ref}, ID ${t.token_id}`],
+      ["KL(A‖B)", `${kl(FL.insights.tokenKl(t))} (${this.view.levelOf(t).label.toLowerCase()}). Noise floor ${kl(run.noise_floor_kl)}.`],
+      ["Margin in A", `${pct(t.margin_a)} between its first and second choice`],
+      t.is_rank1_flip && ["Rank", `A's first choice is ${t.rank_of_a_top1_in_b ?? "–"} in B. B's is ${t.rank_of_b_top1_in_a ?? "–"} in A.`],
+      shape && ["Layers", pair(shape.layersA, shape.layersB)],
+      shape && ["Hidden size", pair(shape.hiddenA, shape.hiddenB)],
+      FL.isNum(d?.dla_residual_rel_error) && ["Block split error", pct(d.dla_residual_rel_error)],
+      d && ["Evidence", `evidence_type: ${d.evidence_type}`],
+      run.verdict && ["Engine verdict", FL.arrows(run.verdict)],
+    ].filter(Boolean);
+    return this.fold("technical", "xray-section fold-section", h("h3", null, "Technical detail"),
+      h("dl", { class: "facts" }, rows.map(([name, value]) => [h("dt", null, name), h("dd", null, value)])),
+      d && this.rawTable(d));
+  }
+
+  /** The numbers behind the three charts, one row per layer. */
+  rawTable(d) {
+    const { h, num, signed, insights } = FL;
+    const { run } = this.view;
+    const byLayer = new Map();
+    const add = (points, key) => points.forEach((p) => byLayer.set(p.layer, { ...byLayer.get(p.layer), layer: p.layer, [key]: p }));
+    const [lens, push, drift] = [insights.leans(d, run), insights.pushes(d, run), insights.drift(d, run)];
+    add(lens.points, "lens");
+    add(push.layers, "push");
+    add(drift.points, "drift");
+    if (!byLayer.size) return null;
+    const head = ["Layer", "Δ logit", push.hasMlp ? push.kinds.map((k) => k.label).join(" / ") : "Block", push.hasMlp && "MLP", "L2", "Cosine"].filter(Boolean);
+    const cells = ({ layer, lens: a, push: b, drift: c }) => [`L${layer}`, signed(a?.delta), signed(b?.mixer), push.hasMlp && signed(b?.mlp), drift.shape.hiddenDiffers ? "–" : num(c?.source.l2_delta), num(c?.cosine, 4)].filter(Boolean);
+    const row = (tag, list) => h("tr", null, list.map((text, i) => h(tag, { class: i ? "n" : null }, text)));
+    return h("div", { class: "raw-table", tabindex: 0, role: "group", "aria-label": "Numbers by layer" },
+      h("table", null, h("thead", null, row("th", head)), h("tbody", null, [...byLayer.values()].sort((a, b) => a.layer - b.layer).map((p) => row("td", cells(p))))));
+  }
+
+  // ---------------------------------------------------------------- snippet
+
+  async copySnippet(ref) {
+    const { view } = this;
+    try {
+      const { snippet } = await view.callToken(ref, "snippet");
+      if (await FL.copyText(snippet)) view.notify("Copied the Python code", "good");
+      else { this.snippet = { ref, text: snippet }; this.render(); }
+    } catch (err) {
+      view.notify(err.message, "bad");
+    }
+  }
+
+  /** Only when the browser blocks the clipboard, such as on a plain HTTP address. */
+  snippetBlock(ref) {
+    const { h } = FL;
+    return this.snippet?.ref === ref && h("section", { class: "xray-section" },
+      h("p", { class: "hint" }, "The browser blocked the clipboard. Copy the code from here."), h("pre", { class: "text-block", tabindex: 0 }, this.snippet.text));
+  }
+
+  // ---------------------------------------------------------------- edit and re-branch
+
+  /** Open the form for one token, or for the most likely token that was not written. */
+  startRebranch(tokenId) {
+    const { view } = this;
+    if (!view.canCompute || !view.token) return;
+    const ref = view.refOf(view.token);
+    const { rows } = FL.insights.choices(view.token, view.internalsOf(ref), view.run);
+    const forcedId = tokenId ?? (rows.find((r) => !r.isWritten) || rows[0])?.id ?? view.token.token_id;
+    this.rebranch = { ref, forcedId, isCustom: !rows.some((r) => r.id === forcedId), max: this.rebranch?.max || 64, status: "edit" };
+    this.render();
+    const form = this.el.querySelector(".branch-form");
+    if (form) view.reveal(form, this.el.querySelector(".xray-body"));
+    form?.querySelector("[type=submit]").focus({ preventScroll: true });
+  }
+
+  async runRebranch(ev) {
+    ev.preventDefault();
+    const job = this.rebranch;
+    const data = new FormData(ev.currentTarget);
+    job.max = Number(data.get("max"));
+    if (job.isCustom) job.forcedId = Number(data.get("token"));
+    job.status = "running";
+    job.error = job.result = null;
+    this.render();
+    try {
+      job.result = await this.view.callToken(job.ref, "rebranch", { method: "POST", body: { forced_token_id: job.forcedId, max_new_tokens: job.max } });
+    } catch (err) {
+      job.error = err.message;
+    }
+    job.status = "edit";
+    if (this.rebranch === job) this.render();
+  }
+
+  rebranchSection(ref, odds) {
+    const { h, icon, plural, controls } = FL;
+    const job = this.rebranch;
+    if (!job || job.ref !== ref) return null;
+    const isRunning = job.status === "running";
+    const options = [...odds.rows.map((r) => [String(r.id), FL.explain.tokenName(r.text), r.isWritten ? "written" : undefined]), ["custom", "Another token ID"]];
+    const pick = controls.select({
+      label: "Token to force", options, value: job.isCustom ? "custom" : String(job.forcedId),
+      onChange: (value) => {
+        job.max = Number(this.el.querySelector(".branch-form [name=max]").value) || job.max;
+        job.isCustom = value === "custom";
+        if (!job.isCustom) job.forcedId = Number(value);
+        this.render();
+      },
+    });
+    pick.disabled = isRunning;
+    const ends = { eos: "stopped by itself", max_tokens: "hit the token limit", loop: "got stuck in a loop" };
+    const branch = (key) => h("div", { class: "branch-out" },
+      h("div", { class: "branch-head" }, FL.charts.side(key), h("b", null, `Model ${key.toUpperCase()}`), h("span", { class: "tag" }, [plural(job.result[`tokens_generated_${key}`], "token"), ends[job.result[`stop_reason_${key}`]]].filter(Boolean).join(", "))),
+      h("pre", { class: "text-block" }, h("mark", null, job.result.forced_token_text), job.result[`continuation_${key}`]));
+    return h("section", { class: "xray-section branch" },
+      h("div", { class: "section-head" }, h("h3", null, "What if we force another token here?"), h("div", { class: "spacer" }),
+        h("button", { type: "button", class: "btn btn-icon", "aria-label": "Close this form", title: "Close (Esc)", onclick: () => this.closeRebranch() }, icon("close"))),
+      h("form", { class: "branch-form", onsubmit: (ev) => this.runRebranch(ev) },
+        h("div", { class: "field" }, h("span", { class: "field-label" }, "Token to force"), pick),
+        job.isCustom && h("label", { class: "field" }, h("span", { class: "field-label" }, "Token ID"), h("input", { class: "input", name: "token", type: "number", min: 0, required: true, value: job.forcedId, disabled: isRunning })),
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "Most tokens to write"), h("input", { class: "input", name: "max", type: "number", min: 1, max: 4096, required: true, value: job.max, disabled: isRunning })),
+        h("button", { type: "submit", class: "btn btn-primary", disabled: isRunning }, isRunning ? "Writing" : "Continue from here")),
+      isRunning && h("div", { class: "meter is-waiting" }, h("i")),
+      job.error && h("p", { class: "notice is-bad" }, icon("alert"), job.error),
+      job.result && [branch("a"), branch("b")]);
+  }
+};
