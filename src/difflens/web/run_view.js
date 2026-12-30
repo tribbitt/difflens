@@ -456,6 +456,8 @@ FL.RunView = class RunView {
       Object.assign(this.state, { promptId: id, pos: null, form: null });
       this.openBlocks.clear();
       this.isPromptOpen = false;
+      this.removedNote = null;
+      this.editing = null;
       this.els.detail.scrollTop = 0;
       this.renderDetail();
       RunView.fadeIn(this.els.detail);
@@ -852,11 +854,14 @@ FL.RunView = class RunView {
   // ---------------------------------------------------------------- pin and annotate
 
   /** Open or close a form. `opener` is its button; a shortcut leaves it out, and the focus then goes back to where it was. */
-  toggleForm(kind, opener = null) {
-    const isOpening = this.state.form !== kind;
+  toggleForm(kind, opener = null, { note = null } = {}) {
+    const isOpening = this.state.form !== kind || (note && note !== this.editing);
+    this.editing = isOpening ? note : null; // the note that the Annotate form changes, or null for a new one
     // The detail draws again, so find the button, or the token text, by a selector.
     const from = opener || document.activeElement;
-    if (isOpening) this.formReturn = RunView.focusTarget(from, this.els.detail, opener ? `[data-form="${kind}"]` : from?.classList?.contains("stream") ? ".stream" : null);
+    const selector = opener?.dataset.noteEdit ? `[data-note-edit="${CSS.escape(opener.dataset.noteEdit)}"]` : opener ? `[data-form="${kind}"]`
+      : from?.classList?.contains("stream") ? ".stream" : null;
+    if (isOpening) this.formReturn = RunView.focusTarget(from, this.els.detail, selector);
     this.state.form = isOpening ? kind : null;
     this.renderDetail();
     if (isOpening) this.els.detail.querySelector(".inline-form :is(input:not([type=hidden]), textarea)")?.focus();
@@ -880,11 +885,17 @@ FL.RunView = class RunView {
         if (isPin) {
           const saved = await this.call("/pin", { method: "POST", body: { prompt_id: p.prompt_id, suite_path: data.suite_path.trim() || "difflens.yaml", tag: data.tag, check: data.check.trim() || null } });
           this.notify(`Pinned ${saved.prompt_id} to ${saved.suite_path}`, "good");
+        } else if (this.editing) {
+          const { id } = this.editing;
+          const saved = await this.call(`/annotations/${encodeURIComponent(id)}`, { method: "PUT", body: { label: data.label, note: data.note.trim() } });
+          run.annotations = (run.annotations || []).map((a) => (a.id === id ? saved : a));
+          this.host.onRunChange?.(run);
         } else {
           const saved = await this.call("/annotations", { method: "POST", body: { prompt_id: p.prompt_id, label: data.label, note: data.note.trim() } });
           (run.annotations ||= []).push(saved);
           this.host.onRunChange?.(run);
         }
+        this.editing = null;
         this.state.form = null;
         this.renderDetail();
         RunView.returnFocus(this.formReturn);
@@ -903,10 +914,10 @@ FL.RunView = class RunView {
         }), "is-wide"),
         h("div", { class: "check-preview", "aria-live": "polite" }),
       ] : [
-        choice("What this change is", "label", "expected_change", [["expected_change", "Expected change"], ["regression", "Regression"], ["noise", "Noise"], ["investigate", "Needs a look"], ["other", "Other"]]),
+        choice("What this change is", "label", this.editing?.label || "expected_change", [["expected_change", "Expected change"], ["regression", "Regression"], ["noise", "Noise"], ["investigate", "Needs a look"], ["other", "Other"]]),
         // A small text area, so line breaks stay. ⌘ or Ctrl with Return saves.
         field("Note", h("textarea", {
-          class: "input note-input", name: "note", rows: 2, placeholder: "Why this changed",
+          class: "input note-input", name: "note", rows: 2, placeholder: "Why this changed", value: this.editing?.note,
           onkeydown: (ev) => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); ev.target.form.requestSubmit(); } },
         }), "is-wide"),
       ],
@@ -929,12 +940,55 @@ FL.RunView = class RunView {
             : [`Saves as: ${read.asks}`])));
   }
 
+  /** The notes of a prompt. A live run can change each one in the Annotate form, or remove it with a way back. */
   annotationList(p) {
-    const { h } = FL;
+    const { h, icon } = FL;
     const names = { expected_change: "Expected change", regression: "Regression", noise: "Noise", investigate: "Needs a look", other: "Note" };
     const list = (this.run.annotations || []).filter((a) => a.prompt_id === p.prompt_id);
-    return list.length > 0 && h("ul", { class: "annotations" }, list.map((a) => h("li", null,
-      h("span", { class: `badge ${a.label === "regression" ? "is-bad" : ""}` }, names[a.label] || a.label), h("span", null, a.note), h("span", { class: "tag" }, a.author))));
+    const removed = this.removedNote?.prompt_id === p.prompt_id && this.removedNote;
+    const actions = (a) => this.isLiveHost && h("span", { class: "note-actions" },
+      h("button", { type: "button", class: "btn btn-icon", "data-note-edit": a.id, title: "Edit note", "aria-label": "Edit note", onclick: (ev) => this.toggleForm("annotate", ev.currentTarget, { note: a }) }, icon("note")),
+      h("button", { type: "button", class: "btn btn-icon", title: "Remove note", "aria-label": "Remove note", onclick: () => this.removeNote(a) }, icon("trash")));
+    return (list.length > 0 || removed) && h("ul", { class: "annotations" },
+      list.map((a) => h("li", null,
+        h("span", { class: `badge ${a.label === "regression" ? "is-bad" : ""}` }, names[a.label] || a.label), h("span", { class: "note-text" }, a.note), h("span", { class: "tag" }, a.author), actions(a))),
+      removed && h("li", { class: "is-removed" }, h("span", { class: "muted" }, "Note removed."),
+        h("button", { type: "button", class: "link note-undo", onclick: () => this.restoreNote() }, "Undo")));
+  }
+
+  /** Remove a note at once. The list keeps a line with Undo until another prompt opens. */
+  async removeNote(note) {
+    const { run } = this;
+    try {
+      await this.call(`/annotations/${encodeURIComponent(note.id)}`, { method: "DELETE" });
+    } catch (err) {
+      // A 404 means that it is gone already. The API of the app does not give the status yet, so read the text too.
+      if (err.status !== 404 && !/not found/i.test(err.message)) { this.notify(err.message, "bad"); return; }
+    }
+    run.annotations = (run.annotations || []).filter((a) => a.id !== note.id);
+    this.removedNote = note;
+    this.host.onRunChange?.(run);
+    if (this.run !== run) return;
+    this.renderDetail();
+    this.els.detail.querySelector(".note-undo")?.focus({ preventScroll: true });
+  }
+
+  /** Undo: add the removed note again, with its label, text and author. It gets a new ID. */
+  async restoreNote() {
+    const note = this.removedNote;
+    const { run } = this;
+    if (!note) return;
+    try {
+      const saved = await this.call("/annotations", { method: "POST", body: { prompt_id: note.prompt_id, label: note.label, note: note.note, author: note.author } });
+      (run.annotations ||= []).push(saved);
+      this.removedNote = null;
+      this.host.onRunChange?.(run);
+      if (this.run !== run) return;
+      this.renderDetail();
+      this.els.detail.querySelector(`[data-note-edit="${CSS.escape(saved.id)}"]`)?.focus({ preventScroll: true });
+    } catch (err) {
+      this.notify(err.message, "bad");
+    }
   }
 
   // ---------------------------------------------------------------- selected token
