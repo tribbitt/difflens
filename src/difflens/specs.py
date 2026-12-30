@@ -1,0 +1,270 @@
+"""Model reference parsing, checkpoint content fingerprinting, and host validation."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from difflens.schemas import ModelRef
+
+_SSH_URL_RE = re.compile(r"^ssh://([^/]+)/(.+)$")
+# [user@]host:path (avoid Windows drive letters or URLs with ://)
+_HOST_PATH_RE = re.compile(r"^((?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*):(.+)$")
+_HF_HUB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+_VALID_SSH_HOST_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def validate_ssh_host(host: str) -> str:
+    """Reject empty or option-injecting SSH host names (e.g. starting with '-')."""
+    h = host.strip()
+    if not h or h.startswith("-") or not _VALID_SSH_HOST_RE.match(h):
+        raise ValueError(f"Invalid SSH host '{host}': must not start with '-' or contain whitespace/shell metacharacters.")
+    return h
+
+
+def parse_model_ref(raw: str, base_model: str | None = None) -> ModelRef:
+    """Parse local path, SSH path (`h100:runs/ckpt` or `ssh://h100/runs/ckpt`), or HF Hub ID."""
+    s = raw.strip()
+    revision: str | None = None
+
+    # Optional @revision syntax for HF Hub IDs (not paths containing @)
+    if not s.startswith(("ssh://", "/", "./", "../", "~")) and "@" in s and ":" not in s:
+        repo_part, rev_part = s.rsplit("@", 1)
+        if _HF_HUB_RE.match(repo_part):
+            s = repo_part
+            revision = rev_part
+
+    m_url = _SSH_URL_RE.match(s)
+    if m_url:
+        host, rpath = validate_ssh_host(m_url.group(1)), m_url.group(2)
+        return ModelRef(raw=raw, kind="ssh", host=host, path=rpath, base_model=base_model, revision=revision)
+
+    # Local filesystem path check BEFORE host:path so existing local dirs win
+    expanded = os.path.expanduser(s)
+    if s.startswith(("/", "./", "../", "~")) or Path(expanded).exists():
+        p = Path(expanded).resolve()
+        is_lora = (p / "adapter_config.json").exists()
+        detected_base = base_model
+        if is_lora and not detected_base:
+            try:
+                cfg = json.loads((p / "adapter_config.json").read_text(encoding="utf-8"))
+                detected_base = cfg.get("base_model_name_or_path")
+            except Exception:
+                pass
+        return ModelRef(
+            raw=raw,
+            kind="local",
+            host=None,
+            path=str(p),
+            base_model=detected_base,
+            is_lora=is_lora,
+            revision=revision,
+        )
+
+    m_hp = _HOST_PATH_RE.match(s)
+    if m_hp and len(m_hp.group(1)) > 1:
+        host, rpath = validate_ssh_host(m_hp.group(1)), m_hp.group(2)
+        return ModelRef(raw=raw, kind="ssh", host=host, path=rpath, base_model=base_model, revision=revision)
+
+    if _HF_HUB_RE.match(s):
+        return ModelRef(raw=raw, kind="hf_hub", host=None, path=s, base_model=base_model, revision=revision)
+
+    # Fallback: treat as local path (even if missing, so preflight reports a clear error)
+    return ModelRef(
+        raw=raw,
+        kind="local",
+        host=None,
+        path=str(Path(expanded)),
+        base_model=base_model,
+        revision=revision,
+    )
+
+
+def validate_same_host(ref_a: ModelRef, ref_b: ModelRef) -> tuple[bool, str | None, str | None]:
+    """Check whether A and B can execute on a single host without silent cross-host transfer.
+
+    Returns (ok, execution_host, error_message).
+    HF Hub IDs can be resolved on whichever host the other model lives on.
+    """
+    hosts = set()
+    if ref_a.kind == "ssh":
+        hosts.add(ref_a.host)
+    elif ref_a.kind == "local":
+        hosts.add("__local__")
+
+    if ref_b.kind == "ssh":
+        hosts.add(ref_b.host)
+    elif ref_b.kind == "local":
+        hosts.add("__local__")
+
+    if len(hosts) == 0:
+        return True, None, None  # Both HF Hub -> run locally
+    if len(hosts) == 1:
+        h = next(iter(hosts))
+        return True, None if h == "__local__" else h, None
+
+    return (
+        False,
+        None,
+        f"Cross-host diff refused: Model A is on '{ref_a.host or ref_a.kind}' while Model B is on "
+        f"'{ref_b.host or ref_b.kind}'. DiffLens never silently transfers multi-GB weights over SSH. "
+        f"Place both checkpoints on the same host (or pass a Hub ID for the base model).",
+    )
+
+
+def fingerprint_local_checkpoint(
+    path: Path,
+    *,
+    base_model: str | None = None,
+    _seen: set[Path] | None = None,
+) -> str:
+    """Compute a fast, deterministic content fingerprint for a local checkpoint directory.
+
+    Hashes config/tokenizer/adapter JSONs plus safetensors headers & file sizes (never mutable dir names).
+    For LoRA adapters whose base model is a local directory, folds the base model's fingerprint as well.
+    """
+    h = hashlib.sha256()
+    if not path.exists():
+        h.update(f"missing:{path}".encode())
+        return h.hexdigest()[:16]
+
+    resolved = path.resolve()
+    seen = set(_seen or set())
+    seen.add(resolved)
+
+    if path.is_file():
+        st = path.stat()
+        h.update(f"file:{path.name}:{st.st_size}:{int(st.st_mtime)}".encode())
+        return h.hexdigest()[:16]
+
+    key_files = [
+        "config.json",
+        "adapter_config.json",
+        "tokenizer_config.json",
+        "tokenizer.json",
+        "chat_template.jinja",
+        "tokenizer.model",
+        "spiece.model",
+        "vocab.json",
+        "merges.txt",
+        "generation_config.json",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "model.safetensors.index.json",
+        "pytorch_model.bin.index.json",
+    ]
+    for name in key_files:
+        fp = path / name
+        if fp.is_file():
+            h.update(name.encode())
+            st = fp.stat()
+            h.update(f":{st.st_size}:{st.st_mtime_ns}:".encode())
+            h.update(fp.read_bytes())
+
+    # Hash safetensors headers, mtime/size, and full-file / per-tensor stride samples so
+    # modifying weights anywhere in the file invalidates the fingerprint.
+    weight_files = sorted(
+        p for p in path.iterdir()
+        if p.is_file() and p.suffix in {".safetensors", ".bin", ".pt"}
+    )
+    for wf in weight_files:
+        st = wf.stat()
+        h.update(f"{wf.name}:{st.st_size}:{st.st_mtime_ns}:".encode())
+        try:
+            with wf.open("rb") as f:
+                if st.st_size <= 4 * 1024 * 1024:
+                    # Small files (e.g. LoRA adapters, tiny test models): hash completely
+                    h.update(f.read())
+                elif wf.suffix == ".safetensors" and st.st_size >= 8:
+                    hdr_len = int.from_bytes(f.read(8), "little")
+                    data_start = 8
+                    header_dict: dict[str, Any] = {}
+                    if 0 < hdr_len <= min(st.st_size - 8, 16 * 1024 * 1024):
+                        hdr_bytes = f.read(hdr_len)
+                        h.update(hdr_bytes)
+                        data_start = 8 + hdr_len
+                        try:
+                            header_dict = json.loads(hdr_bytes.decode("utf-8"))
+                        except Exception:
+                            header_dict = {}
+                    # Sample start, middle, and end of every tensor in the safetensors header
+                    sampled_any = False
+                    for tname in sorted(header_dict.keys()):
+                        if tname == "__metadata__":
+                            continue
+                        meta = header_dict.get(tname)
+                        if not isinstance(meta, dict):
+                            continue
+                        offsets = meta.get("data_offsets")
+                        if not (isinstance(offsets, list) and len(offsets) == 2):
+                            continue
+                        t_start = data_start + int(offsets[0])
+                        t_end = data_start + int(offsets[1])
+                        if t_start < data_start or t_end > st.st_size or t_end <= t_start:
+                            continue
+                        sampled_any = True
+                        t_len = t_end - t_start
+                        for pos in (t_start, t_start + t_len // 2, max(t_start, t_end - 256)):
+                            f.seek(pos)
+                            h.update(f.read(min(256, t_end - pos)))
+                    if not sampled_any:
+                        # Fallback stride sampling across file
+                        for frac in range(16):
+                            off = int((st.st_size - 4096) * frac / 15) if st.st_size > 4096 else 0
+                            f.seek(off)
+                            h.update(f.read(4096))
+                else:
+                    # Large .bin/.pt: stride sample 16 evenly spaced 4KB windows across the file
+                    for frac in range(16):
+                        off = int((st.st_size - 4096) * frac / 15) if st.st_size > 4096 else 0
+                        f.seek(off)
+                        h.update(f.read(4096))
+        except OSError:
+            pass
+
+    # For LoRA adapters, fold in the base checkpoint fingerprint when local so changing base weights
+    # invalidates cached runs.
+    adapter_cfg_path = path / "adapter_config.json"
+    if adapter_cfg_path.is_file():
+        effective_base = base_model
+        if not effective_base:
+            try:
+                adapter_cfg = json.loads(adapter_cfg_path.read_text(encoding="utf-8"))
+                effective_base = adapter_cfg.get("base_model_name_or_path")
+            except Exception:
+                effective_base = None
+        if effective_base:
+            h.update(f"base_ref:{effective_base}:".encode())
+            bp = Path(os.path.expanduser(str(effective_base)))
+            if bp.exists():
+                bp_res = bp.resolve()
+                if bp_res not in seen:
+                    h.update(f"base_fp:{fingerprint_local_checkpoint(bp_res, _seen=seen)}:".encode())
+
+    return h.hexdigest()[:16]
+
+
+def compute_run_fingerprint(
+    fp_a: str,
+    fp_b: str,
+    prompts_payload: list[dict[str, Any]],
+    sampling: dict[str, Any],
+    dtype: str,
+    extra: dict[str, Any] | None = None,
+) -> str:
+    """Compute canonical run fingerprint for caching & idempotency."""
+    blob = {
+        "schema": "1.0",
+        "fp_a": fp_a,
+        "fp_b": fp_b,
+        "prompts": prompts_payload,
+        "sampling": sampling,
+        "dtype": dtype,
+        "extra": extra or {},
+    }
+    raw = json.dumps(blob, sort_keys=True, ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]

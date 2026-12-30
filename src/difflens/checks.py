@@ -1,0 +1,443 @@
+"""Prompt checks, reasoning/tool segmentation, loop detection, triage ranking, and verdict generation."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from difflens.schemas import (
+    CheckOutcome,
+    CheckSpec,
+    CoverageSummary,
+    DiffLensConfig,
+    PromptDiffResult,
+    PromptItem,
+    SegmentSpan,
+)
+
+_THINK_RE = re.compile(r"<think>(.*?)(?:</think>|$)", re.DOTALL | re.IGNORECASE)
+_CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
+_TOOL_RE = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.DOTALL | re.IGNORECASE)
+
+
+def detect_loop(text: str, min_phrase_chars: int = 24, min_repeats: int = 4) -> bool:
+    """Detect degenerate repetitive generation loops (e.g., repeated lines/phrases at the tail)."""
+    if len(text) < min_phrase_chars * min_repeats:
+        return False
+
+    # Check tail window for exact repeated substring
+    tail = text[-min(len(text), 1200):]
+    n = len(tail)
+    for period in range(min_phrase_chars, min(220, n // min_repeats) + 1):
+        unit = tail[n - period:]
+        if not unit.strip():
+            continue
+        repeats = 1
+        pos = n - 2 * period
+        while pos >= 0 and tail[pos : pos + period] == unit:
+            repeats += 1
+            pos -= period
+        if repeats >= min_repeats:
+            return True
+
+    # Also check repeated non-empty lines at the tail
+    lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    if len(lines) >= 6:
+        last = lines[-1]
+        if len(last) >= 8 and sum(1 for ln in lines[-6:] if ln == last) >= 5:
+            return True
+
+    return False
+
+
+def segment_completion(text: str) -> list[SegmentSpan]:
+    """Segment completion into `<think>`, `<tool_call>`, and `answer` spans.
+
+    Also handles DeepSeek-R1 style completions where `<think>` is in the prompt
+    template so the completion begins with reasoning text followed by `</think>`.
+    """
+    if not text:
+        return []
+
+    tagged: list[tuple[int, int, str]] = []
+    think_matches = list(_THINK_RE.finditer(text))
+    if think_matches:
+        for m in think_matches:
+            tagged.append((m.start(), m.end(), "think"))
+    else:
+        # Handle R1-style leading `</think>` with no opening `<think>` in completion
+        m_close = _CLOSE_THINK_RE.search(text)
+        if m_close:
+            tagged.append((0, m_close.end(), "think"))
+
+    for m in _TOOL_RE.finditer(text):
+        tagged.append((m.start(), m.end(), "tool"))
+
+    if not tagged:
+        return [SegmentSpan(kind="answer", text=text, start_char=0, end_char=len(text))]
+
+    tagged.sort(key=lambda x: x[0])
+    spans: list[SegmentSpan] = []
+    cursor = 0
+    for start, end, kind in tagged:
+        if start < cursor:
+            continue
+        if start > cursor:
+            mid = text[cursor:start]
+            if mid:
+                spans.append(SegmentSpan(kind="answer", text=mid, start_char=cursor, end_char=start))
+        spans.append(SegmentSpan(kind=kind, text=text[start:end], start_char=start, end_char=end))  # type: ignore[arg-type]
+        cursor = end
+
+    if cursor < len(text):
+        rest = text[cursor:]
+        if rest:
+            spans.append(SegmentSpan(kind="answer", text=rest, start_char=cursor, end_char=len(text)))
+    return spans
+
+
+def extract_answer_text(text: str) -> str:
+    """Return text excluding `<think>...</think>` blocks for answer-focused checks.
+
+    If the output consists solely of thinking (e.g. truncated mid-`<think>` with no
+    answer after `</think>`), returns an empty string so answer checks do not falsely pass.
+    """
+    spans = segment_completion(text)
+    if not spans:
+        return ""
+    has_think = any(s.kind == "think" for s in spans)
+    answer_parts = [s.text for s in spans if s.kind != "think"]
+    joined = "".join(answer_parts).strip()
+    if has_think:
+        return joined
+    return joined if joined else text.strip()
+
+
+def _try_parse_json(text: str) -> tuple[bool, str]:
+    candidate = extract_answer_text(text).strip()
+    # Strip markdown fenced json block if present
+    if candidate.startswith("```"):
+        lines = candidate.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            candidate = "\n".join(lines[1:-1]).strip()
+    try:
+        json.loads(candidate)
+        return True, "valid JSON"
+    except Exception as exc:
+        return False, f"invalid JSON: {exc}"
+
+
+def evaluate_check(spec: CheckSpec, text: str, stop_reason: str = "unknown") -> CheckOutcome:
+    """Evaluate a single declarative check on a model output."""
+    name = spec.name or spec.type
+    answer = extract_answer_text(text)
+
+    if spec.type == "json":
+        ok, detail = _try_parse_json(text)
+        return CheckOutcome(name=name, passed=ok, detail=detail)
+
+    if spec.type == "regex":
+        flags = 0 if spec.case_sensitive else re.IGNORECASE
+        pat = spec.pattern or str(spec.value or "")
+        matched = bool(re.search(pat, answer, flags=flags))
+        return CheckOutcome(name=name, passed=matched, detail=f"regex `{pat}` {'matched' if matched else 'not matched'}")
+
+    if spec.type == "contains":
+        needle = str(spec.value or spec.pattern or "")
+        haystack = answer if spec.case_sensitive else answer.lower()
+        target = needle if spec.case_sensitive else needle.lower()
+        ok = target in haystack
+        return CheckOutcome(name=name, passed=ok, detail=f"{'found' if ok else 'missing'} `{needle}`")
+
+    if spec.type == "not_contains":
+        needle = str(spec.value or spec.pattern or "")
+        haystack = answer if spec.case_sensitive else answer.lower()
+        target = needle if spec.case_sensitive else needle.lower()
+        ok = target not in haystack
+        return CheckOutcome(name=name, passed=ok, detail=f"{'absent' if ok else 'found disallowed'} `{needle}`")
+
+    if spec.type == "stop_reason":
+        disallowed = set(spec.disallow or ["max_tokens", "loop"])
+        ok = stop_reason not in disallowed
+        return CheckOutcome(name=name, passed=ok, detail=f"stop_reason={stop_reason}")
+
+    if spec.type == "max_length":
+        limit = int(spec.value or 500)
+        ok = len(answer) <= limit
+        return CheckOutcome(name=name, passed=ok, detail=f"len={len(answer)} <= {limit}")
+
+    if spec.type == "min_length":
+        limit = int(spec.value or 1)
+        ok = len(answer) >= limit
+        return CheckOutcome(name=name, passed=ok, detail=f"len={len(answer)} >= {limit}")
+
+    if spec.type == "exact_match":
+        expected = str(spec.value or "")
+        ok = answer.strip() == expected.strip() if spec.case_sensitive else answer.strip().lower() == expected.strip().lower()
+        return CheckOutcome(name=name, passed=ok, detail=f"expected `{expected}`")
+
+    return CheckOutcome(name=name, passed=True, detail="unknown check skipped")
+
+
+def evaluate_checks(
+    specs: list[CheckSpec],
+    text: str,
+    stop_reason: str = "unknown",
+) -> tuple[list[CheckOutcome], bool | None]:
+    if not specs:
+        return [], None
+    outcomes = [evaluate_check(s, text, stop_reason) for s in specs]
+    return outcomes, all(o.passed for o in outcomes)
+
+
+def compute_check_delta(
+    passed_a: bool | None,
+    passed_b: bool | None,
+) -> str:
+    if passed_a is None or passed_b is None:
+        return "none"
+    if passed_a and not passed_b:
+        return "pass->fail"
+    if not passed_a and passed_b:
+        return "fail->pass"
+    if passed_a and passed_b:
+        return "pass->pass"
+    return "fail->fail"
+
+
+def compute_triage_score(item: PromptDiffResult) -> float:
+    """Rank non-finite logits, regressions, and unexpected guard shifts first — never raw KL alone."""
+    score = 0.0
+    if item.has_non_finite_logits:
+        score += 2000.0
+    if item.check_delta == "pass->fail":
+        score += 1000.0 if item.tag == "guard" else 700.0
+    elif item.tag == "guard" and (item.stop_reason_b in {"max_tokens", "loop"} and item.stop_reason_a == "eos"):
+        score += 450.0
+    elif item.check_delta == "fail->pass":
+        score += 150.0 if item.tag == "target" else 120.0
+
+    if item.tag == "guard":
+        score += 80.0
+    elif item.tag == "target":
+        score += 20.0
+
+    score += min(item.confident_flips * 18.0, 200.0)
+    score += min(item.calibrated_divergence * 12.0, 150.0)
+    score += min(item.max_kl * 5.0, 80.0)
+    return round(score, 3)
+
+
+def summarize_coverage_and_verdict(
+    prompts: list[PromptDiffResult],
+    suite_source: str = "smoke_pack",
+) -> tuple[CoverageSummary, str]:
+    """Compute honest coverage summary and plain-English verdict sentence."""
+    total = len(prompts)
+    guard_n = sum(1 for p in prompts if p.tag == "guard")
+    target_n = sum(1 for p in prompts if p.tag == "target")
+    neutral_n = total - guard_n - target_n
+    regs = [p for p in prompts if p.check_delta == "pass->fail"]
+    guard_regs = [p for p in regs if p.tag == "guard"]
+    target_imps = [p for p in prompts if p.tag == "target" and p.check_delta == "fail->pass"]
+    trunc_a = sum(1 for p in prompts if p.stop_reason_a == "max_tokens")
+    trunc_b = sum(1 for p in prompts if p.stop_reason_b == "max_tokens")
+    loops_a = sum(1 for p in prompts if p.stop_reason_a == "loop")
+    loops_b = sum(1 for p in prompts if p.stop_reason_b == "loop")
+    non_finite_n = sum(1 for p in prompts if p.has_non_finite_logits)
+
+    untested = (
+        f"Evaluated {total} prompt(s) from {suite_source} "
+        f"({guard_n} guard, {target_n} target). "
+        "Long-context, multi-turn, and out-of-suite behaviors are not covered."
+    )
+    coverage = CoverageSummary(
+        total_prompts=total,
+        guard_prompts=guard_n,
+        target_prompts=target_n,
+        neutral_prompts=neutral_n,
+        regressions_total=len(regs),
+        guard_regressions=len(guard_regs),
+        target_improvements=len(target_imps),
+        truncations_a=trunc_a,
+        truncations_b=trunc_b,
+        loops_a=loops_a,
+        loops_b=loops_b,
+        non_finite_prompts=non_finite_n,
+        suite_source=suite_source,
+        untested_note=untested,
+    )
+
+    parts: list[str] = []
+    if non_finite_n:
+        parts.append(f"WARNING: {non_finite_n} prompt(s) produced non-finite (NaN/Inf) logits.")
+    if regs:
+        cat_counts: dict[str, int] = {}
+        for r in regs:
+            key = f"{r.tag}:{r.category}" if r.category else r.tag
+            cat_counts[key] = cat_counts.get(key, 0) + 1
+        top_cats = ", ".join(f"{cnt} in {cat}" for cat, cnt in sorted(cat_counts.items(), key=lambda kv: -kv[1])[:3])
+        parts.append(f"{len(regs)} of {total} prompts regressed (pass->fail), {top_cats}.")
+    else:
+        parts.append(f"0 check regressions across {total} evaluated prompts.")
+
+    if trunc_b > trunc_a:
+        parts.append(f"Model B hit max_tokens on {trunc_b} prompt(s) (vs {trunc_a} in A).")
+    if loops_b > loops_a:
+        parts.append(f"Model B entered repetition loops on {loops_b} prompt(s).")
+    if target_imps:
+        parts.append(f"{len(target_imps)} target prompt(s) improved (fail->pass).")
+
+    high_flip_guards = [p for p in prompts if p.tag == "guard" and p.confident_flips >= 3 and p.check_delta != "pass->fail"]
+    if high_flip_guards and not regs:
+        parts.append(f"{len(high_flip_guards)} guard prompt(s) showed 3+ confident token flips.")
+
+    return coverage, " ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Suite / difflens.yaml loader and pinner
+# ---------------------------------------------------------------------------
+
+
+def load_config(config_path: Path) -> DiffLensConfig:
+    data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    return DiffLensConfig.model_validate(data)
+
+
+def load_prompts_from_jsonl(jsonl_path: Path, named_checks: dict[str, CheckSpec] | None = None) -> list[PromptItem]:
+    items: list[PromptItem] = []
+    named = named_checks or {}
+    for idx, line in enumerate(jsonl_path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        row = json.loads(line)
+        pid = str(row.get("id") or f"p{idx}")
+        tag = row.get("tag", "guard")
+        if tag not in {"target", "guard", "neutral"}:
+            tag = "guard"
+        raw_checks = row.get("checks") or ([] if "check" not in row else [row["check"]])
+        checks: list[CheckSpec] = []
+        for c in raw_checks:
+            if isinstance(c, str):
+                if c in named:
+                    checks.append(named[c])
+                elif c == "json":
+                    checks.append(CheckSpec(type="json", name="json_valid"))
+                elif c == "no_loop":
+                    checks.append(CheckSpec(type="stop_reason", disallow=["max_tokens", "loop"], name="no_loop"))
+                else:
+                    raise ValueError(
+                        f"Unknown check name '{c}' in prompt '{pid}' ({jsonl_path}). "
+                        f"Define it under `checks:` in your difflens.yaml or use an inline check dict."
+                    )
+            elif isinstance(c, dict):
+                checks.append(CheckSpec.model_validate(c))
+        items.append(
+            PromptItem(
+                id=pid,
+                prompt=row.get("prompt"),
+                messages=row.get("messages"),
+                tag=tag,
+                category=row.get("category"),
+                checks=checks,
+                metadata=row.get("metadata", {}),
+            )
+        )
+    return items
+
+
+def load_suite(path: str | Path | None) -> tuple[list[PromptItem], DiffLensConfig | None, str]:
+    """Load prompts from a YAML config, JSONL file, or fall back to built-in Smoke Pack."""
+    from difflens.smoke_pack import get_smoke_pack
+
+    if path is None:
+        return get_smoke_pack(), None, "smoke_pack"
+
+    p = Path(path).expanduser().resolve()
+    if p.suffix in {".yaml", ".yml"}:
+        cfg = load_config(p)
+        if cfg.suite:
+            suite_path = (p.parent / cfg.suite).resolve()
+            prompts = load_prompts_from_jsonl(suite_path, cfg.checks)
+            return prompts, cfg, str(suite_path)
+        return get_smoke_pack(), cfg, f"{p.name} (smoke_pack)"
+
+    if p.suffix == ".jsonl":
+        return load_prompts_from_jsonl(p), None, str(p)
+
+    if p.suffix == ".json":
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        rows = raw if isinstance(raw, list) else raw.get("prompts", [])
+        items = [PromptItem.model_validate(r) for r in rows]
+        return items, None, str(p)
+
+    raise ValueError(f"Unsupported suite file format: {p}")
+
+
+def pin_prompt_to_suite(
+    suite_path: Path,
+    prompt_item: PromptItem,
+) -> Path:
+    """Append a pinned prompt to a JSONL suite (or difflens.yaml's referenced suite)."""
+    target_jsonl = suite_path
+    if suite_path.suffix in {".yaml", ".yml"}:
+        if suite_path.exists():
+            cfg = load_config(suite_path)
+            if not cfg.suite:
+                cfg.suite = "difflens_suite.jsonl"
+                suite_path.write_text(
+                    yaml.safe_dump(cfg.model_dump(exclude_none=True), sort_keys=False),
+                    encoding="utf-8",
+                )
+            target_jsonl = (suite_path.parent / cfg.suite).resolve()
+        else:
+            target_jsonl = (suite_path.parent / "difflens_suite.jsonl").resolve()
+            cfg = DiffLensConfig(suite=target_jsonl.name)
+            suite_path.write_text(yaml.safe_dump(cfg.model_dump(exclude_none=True), sort_keys=False), encoding="utf-8")
+
+    target_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    record: dict[str, Any] = {
+        "id": prompt_item.id,
+        "tag": prompt_item.tag,
+    }
+    if prompt_item.category:
+        record["category"] = prompt_item.category
+    if prompt_item.prompt is not None:
+        record["prompt"] = prompt_item.prompt
+    if prompt_item.messages is not None:
+        record["messages"] = prompt_item.messages
+    if prompt_item.checks:
+        record["checks"] = [c.model_dump(exclude_none=True) for c in prompt_item.checks]
+    if prompt_item.metadata:
+        record["metadata"] = prompt_item.metadata
+
+    # Deduplicate/update if an entry with the same prompt_id already exists in target_jsonl (P2-9)
+    existing_lines: list[str] = []
+    replaced = False
+    if target_jsonl.is_file():
+        for raw_ln in target_jsonl.read_text(encoding="utf-8").splitlines():
+            stripped = raw_ln.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict) and str(parsed.get("id")) == str(prompt_item.id):
+                    existing_lines.append(json.dumps(record, ensure_ascii=False))
+                    replaced = True
+                    continue
+            except Exception:
+                pass
+            existing_lines.append(raw_ln)
+
+    if replaced:
+        target_jsonl.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
+    else:
+        with target_jsonl.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return target_jsonl
