@@ -1492,6 +1492,36 @@ def _assemble_token_internals(
     )
 
 
+def _estimate_eta_sec(prompt_durations: list[float], total: int) -> float | None:
+    """Estimate remaining seconds from per-prompt wall durations (excluding model load & warmup).
+
+    Returns None when there is not yet a reliable basis (fewer than 3 prompts on suites of 5+,
+    or fewer than 2 prompts on smaller suites) or when no prompts remain.
+    """
+    done = len(prompt_durations)
+    remaining = total - done
+    if remaining <= 0:
+        return None
+    min_samples = 3 if total >= 5 else 2
+    if done < min_samples:
+        return None
+
+    samples = list(prompt_durations)
+    # Drop a clear prompt-0 JIT/shader warmup spike once we have >= 3 samples
+    if len(samples) >= 3:
+        rest = sorted(samples[1:])
+        rest_med = rest[len(rest) // 2]
+        if rest_med > 0 and samples[0] > 2.0 * rest_med:
+            samples = samples[1:]
+
+    ordered = sorted(samples)
+    mid = len(ordered) // 2
+    median_s = ordered[mid] if len(ordered) % 2 == 1 else 0.5 * (ordered[mid - 1] + ordered[mid])
+    mean_s = sum(samples) / len(samples)
+    per_prompt = 0.5 * mean_s + 0.5 * median_s
+    return round(max(0.0, per_prompt * remaining), 2)
+
+
 def _select_top_n_candidates(
     prompts: list[PromptDiffResult],
     top_n: int,
@@ -2040,7 +2070,7 @@ class DiffEngine:
         sampling: SamplingConfig,
         thresholds: ThresholdConfig,
         top_n_internals: int,
-        t_start: float,
+        prompt_durations: list[float],
         on_progress: ProgressCallback | None,
         prompt_errors: dict[int, str],
     ) -> tuple[float, list[PromptDiffResult], list[_SideACapture], list[_DeferredSideAPrompt]]:
@@ -2053,6 +2083,7 @@ class DiffEngine:
         with h.use_model("a") as model_a:
             noise_floor_kl = _estimate_noise_floor(model_a, sample_noise_ids, h.device)
             for idx, item in enumerate(prompts):
+                t_prompt0 = time.monotonic()
                 ra, ids_a, rb, ids_b = rendered_list[idx]
                 logits_b, nf_mask_b = logits_b_store.pop(idx)
                 pr: PromptDiffResult | None = None
@@ -2101,7 +2132,8 @@ class DiffEngine:
                 if pr is None:
                     pr = _failed_prompt_result(item, prompt_errors[idx])
                 prompt_results.append(pr)
-                self._emit_prompt_done(on_progress, pr, len(prompt_results), total, t_start)
+                prompt_durations.append(time.monotonic() - t_prompt0)
+                self._emit_prompt_done(on_progress, pr, len(prompt_results), total, prompt_durations)
 
             if not deferred_a:
                 prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
@@ -2145,13 +2177,14 @@ class DiffEngine:
         thresholds: ThresholdConfig,
         noise_floor_kl: float,
         total: int,
-        t_start: float,
+        prompt_durations: list[float],
         on_progress: ProgressCallback | None,
         prompt_errors: dict[int, str],
     ) -> None:
         h = self.handle
         with h.use_model("b") as model_b:
             for d_idx, entry in enumerate(deferred_a):
+                t_prompt0 = time.monotonic()
                 logits_a, _ = deferred_a_logits_store.pop(d_idx)
                 ra, ids_a, rb, ids_b = entry.rendered
                 pr: PromptDiffResult | None = None
@@ -2182,7 +2215,8 @@ class DiffEngine:
                 if pr is None:
                     pr = _failed_prompt_result(entry.item, prompt_errors[entry.idx])
                 prompt_results.append(pr)
-                self._emit_prompt_done(on_progress, pr, len(prompt_results), total, t_start)
+                prompt_durations.append(time.monotonic() - t_prompt0)
+                self._emit_prompt_done(on_progress, pr, len(prompt_results), total, prompt_durations)
 
     def _seq_phase_b_internals(
         self,
@@ -2236,10 +2270,9 @@ class DiffEngine:
         pr: PromptDiffResult,
         completed: int,
         total: int,
-        t_start: float,
+        prompt_durations: list[float],
     ) -> None:
-        elapsed = time.monotonic() - t_start
-        eta = (elapsed / completed) * (total - completed) if completed > 0 and total > completed else 0.0
+        eta = _estimate_eta_sec(prompt_durations, total)
         vram_used, vram_total = get_vram_stats(self.handle.device)
         verb = "Completed" if pr.error is None else "Could not run"
         self._emit_progress(
@@ -2249,7 +2282,7 @@ class DiffEngine:
                 message=f"{verb} prompt {completed}/{total} ({pr.prompt_id})",
                 completed_prompts=completed,
                 total_prompts=total,
-                eta_sec=round(eta, 2),
+                eta_sec=eta,
                 vram_used_gb=vram_used,
                 vram_total_gb=vram_total,
             ),
@@ -2377,6 +2410,7 @@ class DiffEngine:
 
         sample_noise_ids = next((r[1] for r in rendered_list if r[1]), [])
         prompt_results: list[PromptDiffResult] = []
+        prompt_durations: list[float] = []
 
         if h.strategy == "sequential":
             logits_b_store = _SequentialLogitsStore()
@@ -2421,7 +2455,7 @@ class DiffEngine:
                     sampling=sampling,
                     thresholds=thresholds,
                     top_n_internals=top_n_internals,
-                    t_start=t_start,
+                    prompt_durations=prompt_durations,
                     on_progress=on_progress,
                     prompt_errors=prompt_errors,
                 )
@@ -2436,7 +2470,7 @@ class DiffEngine:
                         thresholds=thresholds,
                         noise_floor_kl=noise_floor_kl,
                         total=total,
-                        t_start=t_start,
+                        prompt_durations=prompt_durations,
                         on_progress=on_progress,
                         prompt_errors=prompt_errors,
                     )
@@ -2482,6 +2516,7 @@ class DiffEngine:
                 noise_floor_kl = _estimate_noise_floor(model_a, sample_noise_ids, h.device)
 
             for idx, item in enumerate(prompts):
+                t_prompt0 = time.monotonic()
                 pr: PromptDiffResult | None = None
                 if idx not in prompt_errors:
                     with self._isolate_prompt_errors(idx, prompt_errors):
@@ -2491,7 +2526,8 @@ class DiffEngine:
                 if pr is None:
                     pr = _failed_prompt_result(item, prompt_errors[idx])
                 prompt_results.append(pr)
-                self._emit_prompt_done(on_progress, pr, len(prompt_results), total, t_start)
+                prompt_durations.append(time.monotonic() - t_prompt0)
+                self._emit_prompt_done(on_progress, pr, len(prompt_results), total, prompt_durations)
 
             prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
             candidates = _select_top_n_candidates(prompt_results, top_n_internals)

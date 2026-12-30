@@ -1938,3 +1938,30 @@ def test_sequential_deferred_empty_b_progress_counts_are_monotonic(
 
     assert len(bundle.prompts) == 5
     assert progress_counts == [1, 2, 3, 4, 5]
+
+
+def test_estimate_eta_sec_omits_early_noise_and_ignores_warmup_outlier() -> None:
+    """ETA gives None until enough prompts finish, drops a prompt-0 warmup spike, and tracks remaining work."""
+    from difflens.engine.diff_engine import _estimate_eta_sec
+
+    # 15-prompt suite: no basis yet at 1 or 2 prompts, and None once all prompts finish
+    assert _estimate_eta_sec([3.6], 15) is None
+    assert _estimate_eta_sec([3.6, 1.1], 15) is None
+    assert _estimate_eta_sec([1.0] * 15, 15) is None
+
+    # Small suite (< 5 prompts): basis starts at 2 prompts
+    assert _estimate_eta_sec([1.0], 3) is None
+    assert _estimate_eta_sec([1.0, 1.0], 3) == 1.0
+
+    # Prompt-0 warmup outlier (5.0s vs ~0.9s steady) is dropped instead of inflating ETA 3x
+    eta = _estimate_eta_sec([5.0, 0.9, 0.8], 15)
+    assert eta is not None and 9.0 <= eta <= 11.5
+
+    # Real SmolLM2 max_new_tokens=24 per-prompt durations (excluding load): stays close to actual remaining
+    durs_24 = [1.10, 1.15, 0.68, 0.85, 0.98, 1.08, 0.76, 0.71, 1.02, 0.71, 1.02, 1.04, 0.83, 0.92, 0.81]
+    etas = [_estimate_eta_sec(durs_24[:k], 15) for k in range(1, 16)]
+    assert etas[0] is None and etas[1] is None and etas[-1] is None
+    for k in range(3, 15):
+        actual_rem = sum(durs_24[k:])
+        assert etas[k - 1] is not None
+        assert 0.6 * actual_rem <= etas[k - 1] <= 1.5 * actual_rem, f"k={k}: eta={etas[k - 1]} vs {actual_rem}"
