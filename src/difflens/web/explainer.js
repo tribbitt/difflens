@@ -607,10 +607,44 @@ FL.explain = (() => {
     return null;
   }
 
+  const STAGES = { queued: "Waiting to start", preflight: "Checking the setup", loading: "Loading the models", running: "Comparing", internals: "Reading the layers", completed: "Finishing" };
+
+  /** Whether `progress` says which pass of one model at a time it is in. Older and remote workers leave this out. */
+  const isPass = (p) => p.pass_count > 1 && p.pass_index >= 1 && p.pass_index <= p.pass_count && isNum(p.pass_completed) && p.total_prompts > 0;
+
   /**
-   * A progress message from the engine in plain words. Unknown text comes back as it is, and steps that the stage or
-   * the count already say come back empty. `run` names a prompt by its first words and not by its ID.
+   * How far a run is, from 0 to 1. With one model at a time, `completed_prompts` stays 0 in the first pass, so the
+   * passes count instead.
    */
+  function progressShare(progress) {
+    const p = progress || {};
+    if (!(p.total_prompts > 0)) return 0;
+    const share = isPass(p) ? ((p.pass_index - 1) * p.total_prompts + p.pass_completed) / (p.pass_count * p.total_prompts) : (p.completed_prompts || 0) / p.total_prompts;
+    return Math.min(1, Math.max(0, share));
+  }
+
+  /**
+   * What a live run does, as `{ stage, message }`: the stage in a few words, and the step in plain words or empty.
+   * `run` names a prompt by its first words and not by its ID.
+   */
+  function progressLine(progress, run = null) {
+    const p = progress || {};
+    const model = p.side === "a" || p.side === "b" ? `Model ${p.side.toUpperCase()}` : null;
+    const message = p.stage === "completed" ? "" : progressMessage(p.message, run);
+    if (model && p.stage === "loading") return { stage: `Loading ${model}`, message: "" };
+    if (model && p.stage === "internals") {
+      const count = String(p.message ?? "").match(/ for (?:top )?(\d+) /)?.[1];
+      return { stage: `Saving ${model}'s layers`, message: count ? plural(Number(count), "token") : "" };
+    }
+    if (model && p.stage === "running" && isPass(p)) {
+      // B writes its answers in step 1. In a later step it only reads the answers of A that it could not follow.
+      const work = /^Could not run/.test(message) ? message : `${model} ${p.side === "b" && p.pass_index > 1 ? "reads A's answers" : "writes its answers"}, ${p.pass_completed} of ${p.total_prompts}`;
+      return { stage: `Step ${p.pass_index} of ${p.pass_count}`, message: work };
+    }
+    return { stage: STAGES[p.stage] || "Working", message };
+  }
+
+  /** A progress message from the engine in plain words. Unknown text comes back as it is, and steps that the stage or the count already say come back empty. */
   function progressMessage(text, run = null) {
     const raw = String(text ?? "").trim();
     const title = (id) => {
@@ -623,9 +657,8 @@ FL.explain = (() => {
       [/check regressions? across|->/, () => ""], // the engine's verdict at the end. The headline says it once the run is done.
       [/^Precomputing X-ray internals for top (\d+) diverged token\(s\)/, (m) => `Saving layers for ${plural(Number(m[1]), "token")}`],
       [/^Capturing X-ray internals \(Model ([AB])\) for (\d+) token\(s\)/, (m) => `Saving Model ${m[1]}'s layers for ${plural(Number(m[2]), "token")}`],
-      // One model at a time: B writes and scores its answers first, then A writes its own and reads B's.
-      [/^Sequential pass (\d+)\/(\d+)\b.*Model B/, (m) => `Step ${m[1]} of ${m[2]}: Model B writes its answers and scores them`],
-      [/^Sequential pass (\d+)\/(\d+)\b.*Model A/, (m) => `Step ${m[1]} of ${m[2]}: Model A writes its answers and reads B's`],
+      [/^Model [AB]: \d+\/\d+/, () => ""], // a pass of one model at a time, which `progressLine` says from the fields
+      [/^Loading (Model [AB])\b/, (m) => `Loading ${m[1]}`],
       [/^Launching remote worker on '([^']+)'/, (m) => `Starting on ${m[1]}`],
       [/^(Loading models|Running preflight checks|Queued detached diff job|Diff completed)/, () => ""],
     ];
@@ -816,7 +849,7 @@ FL.explain = (() => {
     overlap, repeatedPhrase, ending, explainCheck, checkRows,
     tokenKl, promptKl, explainDivergenceLevel, promptLevel,
     change, summarizeTokenFlip, rankedTokens, agreement, lockstepFormatNote, formatNote, mixerKind, mixerName,
-    promptStatus, summarizePrompt, failureReason, failureKind, remedyAction, progressMessage,
+    promptStatus, summarizePrompt, failureReason, failureKind, remedyAction, progressLine, progressShare,
     explainFinding, summarizePreflight,
     summarizeRun, summarizeRunRow,
   };

@@ -92,6 +92,7 @@ FL.RunView = class RunView {
       this.markChoices.clear();
       this.rows.clear();
       this.detailKey = null;
+      this.progressShare = 0;
     }
     // A run that ended with no results has nothing to list or show: the story and its panel take the page.
     this.root.classList.toggle("has-no-results", !this.isRunning && !run.prompts.length);
@@ -364,21 +365,20 @@ FL.RunView = class RunView {
     }
     const els = this.progressEls;
     const p = this.run.progress || {};
-    const [total, done] = [p.total_prompts || 0, p.completed_prompts || 0];
-    const isKnown = total > 0 && done > 0;
-    const stages = { queued: "Waiting to start", preflight: "Checking the setup", loading: "Loading the models", running: "Comparing", internals: "Reading the layers", completed: "Finishing" };
-    const stage = stages[p.stage] || "Working";
+    // The bar never goes back, also while the second model loads between the passes of one model at a time.
+    const share = this.progressShare = Math.max(this.progressShare || 0, FL.explain.progressShare(p));
+    const isKnown = share > 0;
+    const { stage, message } = FL.explain.progressLine(p, this.run);
     // The headline above already says how many prompts are done, or that the run waits.
     els.stage.textContent = stage === this.headline ? "" : stage;
-    const message = p.stage === "completed" ? "" : FL.explain.progressMessage(p.message, this.run);
     els.message.textContent = message === stage ? "" : message;
     els.eta.textContent = p.eta_sec > 0 ? `about ${duration(p.eta_sec)} left` : "";
     els.memory.textContent = FL.isNum(p.vram_used_gb) ? `${num(p.vram_used_gb, 1)}${p.vram_total_gb ? ` of ${num(p.vram_total_gb, 1)}` : ""} GB` : "";
     els.meter.classList.toggle("is-waiting", !isKnown);
-    els.meter.setAttribute("aria-valuemax", total || 1);
-    if (isKnown) els.meter.setAttribute("aria-valuenow", done);
+    els.meter.setAttribute("aria-valuemax", 100);
+    if (isKnown) els.meter.setAttribute("aria-valuenow", Math.round(share * 100));
     else els.meter.removeAttribute("aria-valuenow");
-    els.bar.style.width = isKnown ? `${(done / total) * 100}%` : "100%";
+    els.bar.style.width = isKnown ? `${share * 100}%` : "100%";
   }
 
   async cancelRun() {

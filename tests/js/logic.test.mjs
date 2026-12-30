@@ -127,9 +127,25 @@ test("a failed load names the side that the engine gives, and reads the text onl
   assert.equal(FL.explain.failureReason(run({ raw_error: "no name here" })), "A model was not found");
 });
 
-test("live progress of one model at a time is said in plain words", () => {
-  const say = FL.explain.progressMessage;
-  assert.equal(say("Sequential pass 1/2: generating & lockstep scoring Model B..."), "Step 1 of 2: Model B writes its answers and scores them");
-  assert.equal(say("Sequential pass 2/2: generating & lockstep scoring Model A..."), "Step 2 of 2: Model A writes its answers and reads B's");
-  assert.equal(say("Something new from the engine"), "Something new from the engine");
+test("live progress of one model at a time is said from its fields, and the bar counts both passes", () => {
+  const line = (p) => plain(FL.explain.progressLine(p));
+  const share = FL.explain.progressShare;
+  const pass1 = { stage: "running", message: "Model B: 6/15 (pass 1/2, p6)", completed_prompts: 0, total_prompts: 15, side: "b", pass_index: 1, pass_count: 2, pass_completed: 6 };
+  assert.deepEqual(line(pass1), { stage: "Step 1 of 2", message: "Model B writes its answers, 6 of 15" });
+  assert.equal(share(pass1), 0.2, "6 of the 30 answers of both passes");
+  const pass2 = { ...pass1, message: "Completed prompt 3/15 (p3)", completed_prompts: 3, side: "a", pass_index: 2, pass_completed: 3 };
+  assert.deepEqual(line(pass2), { stage: "Step 2 of 2", message: "Model A writes its answers, 3 of 15" });
+  assert.equal(share(pass2), 0.6);
+  assert.deepEqual(line({ ...pass2, side: "b", pass_completed: 14 }), { stage: "Step 2 of 2", message: "Model B reads A's answers, 14 of 15" });
+  assert.deepEqual(line({ ...pass2, message: "Could not run prompt 3/15 (p3)" }), { stage: "Step 2 of 2", message: "Could not run a prompt" });
+  assert.deepEqual(line({ stage: "loading", message: "Loading Model B...", total_prompts: 15, side: "b" }), { stage: "Loading Model B", message: "" });
+  assert.deepEqual(line({ stage: "internals", message: "Capturing X-ray internals (Model B) for 4 token(s)...", completed_prompts: 15, total_prompts: 15, side: "b" }), { stage: "Saving Model B's layers", message: "4 tokens" });
+
+  // Older and remote workers send none of the fields: as before, and never the raw text of a pass.
+  assert.deepEqual(line({ stage: "loading", message: "Loading models and tokenizers..." }), { stage: "Loading the models", message: "" });
+  assert.deepEqual(line({ stage: "running", message: "Model B: 3/15 (pass 1/2, p3)", total_prompts: 15 }), { stage: "Comparing", message: "" });
+  assert.deepEqual(line({ stage: "running", message: "Something new from the engine" }), { stage: "Comparing", message: "Something new from the engine" });
+  assert.equal(share({ completed_prompts: 5, total_prompts: 20 }), 0.25);
+  assert.equal(share({ completed_prompts: 0, total_prompts: 0 }), 0);
+  assert.equal(share({ ...pass1, pass_completed: null }), 0, "a pass without its count falls back to the prompts done");
 });
