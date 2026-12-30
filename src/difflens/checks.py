@@ -208,15 +208,28 @@ def normalize_bundle_inflection(bundle: RunBundle) -> RunBundle:
     return bundle
 
 
-def detect_loop(text: str, min_phrase_chars: int = 24, min_repeats: int = 4) -> bool:
-    """Detect degenerate repetitive generation loops (long suffix, repeated lines, or short-answer phrase loops)."""
+def detect_loop(
+    text: str,
+    min_phrase_chars: int = 24,
+    min_repeats: int = 4,
+    *,
+    hit_token_limit: bool = False,
+) -> bool:
+    """Detect degenerate repetitive generation loops.
+
+    For answers that stopped normally (EOS or unknown stop reason), only conservative long-suffix
+    and repeated-line checks run so intentional repetition never causes false regressions.
+    Short-phrase word loops and spaceless CJK/emoji tail loops run only when `hit_token_limit=True`
+    (the generation hit `max_tokens` without stopping).
+    """
     if not text:
         return False
 
     tail = text[-min(len(text), 1200):]
     n = len(tail)
 
-    # 1. Exact character-level repeated suffix at the tail
+    # 1. Exact character-level repeated suffix at the tail (>= 96 chars by default)
+    has_md_table = bool(_MD_TABLE_SEP_RE.search(tail))
     if n >= min_phrase_chars * min_repeats:
         for period in range(min_phrase_chars, min(220, n // min_repeats) + 1):
             unit = tail[n - period:]
@@ -230,59 +243,83 @@ def detect_loop(text: str, min_phrase_chars: int = 24, min_repeats: int = 4) -> 
             if repeats >= min_repeats:
                 return True
 
-    # 2. Repeated identical non-empty lines at the tail (excluding markdown table rows)
-    has_md_table = bool(_MD_TABLE_SEP_RE.search(tail))
-    lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
-    if len(lines) >= 6:
-        last = lines[-1]
-        if (
-            len(last) >= 8
-            and sum(ch.isalpha() for ch in last) >= 2
-            and not (has_md_table and "|" in last)
-            and sum(1 for ln in lines[-6:] if ln == last) >= 5
-        ):
-            return True
+        # 2. Repeated identical non-empty lines at the tail (excluding markdown table rows)
+        lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+        if len(lines) >= 6:
+            last = lines[-1]
+            if (
+                len(last) >= 8
+                and sum(ch.isalpha() for ch in last) >= 2
+                and not (has_md_table and "|" in last)
+                and sum(1 for ln in lines[-6:] if ln == last) >= 5
+            ):
+                return True
 
-    # 3. Word-level tail loop for short answers / mid-phrase max_tokens truncations
-    words = re.findall(r"\S+", tail)
-    n_words = len(words)
-    if n_words < 10:
+    if not hit_token_limit:
         return False
 
-    max_size = min(16, n_words // 3)
-    for size in range(1, max_size + 1):
-        run = 0
-        while run + size < n_words and words[n_words - 1 - run] == words[n_words - 1 - run - size]:
-            run += 1
-        covered = run + size
-        if run == 0:
-            continue
-        # Require strong consecutive repetition so emphasis ("no no no") and 2-3x poetic refrains never fire:
-        # - 1 word: >= 10 consecutive repeats
-        # - 2-3 words: >= 12 words (>= 6 or >= 4 repeats)
-        # - 4+ words: >= 4 repeats, or >= 3 repeats covering at least half the tail (e.g. short max_tokens loop)
-        if size == 1:
-            if covered < 10:
+    # 3. Word-level tail loop for short/mid-phrase max_tokens truncations
+    words = re.findall(r"\S+", tail)
+    n_words = len(words)
+    if n_words >= 10:
+        max_size = min(16, n_words // 3)
+        for size in range(1, max_size + 1):
+            run = 0
+            while run + size < n_words and words[n_words - 1 - run] == words[n_words - 1 - run - size]:
+                run += 1
+            covered = run + size
+            if run == 0:
                 continue
-        elif size in (2, 3):
-            if covered < 12:
-                continue
-        else:
-            if covered < 3 * size:
-                continue
-            if covered < 4 * size and covered < n_words * 0.5:
-                continue
+            # Require strong consecutive repetition so emphasis ("no no no") and 2-3x refrains never fire:
+            # - 1 word: >= 10 consecutive repeats
+            # - 2-3 words: >= 12 words (>= 6 or >= 4 repeats)
+            # - 4+ words: >= 4 repeats, or >= 3 repeats covering at least half the tail
+            if size == 1:
+                if covered < 10:
+                    continue
+            elif size in (2, 3):
+                if covered < 12:
+                    continue
+            else:
+                if covered < 3 * size:
+                    continue
+                if covered < 4 * size and covered < n_words * 0.5:
+                    continue
 
-        unit = " ".join(words[n_words - covered : n_words - covered + size])
-        # Ignore purely numeric/symbolic repeats (zero matrices, table borders, nested braces)
-        if sum(ch.isalpha() for ch in unit) < 2:
+            unit = " ".join(words[n_words - covered : n_words - covered + size])
+            # Ignore purely numeric/symbolic repeats (zero matrices, table borders, nested braces)
+            if sum(ch.isalpha() for ch in unit) < 2:
+                continue
+            if has_md_table and "|" in unit:
+                continue
+            covered_chars = sum(len(w) for w in words[n_words - covered :]) + (covered - 1)
+            if covered_chars < 40:
+                continue
+            return True
+
+    # 4. Short character-level tail loop for spaceless scripts (CJK) and emoji under max_tokens
+    stripped = tail.rstrip()
+    m = len(stripped)
+    max_short_period = min(min_phrase_chars - 1, m // 4)
+    for period in range(1, max_short_period + 1):
+        unit = stripped[m - period :]
+        if not unit.strip() or (has_md_table and "|" in unit):
             continue
-        if has_md_table and "|" in unit:
-            continue
-        covered_chars = sum(len(w) for w in words[n_words - covered :]) + (covered - 1)
-        if covered_chars < 40:
-            continue
-        return True
+        repeats = 1
+        pos = m - 2 * period
+        while pos >= 0 and stripped[pos : pos + period] == unit:
+            repeats += 1
+            pos -= period
+        covered = repeats * period
+        if period == 1:
+            if repeats >= 20:
+                return True
+        elif period <= 3:
+            if repeats >= 6 and covered >= 24:
+                return True
+        else:
+            if repeats >= 5 and covered >= 25:
+                return True
 
     return False
 

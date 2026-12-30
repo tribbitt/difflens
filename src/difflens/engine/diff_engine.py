@@ -432,11 +432,13 @@ def _generate_one(
     gen_ids = [int(x) for x in out[0, len(prompt_ids) :].tolist()]
     text = str(tokenizer.decode(gen_ids, skip_special_tokens=True))
 
-    if detect_loop(text):
+    hit_eos = bool(gen_ids and gen_ids[-1] in eos_ids)
+    hit_limit = (not hit_eos) and len(gen_ids) >= sampling.max_new_tokens
+    if detect_loop(text, hit_token_limit=hit_limit):
         stop_reason: Literal["eos", "max_tokens", "loop", "unknown"] = "loop"
-    elif gen_ids and gen_ids[-1] in eos_ids:
+    elif hit_eos:
         stop_reason = "eos"
-    elif len(gen_ids) >= sampling.max_new_tokens:
+    elif hit_limit:
         stop_reason = "max_tokens"
     else:
         stop_reason = "eos"

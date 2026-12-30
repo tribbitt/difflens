@@ -236,7 +236,7 @@ def _evaluate_side(
     """Evaluate text, stop reason, checks, and optional k-sample pass counts for one side."""
     text: str = row["output"]
     stop_reason: StopReason = row["stop_reason"]
-    if detect_loop(text):
+    if detect_loop(text, hit_token_limit=(stop_reason == "max_tokens")):
         stop_reason = "loop"
 
     suite_checks = suite_item.checks if suite_item else []
@@ -259,7 +259,7 @@ def _evaluate_side(
         for s in samples:
             s_text = s["output"]
             s_stop: StopReason = s["stop_reason"]
-            if detect_loop(s_text):
+            if detect_loop(s_text, hit_token_limit=(s_stop == "max_tokens")):
                 s_stop = "loop"
             _, s_suite_ok = evaluate_checks(suite_checks, s_text, s_stop)
             s_explicit_ok: bool | None = s["passed"]
