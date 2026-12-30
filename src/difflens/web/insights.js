@@ -55,8 +55,8 @@ FL.insights = (() => {
 
   /**
    * The tokens to open first, at most `limit`: the first disagreement, marked `isFirst`, then the largest
-   * differences by KL. Skips direct neighbors, so one event does not fill the list. Without a disagreement, empty
-   * when the models are close everywhere.
+   * differences by KL, the same as the tallest bars of the chart. Without a disagreement, empty when the models
+   * are close everywhere.
    */
   function moments(prompt, run, limit = 5, { skipThink = false } = {}) {
     const floor = Math.max(MOMENT_KL, 10 * (run?.noise_floor_kl || 0));
@@ -67,8 +67,7 @@ FL.insights = (() => {
     for (const entry of byKl) {
       if (picked.length >= limit) break;
       const { token } = entry;
-      if (token.kl < floor || (skipThink && token.segment === "think")) continue;
-      if (picked.some((other) => Math.abs(other.token.pos - token.pos) <= 1)) continue;
+      if (token.kl < floor || (skipThink && token.segment === "think") || token === first?.token) continue;
       picked.push(make(entry));
     }
     return picked;
