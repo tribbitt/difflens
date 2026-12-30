@@ -860,12 +860,35 @@ class RunStore:
         return dest_path
 
     def import_bundle(self, src: Path | str) -> RunBundle:
-        """Load a standalone `.difflens` JSON bundle and store it in the local RunStore."""
+        """Load a standalone `.difflens` JSON bundle and store it in the local RunStore.
+
+        If the target run already has local notes in `annotations.json`, merge imported notes by ID
+        (local notes win on the same ID so local edits are preserved and new imported notes are kept).
+        """
         src_path = Path(src).expanduser()
         if not src_path.is_file():
             raise FileNotFoundError(f"Bundle file not found: {src_path}")
         raw = json.loads(src_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("annotations"), list):
+            raw = dict(raw)
+            raw["annotations"] = [
+                a.model_dump(mode="json") for a in _parse_annotations(raw["annotations"])
+            ]
         bundle = RunBundle.model_validate(raw)
+        _validate_run_id(bundle.run_id)
+        afile = self.annotations_file(bundle.run_id)
+        if bundle.annotations and afile.is_file():
+            with self._run_lock(bundle.run_id):
+                if afile.is_file():
+                    local_anns = self._read_annotations_unlocked(bundle.run_id)
+                    local_ids = {a.id for a in local_anns}
+                    merged = list(local_anns)
+                    for ann in bundle.annotations:
+                        if ann.id not in local_ids:
+                            merged.append(ann)
+                            local_ids.add(ann.id)
+                    _atomic_write_json(afile, [a.model_dump(mode="json") for a in merged])
+                    bundle.annotations = merged
         self.save_run(bundle)
         return bundle
 

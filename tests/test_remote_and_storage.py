@@ -2314,3 +2314,33 @@ def test_duration_sec_for_cancelled_and_dead_worker_runs(tmp_path: Path) -> None
     st = get_job_status("run_dead_worker", store=store)
     assert st["status"] == "failed"
     assert store.load_run("run_dead_worker").duration_sec is None
+
+
+def test_import_bundle_merges_annotations_by_id_with_local_winning(tmp_path: Path) -> None:
+    """Importing a .difflens bundle into an existing run ID keeps local edits and adds new imported notes."""
+    store = RunStore(home=tmp_path / "store")
+    bundle = _make_sample_bundle(run_id="run_imp_merge", fingerprint="fp_imp_merge")
+    store.save_run(bundle)
+
+    shared = Annotation(id="ann_shared000001", prompt_id="p1", label="investigate", note="local edited version")
+    local_only = Annotation(id="ann_local0000002", prompt_id="p1", label="noise", note="local only")
+    store.add_annotation("run_imp_merge", shared)
+    store.add_annotation("run_imp_merge", local_only)
+
+    # Create a .difflens export containing an older version of `ann_shared000001` plus a brand-new imported note
+    imported_bundle = _make_sample_bundle(run_id="run_imp_merge", fingerprint="fp_imp_merge")
+    imported_bundle.annotations = [
+        Annotation(id="ann_shared000001", prompt_id="p1", label="regression", note="imported older version"),
+        Annotation(id="ann_import000003", prompt_id="p1", label="expected_change", note="imported teammate note"),
+    ]
+    bundle_file = tmp_path / "teammate.difflens"
+    bundle_file.write_text(imported_bundle.model_dump_json(), encoding="utf-8")
+
+    result = store.import_bundle(bundle_file)
+    by_id = {a.id: a for a in result.annotations}
+    assert set(by_id) == {"ann_shared000001", "ann_local0000002", "ann_import000003"}
+    assert by_id["ann_shared000001"].note == "local edited version"
+    assert by_id["ann_shared000001"].label == "investigate"
+    assert by_id["ann_local0000002"].note == "local only"
+    assert by_id["ann_import000003"].note == "imported teammate note"
+    assert len(store.load_run("run_imp_merge").annotations) == 3
