@@ -6,7 +6,6 @@ import asyncio
 import inspect
 import json
 import logging
-import os
 import re
 import secrets
 import sys
@@ -315,139 +314,6 @@ def _check_forced_token_bounds(
         )
 
 
-def _discover_recent_models(store: Any) -> list[dict[str, Any]]:
-    """Return deduplicated recent models from stored runs and the local Hugging Face cache."""
-    models: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
-
-    def _model_name(ref: str) -> str:
-        s = str(ref or "").strip().rstrip("/")
-        if not s:
-            return ""
-        parts = s.split("/")
-        return parts[-1] if parts else s
-
-    def _inspect_dir(path: Path) -> tuple[str | None, bool, str | None, bool]:
-        """Return (model_type, is_lora, base, valid_causal_or_lora) reading only small config JSONs."""
-        adapter_cfg = path / "adapter_config.json"
-        if adapter_cfg.is_file():
-            try:
-                cfg = json.loads(adapter_cfg.read_text(encoding="utf-8"))
-                if isinstance(cfg, dict):
-                    base = cfg.get("base_model_name_or_path")
-                    return (
-                        str(cfg.get("peft_type") or "lora").lower(),
-                        True,
-                        str(base) if base else None,
-                        True,
-                    )
-            except Exception:
-                return (None, False, None, False)
-        config_json = path / "config.json"
-        if config_json.is_file():
-            try:
-                cfg = json.loads(config_json.read_text(encoding="utf-8"))
-                if isinstance(cfg, dict):
-                    archs = cfg.get("architectures") or []
-                    is_lm = any(
-                        isinstance(a, str) and (a.endswith("ForCausalLM") or a.endswith("LMHeadModel"))
-                        for a in archs
-                    )
-                    mtype = cfg.get("model_type")
-                    return (str(mtype) if mtype else None, False, None, bool(is_lm))
-            except Exception:
-                return (None, False, None, False)
-        return (None, False, None, False)
-
-    # 1. Models from recent runs (newest first)
-    try:
-        summaries = store.list_run_summaries(limit=40)
-    except Exception:
-        summaries = []
-
-    for row in summaries:
-        last_used = row.get("created_at") or row.get("updated_at")
-        for side_key in ("model_a", "model_b"):
-            ref = str(row.get(side_key) or "").strip()
-            if not ref or ref.startswith("results:"):
-                continue
-            p = Path(ref).expanduser()
-            is_local_path = ref.startswith(("/", "~", "./", "../")) or p.exists()
-            if is_local_path:
-                if not p.exists():
-                    continue
-                dedup_key = f"path:{p.resolve()}"
-                mtype, is_lora, base, _ = _inspect_dir(p)
-            else:
-                dedup_key = f"ref:{ref}"
-                mtype, is_lora, base = None, False, None
-            if dedup_key in seen_keys:
-                continue
-            seen_keys.add(dedup_key)
-            models.append(
-                {
-                    "ref": ref,
-                    "name": _model_name(ref),
-                    "source": "run",
-                    "model_type": mtype,
-                    "is_lora": is_lora,
-                    "base": base,
-                    "last_used": last_used,
-                }
-            )
-
-    # 2. Local Hugging Face Hub cache (~/.cache/huggingface/hub/models--org--name)
-    hf_home = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
-    if hf_home:
-        hub_dir = Path(hf_home).expanduser()
-    else:
-        base_hf = os.environ.get("HF_HOME")
-        hub_dir = (Path(base_hf).expanduser() / "hub") if base_hf else (Path("~/.cache/huggingface/hub").expanduser())
-
-    if hub_dir.is_dir():
-        try:
-            entries = sorted(
-                (d for d in hub_dir.iterdir() if d.is_dir() and d.name.startswith("models--")),
-                key=lambda d: d.stat().st_mtime,
-                reverse=True,
-            )
-        except OSError:
-            entries = []
-        for entry in entries[:60]:
-            snaps_dir = entry / "snapshots"
-            if not snaps_dir.is_dir():
-                continue
-            snap_dirs = sorted(
-                (s for s in snaps_dir.iterdir() if s.is_dir()),
-                key=lambda s: s.stat().st_mtime,
-                reverse=True,
-            )
-            if not snap_dirs:
-                continue
-            snap = snap_dirs[0]
-            mtype, is_lora, base, valid = _inspect_dir(snap)
-            if not valid:
-                continue
-            repo_id = entry.name[len("models--") :].replace("--", "/", 1)
-            dedup_keys = {f"ref:{repo_id}", f"path:{snap.resolve()}"}
-            if dedup_keys & seen_keys:
-                continue
-            seen_keys.update(dedup_keys)
-            models.append(
-                {
-                    "ref": repo_id,
-                    "name": _model_name(repo_id),
-                    "source": "hf_cache",
-                    "model_type": mtype,
-                    "is_lora": is_lora,
-                    "base": base,
-                    "last_used": None,
-                }
-            )
-
-    return models
-
-
 # ---------------------------------------------------------------------------
 # Request schemas
 # ---------------------------------------------------------------------------
@@ -724,7 +590,18 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
 
     @app.get("/api/models/recent", dependencies=[Depends(verify_token)])
     def api_recent_models() -> dict[str, Any]:
-        return {"models": _discover_recent_models(app.state.store)}
+        from difflens.model_catalog import list_models
+
+        return {"models": list_models(app.state.store)}
+
+    @app.get("/api/models/describe", dependencies=[Depends(verify_token)])
+    def api_describe_model(ref: str = Query(min_length=1, max_length=4096)) -> dict[str, Any]:
+        from difflens.model_catalog import describe_model
+
+        try:
+            return describe_model(ref)
+        except (ValueError, OSError, RuntimeError) as exc:  # RuntimeError: `~name` for a user that does not exist
+            raise HTTPException(status_code=400, detail=_printable(exc)) from exc
 
     # ------------------------------------------------------------------
     # Hosts & environment
@@ -758,18 +635,20 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
 
     @app.get("/api/hosts/{host}/browse", dependencies=[Depends(verify_token)])
     def api_host_browse(host: str, path: str = Query(default="~")) -> dict[str, Any]:
-        from difflens.remote.ssh import browse_remote_dir
+        from difflens.model_catalog import browse_folder
 
         try:
-            entries = browse_remote_dir(None if host == "local" else host, path=path)
+            return browse_folder(host, path)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=_printable(f"You do not have access to '{path}'.")) from exc
         except Exception as exc:
+            reason = str(exc).removeprefix(f"Failed to browse '{host}:{path}': ")
             raise HTTPException(
                 status_code=502,
-                detail=f"Failed to browse '{host}:{path}': {exc}",
+                detail=_printable(f"Could not read the folders on {host}. {reason}"),
             ) from exc
-        return {"host": host, "path": path, "entries": entries}
 
     # ------------------------------------------------------------------
     # Smoke pack & preflight

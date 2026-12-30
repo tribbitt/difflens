@@ -33,4 +33,5 @@ difflens install-app
 - `difflens.results_diff`: Zero-GPU rollout/eval diffing and regression ranking.
 - `difflens.engine`: PyTorch/HF/PEFT inference (dual, sequential, single-base LoRA hot-swap), raw-token-ID lockstep diff, Delta Logit Lens, Layer Residual Shift, Block-Level Attention/SSM vs. MLP DLA, Edit & Re-branch, and code snippet export.
 - `difflens.remote`: SSH host discovery, remote doctor, checkpoint probing, GPU leases, and streaming remote worker.
+- `difflens.model_catalog`: Models on this machine for the model picker (recent runs, Hugging Face cache, nearby checkpoints), from folder listings and small JSON files only.
 - `difflens.cli` & `difflens.api`: Co-equal CLI (`--json` agent contract + strict exit codes), token-authenticated FastAPI REST/SSE backend, plain-English desktop UI, and zero-CDN offline HTML report export.

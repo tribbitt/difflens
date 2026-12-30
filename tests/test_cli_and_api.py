@@ -1500,11 +1500,158 @@ def test_b1_b2_b3_run_summary_outcomes_prefs_and_recent_models(
     r_models = client.get("/api/models/recent", headers=headers)
     assert r_models.status_code == 200
     refs = {m["ref"]: m for m in r_models.json()["models"]}
-    assert str(ckpt_a) in refs
+    assert refs[str(ckpt_a)]["last_used"] == bundle.created_at
     assert str(ckpt_b) in refs
-    assert "org/tiny-lm" in refs
-    assert refs["org/tiny-lm"]["source"] == "hf_cache"
-    assert refs["org/tiny-lm"]["model_type"] == "llama"
+    # The cache has no `main`, so a plain name would download. The reference names the commit.
+    assert "org/tiny-lm" not in refs
+    assert refs["org/tiny-lm@abc123"]["source"] == "hf_cache"
+    assert refs["org/tiny-lm@abc123"]["model_type"] == "llama"
+
+
+# ---------------------------------------------------------------------------
+# Model picker: what this machine knows about models
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def model_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, RunStore]:
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    store = RunStore(home=tmp_path / "home")
+    client = TestClient(create_app(store=store, auth_token="tok"), headers={"X-DiffLens-Token": "tok"})
+    return client, store
+
+
+def _cache_model(hub: Path, repo: str, weights: dict[str, int | None], config: dict[str, Any] | None = None) -> Path:
+    """A repo in a Hugging Face cache. A weight file with the size None is a link to a file that is not there."""
+    repo_dir = hub / f"models--{repo.replace('/', '--')}"
+    snapshot = repo_dir / "snapshots" / ("c" * 40)
+    snapshot.mkdir(parents=True)
+    (repo_dir / "refs").mkdir()
+    (repo_dir / "blobs").mkdir()
+    (repo_dir / "refs" / "main").write_text("c" * 40, encoding="utf-8")
+    (snapshot / "config.json").write_text(
+        json.dumps(config or {"model_type": "llama", "architectures": ["LlamaForCausalLM"]}), encoding="utf-8"
+    )
+    for name, size in weights.items():
+        blob = repo_dir / "blobs" / name
+        if size is not None:
+            blob.write_bytes(b"0" * size)
+        (snapshot / name).symlink_to(blob)
+    return snapshot
+
+
+def test_model_list_says_what_is_on_disk(model_client: tuple[TestClient, RunStore], tmp_path: Path) -> None:
+    client, _ = model_client
+    hub = tmp_path / "hub"
+    shards = ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
+    _cache_model(hub, "org/full", {shards[0]: 30, shards[1]: 12, "pytorch_model.bin": 99})
+    _cache_model(hub, "org/half", {shards[0]: 30})
+    indexed = _cache_model(hub, "org/indexed", {shards[0]: 30, shards[1]: None})
+    index = {"weight_map": {"a": shards[0], "b": shards[1]}}
+    (indexed / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+    _cache_model(hub, "org/config-only", {})
+    _cache_model(hub, "org/vision", {"model.safetensors": 5}, {"model_type": "vit", "architectures": ["ViTModel"]})
+
+    models = {m["ref"]: m for m in client.get("/api/models/recent").json()["models"]}
+    # Only the weights that load count, so the size does not have the .bin copy.
+    assert (models["org/full"]["state"], models["org/full"]["size_bytes"]) == ("ready", 42)
+    assert (models["org/half"]["state"], models["org/half"]["size_bytes"]) == ("partial", 30)
+    assert models["org/indexed"]["state"] == "partial"
+    assert models["org/config-only"]["state"] == "no_weights"
+    assert "org/vision" not in models
+
+
+def test_model_list_has_each_model_once_and_finds_neighbors(model_client: tuple[TestClient, RunStore], tmp_path: Path) -> None:
+    client, store = model_client
+    snapshot = _cache_model(tmp_path / "hub", "org/base", {"model.safetensors": 8})
+    run_dir = tmp_path / "training"
+    for name in ("checkpoint-500", "checkpoint-1000"):
+        _write_fake_checkpoint(run_dir / name)
+    adapter = run_dir / "adapter"
+    adapter.mkdir()
+    adapter_config = {"peft_type": "LORA", "base_model_name_or_path": "org/base"}
+    (adapter / "adapter_config.json").write_text(json.dumps(adapter_config), encoding="utf-8")
+    (adapter / "adapter_model.safetensors").write_bytes(b"0" * 7)
+    (run_dir / "logs").mkdir()
+
+    bundle = _make_rich_bundle("run_models")
+    bundle.model_a = ModelRef(raw=str(snapshot), kind="local", path=str(snapshot))
+    bundle.model_b = ModelRef(raw=str(run_dir / "checkpoint-500"), kind="local", path=str(run_dir / "checkpoint-500"))
+    store.save_run(bundle)
+    remote = _make_rich_bundle("run_remote")
+    remote.model_a = ModelRef(raw="h100:runs/a", kind="ssh", host="h100", path="runs/a")
+    remote.model_b = ModelRef(raw=str(tmp_path / "deleted"), kind="local", path=str(tmp_path / "deleted"))
+    store.save_run(remote)
+
+    models = {m["ref"]: m for m in client.get("/api/models/recent").json()["models"]}
+    assert set(models) == {
+        str(snapshot), "h100:runs/a", str(run_dir / "checkpoint-500"), str(run_dir / "checkpoint-1000"), str(adapter),
+    }
+    assert models[str(snapshot)]["repo"] == "org/base"
+    assert models["h100:runs/a"]["state"] == "unknown"
+    assert models[str(run_dir / "checkpoint-1000")]["last_used"] is None
+    lora = models[str(adapter)]
+    assert (lora["is_lora"], lora["base"], lora["size_bytes"], lora["state"]) == (True, "org/base", 7, "ready")
+
+
+def test_describe_model_for_each_kind_of_text(model_client: tuple[TestClient, RunStore], tmp_path: Path) -> None:
+    client, _ = model_client
+    _cache_model(tmp_path / "hub", "org/base", {"model.safetensors": 8})
+    ckpt = tmp_path / "ckpt"
+    _write_fake_checkpoint(ckpt)
+    (tmp_path / "notes.txt").write_text("x", encoding="utf-8")
+    unmerged = tmp_path / "unmerged"
+    (unmerged / "pytorch_model_fsdp_0").mkdir(parents=True)
+    (unmerged / "config.json").write_text("{}", encoding="utf-8")
+
+    def describe(ref: str) -> dict[str, Any]:
+        res = client.get("/api/models/describe", params={"ref": ref})
+        assert res.status_code == 200, res.text
+        return res.json()
+
+    assert describe("org/base")["state"] == "ready"
+    assert describe(f"org/base@{'c' * 40}")["state"] == "ready"
+    assert describe("org/base@v2")["state"] == "not_downloaded"
+    assert describe("org/other")["state"] == "not_downloaded"
+    assert describe("ssh://h100/runs/a")["host"] == "h100"
+    assert describe(str(ckpt))["state"] == "ready"
+    assert describe(str(tmp_path))["state"] == "not_a_model"
+    assert describe(str(tmp_path / "nope"))["state"] == "missing"
+    assert describe(str(tmp_path / "notes.txt"))["state"] == "file"
+    assert describe(str(unmerged))["state"] == "unknown"  # the setup check explains these
+    assert client.get("/api/models/describe", params={"ref": ""}).status_code == 422
+    assert client.get("/api/models/describe", params={"ref": "org/base"}, headers={"X-DiffLens-Token": "x"}).status_code == 401
+
+
+def test_browse_tells_an_empty_folder_from_a_missing_one(
+    model_client: tuple[TestClient, RunStore], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import difflens.remote.ssh as ssh_mod
+
+    client, _ = model_client
+    _write_fake_checkpoint(tmp_path / "runs" / "ckpt")
+    (tmp_path / "runs" / "empty").mkdir()
+
+    def browse(path: Path) -> dict[str, Any]:
+        return client.get("/api/hosts/local/browse", params={"path": str(path)}).json()
+
+    listing = browse(tmp_path / "runs")
+    entries = {e["name"]: e for e in listing["entries"]}
+    assert (entries["ckpt"]["model_type"], entries["ckpt"]["state"]) == ("llama", "ready")
+    assert not entries["empty"]["is_checkpoint"]
+    assert browse(tmp_path / "runs" / "ckpt")["folder"]["state"] == "ready"
+    assert (browse(tmp_path / "runs" / "empty")["exists"], browse(tmp_path / "nope")["exists"]) == (True, False)
+
+    if os.name == "posix" and os.geteuid() != 0:
+        (tmp_path / "runs" / "empty").chmod(0)
+        try:
+            assert client.get("/api/hosts/local/browse", params={"path": str(tmp_path / "runs" / "empty")}).status_code == 403
+        finally:
+            (tmp_path / "runs" / "empty").chmod(0o755)
+
+    # The remote script gives the same answer for both, so the page must not claim either.
+    monkeypatch.setattr(ssh_mod, "browse_remote_dir", lambda host, path="~": [])
+    assert client.get("/api/hosts/h100/browse", params={"path": "/x"}).json()["exists"] is None
 
 
 # ---------------------------------------------------------------------------
