@@ -96,7 +96,7 @@ class _SideInternalsData:
 
     final_logits: torch.Tensor  # [V] float32 CPU
     layer_residuals: list[torch.Tensor]  # L x [H] float32 CPU
-    layer_logits: list[torch.Tensor]  # L x [V] float16/float32 CPU
+    layer_logits: list[torch.Tensor]  # L x [V] float32 CPU
     attn_dla_logits: list[torch.Tensor | None]  # L x [2] float32 (tok_a, tok_b)
     mlp_dla_logits: list[torch.Tensor | None]  # L x [2] float32 (tok_a, tok_b)
     dla_residual_rel_error: float = 0.0
@@ -898,22 +898,15 @@ def _project_trace_data(
     mlp_dla_logits: list[torch.Tensor | None] = [None] * num_layers
 
     if trace.lens_available and num_layers > 0:
-        v_size = int(trace.final_logits.shape[0])
-        use_fp16 = v_size > 16384
-
+        # Keep layer logits in float32 (fp16 adds up to ~0.031 logit quantization error at |logit| ~ 32-64)
         # Batch residual logit lens across layers and reuse last_layer_logits from capture verification
         if trace.last_layer_logits is not None:
             if num_layers > 1:
                 prev_proj = project_to_vocab(accessor, torch.stack(trace.layer_residuals[:-1], dim=0))
-                if use_fp16:
-                    prev_proj = prev_proj.half()
                 layer_logits = [prev_proj[i] for i in range(num_layers - 1)]
-            last_p = trace.last_layer_logits
-            layer_logits.append(last_p.half() if use_fp16 else last_p)
+            layer_logits.append(trace.last_layer_logits)
         else:
             all_proj = project_to_vocab(accessor, torch.stack(trace.layer_residuals, dim=0))
-            if use_fp16:
-                all_proj = all_proj.half()
             layer_logits = [all_proj[i] for i in range(num_layers)]
 
         # Batch all attention and MLP deltas into a single 2-token projection

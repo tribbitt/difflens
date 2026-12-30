@@ -1521,3 +1521,41 @@ def test_batched_projection_and_two_row_dla_match_per_row(tiny_checkpoints: dict
             assert torch.allclose(wrapped_out, plain_out, atol=1e-5)
     finally:
         handle.unload()
+
+
+def test_project_trace_keeps_fp32_layer_logits_for_large_vocab() -> None:
+    """Layer logits stay float32 for vocab > 16,384 so large logits do not lose ~0.031 precision to fp16."""
+    from difflens.engine.diff_engine import _project_trace_data
+    from difflens.engine.hooks import ModelAccessor, PositionTrace
+
+    vocab_size, hidden = 20000, 4
+
+    class _LargeVocabStub(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = torch.nn.ModuleList([torch.nn.Identity()])
+            self.lm_head = torch.nn.Linear(hidden, vocab_size, bias=False)
+            with torch.no_grad():
+                self.lm_head.weight.zero_()
+                # At magnitude ~40, fp16 ULP is 0.03125 so 40.0 and 40.01 would collapse to the same fp16 value
+                self.lm_head.weight[0, 0] = 40.0
+                self.lm_head.weight[1, 0] = 40.01
+
+    model = _LargeVocabStub()
+    acc = ModelAccessor(model)
+    res = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    final_logits = model.lm_head(res).detach()
+    trace = PositionTrace(
+        target_pos=0,
+        layer_residuals=[res],
+        attn_deltas=[None],
+        mlp_deltas=[None],
+        final_hidden=res,
+        pre_norm_final=res,
+        norm_scale=1.0,
+        final_logits=final_logits,
+        last_layer_logits=final_logits,
+    )
+    data = _project_trace_data(acc, trace, 0, 1)
+    assert data.layer_logits[0].dtype == torch.float32
+    assert abs(float(data.layer_logits[0][1] - data.layer_logits[0][0]) - 0.01) < 1e-5
