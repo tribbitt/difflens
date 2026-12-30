@@ -27,6 +27,8 @@ from difflens.schemas import (
     StructuredError,
 )
 from difflens.specs import (
+    absolute_if_local_dir,
+    fingerprint_hub_model,
     fingerprint_local_checkpoint,
     parse_model_ref,
     validate_same_host,
@@ -46,6 +48,14 @@ _LOCAL_DIR_PREFIXES = frozenset(
         "weights",
         "lora",
     }
+)
+# Must match `_TOKENIZER_FILES` in engine/loader.py: these decide which tokenizer a LoRA adapter loads.
+_TOKENIZER_FILES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "tokenizer.model",
+    "vocab.json",
+    "spiece.model",
 )
 _DOUBLE_BOS_TEMPLATE_TOKENS = (
     "<|begin_of_text|>",
@@ -352,6 +362,27 @@ def _try_read_hf_cached_json(
     return None
 
 
+def _read_hf_cached_chat_template(repo_id: str, revision: str | None = None) -> tuple[str | None, bool]:
+    """Read `chat_template.jinja` from the local HuggingFace cache only.
+
+    Returns `(template, known)`. `known` is False when the cache cannot tell whether the repo has the file.
+    """
+    try:
+        from huggingface_hub import try_to_load_from_cache  # type: ignore[import-not-found]
+
+        cached = try_to_load_from_cache(repo_id=repo_id, filename="chat_template.jinja", revision=revision)
+    except Exception:
+        return None, False
+    if cached is None:
+        return None, False
+    if not isinstance(cached, str):
+        return None, True  # The cache recorded that the repo does not have this file
+    try:
+        return Path(cached).read_text(encoding="utf-8"), True
+    except OSError:
+        return None, False
+
+
 def _extract_token_str(val: Any) -> str | None:
     if val is None:
         return None
@@ -637,8 +668,7 @@ def _inspect_local_checkpoint_detailed(
     extras = _LocalInspectExtras()
 
     if ref.kind == "hf_hub":
-        fp_raw = f"hf_hub:{ref.path}@{ref.revision or 'main'}"
-        fp = hashlib.sha256(fp_raw.encode("utf-8")).hexdigest()[:16]
+        fp = fingerprint_hub_model(ref.path, ref.revision)
         cfg = _try_read_hf_cached_json(ref.path, "config.json", ref.revision)
         tok_cfg = _try_read_hf_cached_json(ref.path, "tokenizer_config.json", ref.revision)
 
@@ -686,7 +716,13 @@ def _inspect_local_checkpoint_detailed(
                 chat_template_hash = hashlib.sha256(ct_str.encode("utf-8")).hexdigest()[:16]
                 extras.chat_template_text = ct_str
             else:
-                has_chat_template = False
+                jinja, jinja_known = _read_hf_cached_chat_template(ref.path, ref.revision)
+                if jinja and jinja.strip():
+                    has_chat_template = True
+                    chat_template_hash = hashlib.sha256(jinja.encode("utf-8")).hexdigest()[:16]
+                    extras.chat_template_text = jinja
+                elif jinja_known:
+                    has_chat_template = False
             if "add_bos_token" in tok_cfg and isinstance(tok_cfg["add_bos_token"], bool):
                 extras.add_bos_token = tok_cfg["add_bos_token"]
             extras.bos_token_str = _extract_token_str(tok_cfg.get("bos_token"))
@@ -802,6 +838,20 @@ def _inspect_local_checkpoint_detailed(
     if added_tokens_json is None and local_base_dir is not None:
         added_tokens_json = _read_json_if_exists(local_base_dir / "added_tokens.json")
 
+    # A LoRA adapter without tokenizer files loads the tokenizer of its base model, so it also gets the
+    # chat template of the base model. The adapter folder alone says nothing about the template.
+    template_dir: Path | None = tok_dir
+    hub_template: str | None = None
+    template_known = True
+    if is_lora and not any((p / name).is_file() for name in _TOKENIZER_FILES):
+        template_dir = local_base_dir
+        if local_base_dir is None:
+            hub_base = ref.base_model or (adapter_cfg or {}).get("base_model_name_or_path")
+            base_revision = (adapter_cfg or {}).get("revision") or None
+            if isinstance(hub_base, str) and "/" in hub_base:
+                tok_cfg = _try_read_hf_cached_json(hub_base, "tokenizer_config.json", base_revision)
+                hub_template, template_known = _read_hf_cached_chat_template(hub_base, base_revision)
+
     # Chat template
     has_chat_template: bool | None = None
     chat_template_hash: str | None = None
@@ -813,7 +863,7 @@ def _inspect_local_checkpoint_detailed(
             has_chat_template = True
             chat_template_hash = hashlib.sha256(ct_str.encode("utf-8")).hexdigest()[:16]
             extras.chat_template_text = ct_str
-        else:
+        elif template_known:
             has_chat_template = False
 
         if "add_bos_token" in tok_cfg and isinstance(tok_cfg["add_bos_token"], bool):
@@ -828,8 +878,11 @@ def _inspect_local_checkpoint_detailed(
         extras.pad_token_str = extras.pad_token_str or _extract_token_str(special_map.get("pad_token"))
 
     # Also check standalone chat_template.jinja if not in tokenizer_config.json
-    if not has_chat_template and p.is_dir() and (p / "chat_template.jinja").is_file():
-        ct_str = (p / "chat_template.jinja").read_text(encoding="utf-8")
+    if not has_chat_template:
+        jinja_path = template_dir / "chat_template.jinja" if template_dir is not None else None
+        ct_str = hub_template or ""
+        if jinja_path is not None and jinja_path.is_file():
+            ct_str = jinja_path.read_text(encoding="utf-8")
         if ct_str.strip():
             has_chat_template = True
             chat_template_hash = hashlib.sha256(ct_str.encode("utf-8")).hexdigest()[:16]
@@ -1113,6 +1166,13 @@ def _build_vram_remedies(
     return remedies
 
 
+def _with_explicit_base(ref: ModelRef, base_model: str | None) -> ModelRef:
+    if not base_model:
+        return ref
+    base = base_model if ref.kind == "ssh" else absolute_if_local_dir(base_model)
+    return ref.model_copy(update={"base_model": base})
+
+
 def run_preflight(
     model_a: str | ModelRef,
     model_b: str | ModelRef,
@@ -1126,12 +1186,12 @@ def run_preflight(
     t0 = time.perf_counter()
 
     if isinstance(model_a, ModelRef):
-        ref_a = model_a.model_copy(update={"base_model": base_model}) if base_model else model_a
+        ref_a = _with_explicit_base(model_a, base_model)
     else:
         ref_a = parse_model_ref(model_a, base_model=base_model)
 
     if isinstance(model_b, ModelRef):
-        ref_b = model_b.model_copy(update={"base_model": base_model}) if base_model else model_b
+        ref_b = _with_explicit_base(model_b, base_model)
     else:
         ref_b = parse_model_ref(model_b, base_model=base_model)
 

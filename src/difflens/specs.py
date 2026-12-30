@@ -9,13 +9,14 @@ import re
 from pathlib import Path
 from typing import Any
 
-from difflens.schemas import ModelRef
+from difflens.schemas import ModelRef, RunBundle
 
 _SSH_URL_RE = re.compile(r"^ssh://([^/]+)/(.+)$")
 # [user@]host:path (avoid Windows drive letters or URLs with ://)
 _HOST_PATH_RE = re.compile(r"^((?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*):(.+)$")
 _HF_HUB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _VALID_SSH_HOST_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def validate_ssh_host(host: str) -> str:
@@ -24,6 +25,16 @@ def validate_ssh_host(host: str) -> str:
     if not h or h.startswith("-") or not _VALID_SSH_HOST_RE.match(h):
         raise ValueError(f"Invalid SSH host '{host}': must not start with '-' or contain whitespace/shell metacharacters.")
     return h
+
+
+def absolute_if_local_dir(path_or_id: str | None) -> str | None:
+    """Make a relative local directory absolute so a stored run does not depend on the working directory."""
+    if not path_or_id:
+        return path_or_id
+    p = Path(os.path.expanduser(path_or_id))
+    if Path(path_or_id).is_absolute() or not p.is_dir():
+        return path_or_id
+    return str(p.resolve())
 
 
 def parse_model_ref(raw: str, base_model: str | None = None) -> ModelRef:
@@ -43,12 +54,14 @@ def parse_model_ref(raw: str, base_model: str | None = None) -> ModelRef:
         host, rpath = validate_ssh_host(m_url.group(1)), m_url.group(2)
         return ModelRef(raw=raw, kind="ssh", host=host, path=rpath, base_model=base_model, revision=revision)
 
+    local_base = absolute_if_local_dir(base_model)
+
     # Local filesystem path check BEFORE host:path so existing local dirs win
     expanded = os.path.expanduser(s)
     if s.startswith(("/", "./", "../", "~")) or Path(expanded).exists():
         p = Path(expanded).resolve()
         is_lora = (p / "adapter_config.json").exists()
-        detected_base = base_model
+        detected_base = local_base
         if is_lora and not detected_base:
             try:
                 cfg = json.loads((p / "adapter_config.json").read_text(encoding="utf-8"))
@@ -71,7 +84,7 @@ def parse_model_ref(raw: str, base_model: str | None = None) -> ModelRef:
         return ModelRef(raw=raw, kind="ssh", host=host, path=rpath, base_model=base_model, revision=revision)
 
     if _HF_HUB_RE.match(s):
-        return ModelRef(raw=raw, kind="hf_hub", host=None, path=s, base_model=base_model, revision=revision)
+        return ModelRef(raw=raw, kind="hf_hub", host=None, path=s, base_model=local_base, revision=revision)
 
     # Fallback: treat as local path (even if missing, so preflight reports a clear error)
     return ModelRef(
@@ -79,7 +92,7 @@ def parse_model_ref(raw: str, base_model: str | None = None) -> ModelRef:
         kind="local",
         host=None,
         path=str(Path(expanded)),
-        base_model=base_model,
+        base_model=local_base,
         revision=revision,
     )
 
@@ -246,6 +259,65 @@ def fingerprint_local_checkpoint(
                     h.update(f"base_fp:{fingerprint_local_checkpoint(bp_res, _seen=seen)}:".encode())
 
     return h.hexdigest()[:16]
+
+
+def resolve_hub_commit(repo_id: str, revision: str | None = None) -> str | None:
+    """Return the commit SHA for a Hub repo revision from the local HuggingFace cache (never hits the network)."""
+    rev = revision or "main"
+    if _COMMIT_SHA_RE.match(rev):
+        return rev
+    try:
+        from huggingface_hub import constants
+    except Exception:
+        return None
+    ref_file = Path(constants.HF_HUB_CACHE) / f"models--{repo_id.replace('/', '--')}" / "refs" / rev
+    try:
+        sha = ref_file.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return None
+    return sha if _COMMIT_SHA_RE.match(sha) else None
+
+
+def fingerprint_hub_model(repo_id: str, revision: str | None = None) -> str:
+    """Fingerprint a Hub model by its commit SHA when the local cache knows it, else by repo and revision."""
+    resolved = resolve_hub_commit(repo_id, revision) or revision or "main"
+    return hashlib.sha256(f"hf_hub:{repo_id}@{resolved}".encode("utf-8")).hexdigest()[:16]
+
+
+def fingerprint_model_ref(ref: ModelRef) -> str:
+    """Fingerprint a local or Hub model reference.
+
+    Job submission, preflight, and the engine must all use this function. If they compute
+    different values for one model, a finished run is never found again.
+    """
+    if ref.kind == "local":
+        return fingerprint_local_checkpoint(Path(os.path.expanduser(ref.path)), base_model=ref.base_model)
+    if ref.kind == "hf_hub":
+        return fingerprint_hub_model(ref.path, ref.revision)
+    raise ValueError(f"Cannot fingerprint '{ref.raw}' from this machine: probe the SSH host instead.")
+
+
+def checkpoint_changed_error(ref: ModelRef, side: str) -> ValueError:
+    return ValueError(
+        f"CHECKPOINT_CHANGED: Model {side.upper()} at '{ref.path}' changed after this run. "
+        "Run the diff again to compare the current weights."
+    )
+
+
+def check_checkpoints_unchanged(bundle: RunBundle) -> None:
+    """Raise `ValueError("CHECKPOINT_CHANGED: ...")` if a local checkpoint differs from the one the run used.
+
+    Runs that hold no fingerprint for a side are not checked for that side.
+    """
+    first_prompt = next((p for p in bundle.prompts if p.error is None), None)
+    for side, ref in (("a", bundle.model_a), ("b", bundle.model_b)):
+        if ref.kind != "local":
+            continue
+        expected = getattr(first_prompt, f"checkpoint_fingerprint_{side}", None)
+        if expected is None and bundle.preflight is not None:
+            expected = getattr(bundle.preflight, f"model_{side}").fingerprint
+        if expected and fingerprint_model_ref(ref) != expected:
+            raise checkpoint_changed_error(ref, side)
 
 
 def compute_run_fingerprint(

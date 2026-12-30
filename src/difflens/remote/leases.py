@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -13,11 +14,20 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 from difflens.storage import get_difflens_home
 
 _SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+# A lease whose PID is alive but whose process start time cannot be compared stays valid for this
+# long after it expires. After that, the PID was most likely reused by an unrelated process.
+_UNVERIFIED_PID_GRACE_SEC = 24 * 3600
 
 
 class LeaseConflictError(RuntimeError):
@@ -45,6 +55,7 @@ class Lease:
     expires_at: float
     path: Path
     hostname: str = ""
+    process_start: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -55,6 +66,7 @@ class Lease:
             "acquired_at": self.acquired_at,
             "expires_at": self.expires_at,
             "hostname": self.hostname,
+            "process_start": self.process_start,
         }
 
 
@@ -158,6 +170,38 @@ def _pid_is_alive(pid: int) -> bool:
     return not _is_zombie_pid(pid)
 
 
+def _process_start_token(pid: int) -> str | None:
+    """Identify when `pid` started, so a reused PID can be told apart from the original process.
+
+    Returns None when the platform or a sandbox does not allow the lookup.
+    """
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            content = proc_stat.read_text(encoding="utf-8", errors="replace")
+            # The command name can contain spaces, so count fields after its closing parenthesis.
+            # `starttime` is field 22, in clock ticks since boot.
+            start_ticks = content[content.rindex(")") + 1 :].split()[19]
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+            return f"{boot_id}:{start_ticks}"
+        except (OSError, ValueError, IndexError):
+            return None
+
+    try:
+        res = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+            # Fixed locale and time zone: two processes must get the same text for one PID
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+        )
+    except Exception:
+        return None  # The lookup is only an extra check, so it must never stop a job from taking the lease
+    return " ".join(res.stdout.split()) or None if res.returncode == 0 else None
+
+
 def _parse_timestamp(value: Any) -> float | None:
     if isinstance(value, (int, float)):
         return float(value)
@@ -179,18 +223,44 @@ def _is_lease_stale(holder: dict[str, Any], now: float | None = None) -> bool:
     local_host = socket.gethostname()
     is_local = (not holder_host) or (holder_host == local_host)
 
-    # While a local lease holder's PID is still alive, NEVER expire or steal the lease
-    # just because ttl_sec elapsed. Only clean up when PID is dead (or non-local & expired).
+    expires_ts = _parse_timestamp(holder.get("expires_at"))
+
+    # While a local lease holder's process is still alive, NEVER expire or steal the lease
+    # just because ttl_sec elapsed. Only clean up when the process is gone (or non-local & expired).
     if is_local:
         pid = holder.get("pid")
         if isinstance(pid, int):
-            return not _pid_is_alive(pid)
+            if not _pid_is_alive(pid):
+                return True
+            recorded_start = holder.get("process_start")
+            current_start = _process_start_token(pid) if recorded_start else None
+            if recorded_start and current_start:
+                return recorded_start != current_start
+            return expires_ts is not None and now_ts >= expires_ts + _UNVERIFIED_PID_GRACE_SEC
 
-    expires_ts = _parse_timestamp(holder.get("expires_at"))
     if expires_ts is not None and now_ts >= expires_ts:
         return True
 
     return False
+
+
+@contextmanager
+def _lease_guard(lock_path: Path) -> Iterator[None]:
+    """Serialize every change to `lock_path` across processes.
+
+    `O_CREAT | O_EXCL` makes the creation atomic, but not the "read a stale lease, delete it, create
+    a new one" sequence: without this guard, a slow process can delete the lease that a faster
+    process just created. The guard file is never deleted, because its inode is the lock.
+    """
+    if fcntl is None:  # pragma: no cover - Windows fallback
+        yield
+        return
+    with lock_path.with_suffix(".guard").open("a+", encoding="utf-8") as guard_f:
+        fcntl.flock(guard_f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(guard_f.fileno(), fcntl.LOCK_UN)
 
 
 def _read_lock_file(lock_path: Path) -> dict[str, Any] | None:
@@ -215,14 +285,26 @@ def acquire_lease(
 ) -> Lease:
     """Acquire an exclusive file-based lease for `gpu_key`.
 
-    Uses `os.open(..., O_CREAT | O_EXCL)` for atomic acquisition, automatically
-    reclaiming expired or dead-PID leases. Raises `LeaseConflictError` if an
+    Uses `os.open(..., O_CREAT | O_EXCL)` for atomic acquisition under `_lease_guard`, automatically
+    reclaiming expired, dead-PID, or reused-PID leases. Raises `LeaseConflictError` if an
     active lease is held by another run.
     """
     target_dir = _resolve_lease_dir(lease_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     lock_path = target_dir / f"{_sanitize_gpu_key(gpu_key)}.lock"
+    process_start = _process_start_token(os.getpid())
+    with _lease_guard(lock_path):
+        return _acquire_lease_guarded(gpu_key, run_id, owner, ttl_sec, lock_path, process_start)
 
+
+def _acquire_lease_guarded(
+    gpu_key: str,
+    run_id: str,
+    owner: str,
+    ttl_sec: int,
+    lock_path: Path,
+    process_start: str | None,
+) -> Lease:
     pid = os.getpid()
     hostname = socket.gethostname()
 
@@ -238,6 +320,7 @@ def acquire_lease(
             expires_at=expires_at,
             path=lock_path,
             hostname=hostname,
+            process_start=process_start,
         )
         payload = json.dumps(lease.to_dict(), indent=2)
 
@@ -246,14 +329,15 @@ def acquire_lease(
         except FileExistsError:
             holder = _read_lock_file(lock_path)
             if holder is None:
-                # Could be mid-write by a concurrent creator or corrupted/empty lockfile
-                try:
-                    age = time.time() - lock_path.stat().st_mtime
-                except FileNotFoundError:
-                    continue
-                if age < 0.25:
-                    time.sleep(0.05)
-                    continue
+                # Under the guard no other process can be mid-write, so the lockfile is corrupt or empty
+                if fcntl is None:  # pragma: no cover - Windows fallback
+                    try:
+                        age = time.time() - lock_path.stat().st_mtime
+                    except FileNotFoundError:
+                        continue
+                    if age < 0.25:
+                        time.sleep(0.1)
+                        continue
                 # Corrupt/abandoned lockfile
                 try:
                     lock_path.unlink(missing_ok=True)
@@ -293,14 +377,15 @@ def release_lease(lease: Lease) -> None:
     """Release a held lease if the lockfile still belongs to this run."""
     if not lease.path.exists():
         return
-    holder = _read_lock_file(lease.path)
-    if holder is not None and holder.get("run_id") != lease.run_id:
-        # Lockfile was already reclaimed by another run; do not delete it
-        return
-    try:
-        lease.path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    with _lease_guard(lease.path):
+        holder = _read_lock_file(lease.path)
+        if holder is not None and (holder.get("run_id"), holder.get("pid")) != (lease.run_id, lease.pid):
+            # Lockfile was already reclaimed by another run; do not delete it
+            return
+        try:
+            lease.path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def list_active_leases(lease_dir: Path | None = None) -> list[dict[str, Any]]:
@@ -312,15 +397,16 @@ def list_active_leases(lease_dir: Path | None = None) -> list[dict[str, Any]]:
     now = time.time()
     active: list[dict[str, Any]] = []
     for lock_path in sorted(target_dir.glob("*.lock")):
-        holder = _read_lock_file(lock_path)
-        if holder is None:
-            continue
-        if _is_lease_stale(holder, now=now):
-            try:
-                lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            continue
+        with _lease_guard(lock_path):
+            holder = _read_lock_file(lock_path)
+            if holder is None:
+                continue
+            if _is_lease_stale(holder, now=now):
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
         entry = dict(holder)
         entry["lock_path"] = str(lock_path)
         active.append(entry)

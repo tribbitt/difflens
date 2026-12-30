@@ -8,6 +8,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from difflens import jobs as jobs_mod
+from difflens import storage as store_mod
 from difflens.jobs import (
     _coerce_prompts_and_source,
     _compute_job_fingerprint,
@@ -26,6 +29,7 @@ from difflens.jobs import (
 from difflens.remote.leases import (
     LeaseConflictError,
     _pid_is_alive,
+    _process_start_token,
     acquire_lease,
     list_active_leases,
     release_lease,
@@ -49,6 +53,7 @@ from difflens.schemas import (
     CheckSpec,
     CheckpointInspectInfo,
     ExecutionPlan,
+    GpuInfo,
     ModelRef,
     PreflightReport,
     PromptDiffResult,
@@ -1176,3 +1181,521 @@ def test_doctor_host_returns_ok_false_when_required_packages_missing(
     assert remote_doc["reachable"] is True
     assert remote_doc["ok"] is False
     assert set(remote_doc["missing"]) == {"torch", "difflens"}
+
+
+# ---------------------------------------------------------------------------
+# 11. Backbone audit regressions: SSH worker
+# ---------------------------------------------------------------------------
+
+
+def _use_child_as_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_code: str) -> tuple[Path, list[Any]]:
+    """Run `child_code` in place of `ssh`. Returns the hosts config and the list of started processes."""
+    real_popen = subprocess.Popen
+    started: list[Any] = []
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> Any:
+        proc = real_popen([sys.executable, "-c", child_code], **kwargs)
+        started.append(proc)
+        return proc
+
+    hosts_cfg = tmp_path / "hosts.toml"
+    save_host_config("h100", {"python_path": sys.executable}, config_path=hosts_cfg)
+    monkeypatch.setattr("difflens.remote.ssh.subprocess.Popen", fake_popen)
+    return hosts_cfg, started
+
+
+def test_remote_job_survives_output_that_is_not_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-1: one latin-1 byte on stderr stopped the reader, so the full pipe blocked the worker forever."""
+    bundle = _make_sample_bundle(run_id="run_latin1")
+    complete_line = json.dumps({"event": "complete", "bundle": bundle.model_dump(mode="json")})
+    hosts_cfg, started = _use_child_as_ssh(
+        tmp_path,
+        monkeypatch,
+        "import sys; sys.stdin.readline(); "
+        "sys.stdout.buffer.write(b'Bienvenue \\xe9\\n'); sys.stdout.flush(); "
+        "sys.stderr.buffer.write(b'\\xe9' + b'X' * 400000); sys.stderr.flush(); "
+        f"sys.stdout.write({complete_line!r} + '\\n')",
+    )
+    result = run_remote_diff_job("h100", {"run_id": "run_latin1"}, hosts_config_path=hosts_cfg)
+    assert result.run_id == "run_latin1"
+    proc = started[0]
+    assert proc.returncode == 0
+    assert proc.stdin.closed and proc.stdout.closed and proc.stderr.closed
+
+
+def test_remote_job_stops_ssh_when_the_callback_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-1: a failed callback (for example a full disk) must not leave `ssh` running."""
+    hosts_cfg, started = _use_child_as_ssh(
+        tmp_path,
+        monkeypatch,
+        "import sys, time; print('{\"event\": \"progress\"}', flush=True); time.sleep(60)",
+    )
+
+    def _full_disk(_evt: dict[str, Any]) -> None:
+        raise OSError("No space left on device")
+
+    t0 = time.monotonic()
+    with pytest.raises(OSError, match="No space left"):
+        run_remote_diff_job("h100", {"run_id": "run_cb"}, on_event=_full_disk, hosts_config_path=hosts_cfg)
+    assert time.monotonic() - t0 < 10.0
+    proc = started[0]
+    assert proc.returncode is not None and proc.returncode != 0
+    assert proc.stdin.closed and proc.stdout.closed and proc.stderr.closed
+
+
+def test_remote_job_reports_stderr_when_ssh_exits_before_the_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hosts_cfg, _ = _use_child_as_ssh(
+        tmp_path,
+        monkeypatch,
+        "import os, sys; os.close(0); sys.stderr.write('Permission denied (publickey)'); sys.exit(255)",
+    )
+    # Larger than a pipe buffer, so the write itself fails
+    payload = {"run_id": "run_denied", "padding": "x" * 1_000_000}
+    with pytest.raises(RemoteWorkerError, match="code 255.*Permission denied"):
+        run_remote_diff_job("h100", payload, hosts_config_path=hosts_cfg)
+
+
+def test_run_ssh_command_accepts_a_banner_that_is_not_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_ssh = tmp_path / "ssh"
+    fake_ssh.write_text("#!/bin/sh\nprintf 'caf\\351\\n[]\\n'\n", encoding="utf-8")
+    fake_ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    proc = run_ssh_command("h100", "true")
+    assert proc.stdout.splitlines()[-1] == "[]"
+
+
+def test_doctor_uses_the_preflight_gpu_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`doctor` reported 0.0 GB on Apple Silicon while `check` reported the real memory."""
+    mps = GpuInfo(index=0, name="Apple Silicon (MPS)", total_vram_gb=11.84, free_vram_gb=4.19, backend="mps")
+    monkeypatch.setattr("difflens.preflight.detect_local_gpus", lambda: [mps])
+    assert doctor_host("local")["gpus"] == [mps.model_dump()]
+
+    def _broken_probe() -> list[GpuInfo]:
+        raise RuntimeError("driver error")
+
+    monkeypatch.setattr("difflens.preflight.detect_local_gpus", _broken_probe)
+    assert doctor_host("local")["gpus"] == []
+
+
+def test_remote_probe_lora_uses_the_tokenizer_of_its_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "config.json").write_text('{"model_type": "llama"}', encoding="utf-8")
+    (base / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    (base / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+    (base / "added_tokens.json").write_text('{"<think>": 7}', encoding="utf-8")
+    lora = tmp_path / "lora"
+    lora.mkdir()
+    (lora / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": str(base)}), encoding="utf-8")
+
+    def fake_run_ssh(host: str, remote_cmd: str, *, stdin_data: str, timeout: int = 30) -> Any:
+        target = str(lora) if str(lora) in remote_cmd else str(base)
+        return subprocess.run(
+            [sys.executable, "-", target], input=stdin_data, capture_output=True, text=True, timeout=timeout
+        )
+
+    monkeypatch.setattr("difflens.remote.ssh.run_ssh_command", fake_run_ssh)
+    base_info, lora_info = probe_remote_checkpoint("h100", str(base)), probe_remote_checkpoint("h100", str(lora))
+    assert base_info.has_chat_template is True
+    assert lora_info.chat_template_hash == base_info.chat_template_hash
+    assert lora_info.added_tokens == base_info.added_tokens == ["<think>"]
+
+
+# ---------------------------------------------------------------------------
+# 12. Backbone audit regressions: GPU leases
+# ---------------------------------------------------------------------------
+
+
+def _write_lease(lease_dir: Path, **fields: Any) -> Path:
+    lease_dir.mkdir(parents=True, exist_ok=True)
+    lock = lease_dir / "gpu_cuda_0.lock"
+    holder = {"run_id": "run_old", "gpu_key": "gpu:cuda:0", "owner": "cli", "pid": os.getpid(), **fields}
+    lock.write_text(json.dumps(holder), encoding="utf-8")
+    return lock
+
+
+def test_stale_lease_is_given_to_exactly_one_process(tmp_path: Path) -> None:
+    """P1-4: two processes could both reclaim one stale lease, because each deleted the other's new lock."""
+    worker = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from difflens.remote.leases import LeaseConflictError, acquire_lease\n"
+        "root, name = Path(sys.argv[1]), sys.argv[2]\n"
+        "print('ready', flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    trial = line.strip()\n"
+        "    try:\n"
+        "        acquire_lease('gpu:cuda:0', run_id=name, lease_dir=root / trial)\n"
+        "        print('won', flush=True)\n"
+        "    except LeaseConflictError:\n"
+        "        print('lost', flush=True)\n"
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", worker, str(tmp_path), f"run_{i}"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        )
+        for i in range(4)
+    ]
+    try:
+        for p in procs:
+            assert p.stdout is not None and p.stdout.readline() == "ready\n"
+        for trial in range(40):
+            _write_lease(tmp_path / f"t{trial}", pid=99999999, expires_at=0)
+            for p in procs:
+                assert p.stdin is not None
+                p.stdin.write(f"t{trial}\n")
+                p.stdin.flush()
+            outcomes = [p.stdout.readline().strip() for p in procs]  # type: ignore[union-attr]
+            assert sorted(outcomes) == ["lost", "lost", "lost", "won"], f"trial {trial}: {outcomes}"
+    finally:
+        for p in procs:
+            p.communicate(timeout=10)
+
+
+def test_reused_pid_does_not_block_the_gpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-5: an unrelated live process with the PID of an old holder is not the holder."""
+    lease_dir = tmp_path / "leases"
+    monkeypatch.setattr("difflens.remote.leases._pid_is_alive", lambda pid: True)
+    monkeypatch.setattr("difflens.remote.leases._process_start_token", lambda pid: "started today")
+
+    _write_lease(lease_dir, process_start="started before the restart", expires_at=time.time() + 3600)
+    lease = acquire_lease("gpu:cuda:0", run_id="run_new", lease_dir=lease_dir)
+    assert json.loads(lease.path.read_text(encoding="utf-8"))["process_start"] == "started today"
+
+    # The same process keeps its lease, no matter how long ago the lease expired
+    _write_lease(lease_dir, process_start="started today", expires_at=0)
+    with pytest.raises(LeaseConflictError):
+        acquire_lease("gpu:cuda:0", run_id="run_thief", lease_dir=lease_dir)
+
+
+def test_lease_without_a_known_start_time_has_a_time_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lease_dir = tmp_path / "leases"
+    monkeypatch.setattr("difflens.remote.leases._pid_is_alive", lambda pid: True)
+    monkeypatch.setattr("difflens.remote.leases._process_start_token", lambda pid: None)
+    _write_lease(lease_dir, expires_at=time.time() - 60)
+    with pytest.raises(LeaseConflictError):
+        acquire_lease("gpu:cuda:0", run_id="run_new", lease_dir=lease_dir)
+    _write_lease(lease_dir, expires_at=time.time() - 2 * 24 * 3600)
+    assert acquire_lease("gpu:cuda:0", run_id="run_new", lease_dir=lease_dir).run_id == "run_new"
+
+
+def test_process_start_token_is_stable_for_one_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    first = _process_start_token(os.getpid())
+    if first is None:
+        pytest.skip("This environment does not allow reading process start times")
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    assert _process_start_token(os.getpid()) == first
+
+
+# ---------------------------------------------------------------------------
+# 13. Backbone audit regressions: jobs
+# ---------------------------------------------------------------------------
+
+
+class _IdleProc:
+    pid = 345678
+
+    def poll(self) -> int | None:
+        return None
+
+
+def test_from_run_keeps_models_dtype_and_sampling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-3: a repeat run with other settings gives a wrong result with no message."""
+    store = RunStore(home=tmp_path / "store")
+    monkeypatch.setattr(jobs_mod.subprocess, "Popen", lambda *a, **kw: _IdleProc())
+    prev = _make_sample_bundle(run_id="run_prev", fingerprint="fp_prev")
+    prev.model_a = ModelRef(raw="runs/a", kind="local", path=str(tmp_path / "runs" / "a"))
+    prev.model_b = ModelRef(
+        raw="runs/lora", kind="local", path=str(tmp_path / "runs" / "lora"), base_model=prev.model_a.path, is_lora=True
+    )
+    prev.sampling = SamplingConfig(mode="sampled", k=4, max_new_tokens=1024)
+    prev.thresholds = ThresholdConfig(max_guard_regressions=7)
+    prev.metadata = {"dtype": "torch.float32"}
+    store.save_run(prev)
+
+    repeat = start_async_diff_job({"from_run": "run_prev"}, store=store)
+    assert (repeat.model_a.kind, repeat.model_a.path) == ("local", prev.model_a.path)
+    assert repeat.model_a.raw == prev.model_a.path  # Never a relative path that can turn into a Hub ID
+    assert (repeat.model_b.path, repeat.model_b.base_model) == (prev.model_b.path, prev.model_a.path)
+    assert repeat.sampling == prev.sampling
+    assert repeat.thresholds == prev.thresholds
+    assert repeat.metadata["dtype"] == "fp32"
+    saved = json.loads((store.run_dir(repeat.run_id) / "job_params.json").read_text(encoding="utf-8"))
+    assert saved["dtype"] == "fp32"
+    assert saved["model_b"]["base_model"] == prev.model_a.path
+
+    # The same relative text means the same checkpoint, and explicit settings win over the earlier run
+    changed = start_async_diff_job(
+        {
+            "from_run": "run_prev",
+            "model_a": "runs/a",
+            "model_b": "org/other-model",
+            "dtype": "fp16",
+            "sampling": {"k": 2},
+        },
+        store=store,
+    )
+    assert changed.model_a.path == prev.model_a.path
+    assert (changed.model_b.kind, changed.model_b.path) == ("hf_hub", "org/other-model")
+    assert changed.metadata["dtype"] == "fp16"
+    assert (changed.sampling.k, changed.sampling.max_new_tokens) == (2, 1024)
+
+
+def test_worker_that_cannot_start_marks_the_run_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-12: the run stayed "running" with no PID and blocked every identical request."""
+    store = RunStore(home=tmp_path / "store")
+    params = {"model_a": "/tmp/a", "model_b": "/tmp/b", "prompts": [{"id": "p1", "prompt": "hi"}]}
+
+    def _no_process(*_a: Any, **_kw: Any) -> Any:
+        raise OSError("Too many open files")
+
+    with monkeypatch.context() as m:
+        m.setattr(jobs_mod.subprocess, "Popen", _no_process)
+        with pytest.raises(OSError, match="Too many open files"):
+            start_async_diff_job(params, store=store)
+
+    [failed] = store.list_runs()
+    assert failed.status == "failed"
+    assert failed.error is not None
+    assert failed.error.error_code == "WORKER_START_FAILED"
+    assert "Too many open files" in failed.error.message
+
+    monkeypatch.setattr(jobs_mod.subprocess, "Popen", lambda *a, **kw: _IdleProc())
+    retry = start_async_diff_job(params, store=store)
+    assert retry.run_id != failed.run_id
+    assert retry.status == "running"
+
+
+@pytest.mark.parametrize("cached_before", [True, False])
+def test_finished_hub_run_is_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached_before: bool) -> None:
+    """P1-9: the second identical request for a Hub pair must return the finished run."""
+    from huggingface_hub import constants
+
+    from difflens.specs import fingerprint_model_ref, parse_model_ref
+
+    hub = tmp_path / "hub"
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(hub))
+
+    def _download() -> None:
+        for name in ("a", "b"):
+            refs = hub / f"models--org--{name}" / "refs"
+            refs.mkdir(parents=True, exist_ok=True)
+            (refs / "main").write_text(name * 40, encoding="utf-8")
+
+    if cached_before:
+        _download()
+
+    class _DownloadingEngine:
+        def __init__(self, ref_a: ModelRef, ref_b: ModelRef) -> None:
+            pass
+
+        def run_diff(self, prompts: list[Any]) -> RunBundle:
+            _download()
+            return _make_sample_bundle()
+
+    def _hub_preflight(ref_a: ModelRef, ref_b: ModelRef, _params: dict[str, Any]) -> PreflightReport:
+        infos = [
+            CheckpointInspectInfo(ref=r, exists=True, format="hf_hub", fingerprint=fingerprint_model_ref(r))
+            for r in (ref_a, ref_b)
+        ]
+        return PreflightReport(ok=True, model_a=infos[0], model_b=infos[1])
+
+    monkeypatch.setattr(jobs_mod, "_run_preflight_if_available", _hub_preflight)
+    monkeypatch.setitem(sys.modules, "difflens.engine.diff_engine", MagicMock(DiffEngine=_DownloadingEngine))
+    monkeypatch.setattr(jobs_mod, "resolve_gpu_lease_key", lambda gpu: "gpu:cpu")
+
+    store = RunStore(home=tmp_path / "store")
+    params = {"model_a": "org/a", "model_b": "org/b", "prompts": [{"id": "p1", "prompt": "hi"}]}
+    with monkeypatch.context() as m:
+        m.setattr(jobs_mod.subprocess, "Popen", lambda *a, **kw: _IdleProc())
+        first = start_async_diff_job(params, store=store)
+    done = execute_job(first.run_id, home=store.home)
+    assert done.status == "completed", done.error
+    assert start_async_diff_job(params, store=store).run_id == first.run_id
+    assert parse_model_ref("org/a").kind == "hf_hub"
+
+
+def test_finished_job_keeps_the_settings_that_live_inspection_needs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _Engine:
+        def __init__(self, ref_a: ModelRef, ref_b: ModelRef) -> None:
+            pass
+
+        def run_diff(self, prompts: list[Any]) -> RunBundle:
+            return _make_sample_bundle()
+
+    monkeypatch.setitem(sys.modules, "difflens.engine.diff_engine", MagicMock(DiffEngine=_Engine))
+    monkeypatch.setattr(jobs_mod, "resolve_gpu_lease_key", lambda gpu: "gpu:cpu")
+    store = RunStore(home=tmp_path / "store")
+    with monkeypatch.context() as m:
+        m.setattr(jobs_mod.subprocess, "Popen", lambda *a, **kw: _IdleProc())
+        queued = start_async_diff_job(
+            {
+                "model_a": "/tmp/a",
+                "model_b": "/tmp/b",
+                "prompts": [{"id": "p1", "prompt": "hi"}],
+                "sequential": True,
+                "gpu_index": 3,
+                "skip_preflight": True,
+            },
+            store=store,
+        )
+    done = execute_job(queued.run_id, home=store.home)
+    assert done.status == "completed", done.error
+    assert (done.metadata["sequential"], done.metadata["gpu_index"], done.metadata["dtype"]) == (True, 3, "bf16")
+
+
+# ---------------------------------------------------------------------------
+# 14. Backbone audit regressions: progress of an active run
+# ---------------------------------------------------------------------------
+
+
+def _prompt_result(i: int, **fields: Any) -> PromptDiffResult:
+    return PromptDiffResult(prompt_id=f"p{i}", prompt_text=f"prompt {i}", text_a="x", text_b="x", **fields)
+
+
+def _start_active_run(store: RunStore, status: str = "running") -> RunBundle:
+    bundle = _make_sample_bundle(run_id="run_active", fingerprint="fp_active", status=status)
+    bundle.prompts = []
+    store.save_run(bundle)
+    return bundle
+
+
+def test_progress_updates_do_not_rewrite_earlier_results(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-10: each finished prompt rewrote all earlier ones, so 100 prompts took 117 seconds."""
+    store = RunStore(home=tmp_path / "store")
+    _start_active_run(store, status="queued")
+    run_json_before = store.run_file("run_active").read_bytes()
+    index_before = store.index_path.read_bytes()
+
+    written: list[tuple[str, int]] = []
+    real_write = store_mod._atomic_write_text
+
+    def _spy_write(path: Path, text: str) -> None:
+        written.append((path.name, len(text)))
+        real_write(path, text)
+
+    monkeypatch.setattr(store_mod, "_atomic_write_text", _spy_write)
+    payload = "y" * 20_000
+    for i in range(30):
+        store.update_progress(
+            "run_active",
+            RunProgress(stage="running", completed_prompts=i + 1, total_prompts=30),
+            prompt_result=_prompt_result(i, rendered_prompt_a=payload),
+        )
+
+    assert store.run_file("run_active").read_bytes() == run_json_before
+    assert store.index_path.read_bytes() == index_before
+    # One prompt file and one short progress file per prompt, whatever came before
+    assert len(written) == 60
+    assert max(size for _, size in written) < 30_000
+
+    loaded = store.load_run("run_active")
+    assert loaded.status == "running"
+    assert loaded.progress.completed_prompts == 30
+    assert [p.prompt_id for p in loaded.prompts] == [f"p{i}" for i in range(30)]
+
+    # A repeated prompt replaces its result and keeps its place
+    store.update_progress(
+        "run_active", RunProgress(stage="running"), prompt_result=_prompt_result(3, check_delta="pass->fail")
+    )
+    loaded = store.load_run("run_active")
+    assert len(loaded.prompts) == 30
+    assert loaded.prompts[3].check_delta == "pass->fail"
+
+    # The run list shows the live state
+    [row] = store.list_run_summaries()
+    assert row["status"] == "running"
+    assert row["total_prompts"] == 30
+    assert row["outcomes"]["broke"] == 1 and row["outcomes"]["same"] == 29
+
+    # The next save puts everything into run.json
+    loaded.status = "completed"
+    store.save_run(loaded)
+    assert not store.live_file("run_active").exists()
+    assert not store.live_prompts_dir("run_active").exists()
+    final = store.load_run("run_active")
+    assert final.status == "completed" and len(final.prompts) == 30
+    assert store.list_run_summaries()[0]["status"] == "completed"
+
+
+def test_live_files_left_by_a_crash_do_not_change_a_newer_run(tmp_path: Path) -> None:
+    store = RunStore(home=tmp_path / "store")
+    bundle = _start_active_run(store)
+    store.update_progress("run_active", RunProgress(stage="running"), prompt_result=_prompt_result(0))
+    live_text = store.live_file("run_active").read_text(encoding="utf-8")
+
+    bundle.status = "completed"
+    bundle.prompts = [_prompt_result(1), _prompt_result(2)]
+    store.save_run(bundle)
+    # As if the process stopped after it wrote run.json and before it deleted the live files
+    store.live_file("run_active").write_text(live_text, encoding="utf-8")
+    loaded = store.load_run("run_active")
+    assert loaded.status == "completed"
+    assert [p.prompt_id for p in loaded.prompts] == ["p1", "p2"]
+
+
+def test_annotation_during_an_active_run_keeps_live_results(tmp_path: Path) -> None:
+    store = RunStore(home=tmp_path / "store")
+    _start_active_run(store)
+    store.update_progress("run_active", RunProgress(stage="running"), prompt_result=_prompt_result(0))
+    store.add_annotation("run_active", Annotation(prompt_id="p0", label="noise", note="n"))
+    loaded = store.load_run("run_active")
+    assert [p.prompt_id for p in loaded.prompts] == ["p0"]
+    assert [a.note for a in loaded.annotations] == ["n"]
+
+
+def test_readers_never_see_fewer_prompts_while_a_run_is_saved(tmp_path: Path) -> None:
+    store = RunStore(home=tmp_path / "store")
+    _start_active_run(store)
+    stop = threading.Event()
+    counts: list[int] = []
+    errors: list[BaseException] = []
+
+    def _read() -> None:
+        try:
+            while not stop.is_set():
+                counts.append(len(store.load_run("run_active").prompts))
+        except BaseException as exc:
+            errors.append(exc)
+
+    reader = threading.Thread(target=_read)
+    reader.start()
+    try:
+        for i in range(40):
+            bundle = store.load_run("run_active")
+            if not bundle.prompts:
+                store.update_progress("run_active", RunProgress(stage="running"), prompt_result=_prompt_result(0))
+                bundle = store.load_run("run_active")
+            store.save_run(bundle)
+            store.update_progress("run_active", RunProgress(stage="running"), prompt_result=_prompt_result(i + 1))
+    finally:
+        stop.set()
+        reader.join(timeout=10)
+    assert not errors
+    assert counts == sorted(counts)
+
+
+def test_update_progress_for_a_missing_run_creates_nothing(tmp_path: Path) -> None:
+    store = RunStore(home=tmp_path / "store")
+    with pytest.raises(FileNotFoundError):
+        store.update_progress("run_missing", RunProgress(stage="running"))
+    assert not store.run_dir("run_missing").exists()
+
+
+def test_failed_prompt_is_not_shown_as_unchanged(tmp_path: Path) -> None:
+    store = RunStore(home=tmp_path / "store")
+    bundle = _make_sample_bundle(run_id="run_failed_prompt")
+    bundle.prompts = [PromptDiffResult(prompt_id="p1", prompt_text="x", error="ValueError: bad template")]
+    store.save_run(bundle)
+    [row] = store.list_run_summaries()
+    assert row["outcomes"]["unreliable"] == 1 and row["outcomes"]["same"] == 0
+    assert row["non_finite_prompts"] == 0

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import struct
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -13,14 +16,33 @@ import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
+from difflens.checks import (
+    evaluate_check,
+    evaluate_checks,
+    load_suite,
+    pin_prompt_to_suite,
+    summarize_coverage_and_verdict,
+)
 from difflens.preflight import (
     detect_local_gpus,
     inspect_local_checkpoint,
     run_preflight,
 )
 from difflens.results_diff import load_results_jsonl, run_results_diff
-from difflens.schemas import GpuInfo
-from difflens.specs import parse_model_ref
+from difflens.schemas import (
+    CheckSpec,
+    GpuInfo,
+    PreflightReport,
+    PromptDiffResult,
+    PromptItem,
+    RunBundle,
+)
+from difflens.specs import (
+    check_checkpoints_unchanged,
+    fingerprint_hub_model,
+    fingerprint_model_ref,
+    parse_model_ref,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -956,3 +978,262 @@ def test_preflight_explicit_base_precedence_and_fix_hint_flag(tmp_path: Path) ->
     assert rep_override.execution_plan is not None
     assert rep_override.execution_plan.strategy == "lora_hot_swap"
 
+
+# ---------------------------------------------------------------------------
+# Backbone audit regressions: suites and checks
+# ---------------------------------------------------------------------------
+
+
+def test_pin_to_suite_without_trailing_newline_keeps_suite_readable(tmp_path: Path) -> None:
+    """P0-5: the new record must start on its own line."""
+    suite = tmp_path / "suite.jsonl"
+    suite.write_text('{"id":"a","prompt":"hi"}', encoding="utf-8")
+
+    pin_prompt_to_suite(suite, PromptItem(id="b", prompt="yo"))
+    items, _, _ = load_suite(suite)
+    assert [(i.id, i.prompt) for i in items] == [("a", "hi"), ("b", "yo")]
+    assert suite.read_text(encoding="utf-8").endswith("\n")
+
+    # A second pin of the same ID replaces the entry in place
+    pin_prompt_to_suite(suite, PromptItem(id="a", prompt="changed"))
+    items, _, _ = load_suite(suite)
+    assert [(i.id, i.prompt) for i in items] == [("a", "changed"), ("b", "yo")]
+
+
+def test_pin_keeps_blank_lines_and_permissions_and_creates_folders(tmp_path: Path) -> None:
+    # A row without an ID gets its ID from its line number, so blank lines must stay
+    suite = tmp_path / "suite.jsonl"
+    suite.write_text('\n{"prompt":"no id"}\n', encoding="utf-8")
+    suite.chmod(0o640)
+    pin_prompt_to_suite(suite, PromptItem(id="new", prompt="x"))
+    assert [i.id for i in load_suite(suite)[0]] == ["p2", "new"]
+    assert suite.stat().st_mode & 0o777 == 0o640
+
+    nested_yaml = tmp_path / "missing" / "folder" / "difflens.yaml"
+    dest = pin_prompt_to_suite(nested_yaml, PromptItem(id="n", prompt="x"))
+    assert dest.parent == nested_yaml.parent
+    assert [i.id for i in load_suite(nested_yaml)[0]] == ["n"]
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\u0085"])
+def test_unicode_line_separators_do_not_split_jsonl_records(tmp_path: Path, sep: str) -> None:
+    """P1-8: only a newline ends a JSONL record."""
+    text = f"first{sep}second"
+    suite = tmp_path / "suite.jsonl"
+    pin_prompt_to_suite(suite, PromptItem(id="u", prompt=text))
+    pin_prompt_to_suite(suite, PromptItem(id="v", prompt="plain"))
+    assert [i.prompt for i in load_suite(suite)[0]] == [text, "plain"]
+
+    results = tmp_path / "results.jsonl"
+    results.write_text(json.dumps({"id": "u", "output": text}, ensure_ascii=False) + "\n", encoding="utf-8")
+    rows = load_results_jsonl(results)
+    assert [r["output"] for r in rows] == [text]
+
+
+def test_suite_row_that_is_not_an_object_names_the_line(tmp_path: Path) -> None:
+    suite = tmp_path / "suite.jsonl"
+    suite.write_text('{"id":"a","prompt":"hi"}\n[1, 2]\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Line 2"):
+        load_suite(suite)
+
+
+@pytest.mark.parametrize(
+    ("spec", "text", "passed"),
+    [
+        (CheckSpec(type="contains", value=0), "the answer is seven", False),
+        (CheckSpec(type="contains", value=0), "the answer is 0", True),
+        (CheckSpec(type="not_contains", value=0), "seven", True),
+        (CheckSpec(type="not_contains", value=0), "0", False),
+        (CheckSpec(type="exact_match", value=0), "0", True),
+        (CheckSpec(type="regex", value=0), "a 0", True),
+        (CheckSpec(type="regex", value=0), "a", False),
+        (CheckSpec(type="max_length", value=0), "x" * 400, False),
+        (CheckSpec(type="min_length", value=0), "", True),
+        # Unset values keep their defaults
+        (CheckSpec(type="max_length"), "x" * 400, True),
+        (CheckSpec(type="min_length"), "", False),
+        (CheckSpec(type="contains", pattern="abc"), "xabcx", True),
+    ],
+)
+def test_check_value_zero_is_a_real_value(spec: CheckSpec, text: str, passed: bool) -> None:
+    """P1-7: `value: 0` is not the same as no value."""
+    assert evaluate_check(spec, text).passed is passed
+
+
+def test_invalid_check_does_not_stop_the_other_checks() -> None:
+    """P1-6: a bad regex gives a failed outcome that is marked as an error, and the verdict says so."""
+    outcomes, passed = evaluate_checks(
+        [
+            CheckSpec(type="regex", pattern="[unclosed", name="bad_regex"),
+            CheckSpec(type="max_length", value="many", name="bad_limit"),
+            CheckSpec(type="contains", value="ok", name="good"),
+        ],
+        "ok",
+    )
+    assert passed is False
+    assert [(o.name, o.passed, o.error) for o in outcomes] == [
+        ("bad_regex", False, True),
+        ("bad_limit", False, True),
+        ("good", True, False),
+    ]
+    assert "invalid regex check" in outcomes[0].detail
+
+    prompts = [
+        PromptDiffResult(prompt_id="p1", prompt_text="x", checks_a=outcomes, checks_b=outcomes),
+        PromptDiffResult(prompt_id="p2", prompt_text="y", error="ValueError: System role not supported"),
+    ]
+    coverage, verdict = summarize_coverage_and_verdict(prompts)
+    assert coverage.total_prompts == 2
+    assert coverage.failed_prompts == 1
+    assert "1 of 2 prompt(s) could not run (p2)" in verdict
+    assert "2 check(s) are invalid (bad_limit, bad_regex)" in verdict
+    assert "0 check regressions across 1 evaluated prompts" in verdict
+
+
+# ---------------------------------------------------------------------------
+# Backbone audit regressions: fingerprints, chat templates, lazy torch
+# ---------------------------------------------------------------------------
+
+
+def test_changed_local_checkpoint_is_detected_for_an_old_run(tmp_path: Path) -> None:
+    """P0-3: layers for an old run must never come from weights that a later training run wrote."""
+    ckpt_a = _make_hf_safetensors_ckpt(tmp_path / "a", weight_seed=1)
+    ckpt_b = _make_hf_safetensors_ckpt(tmp_path / "b", weight_seed=2)
+    ref_a, ref_b = parse_model_ref(str(ckpt_a)), parse_model_ref(str(ckpt_b))
+    report = PreflightReport(
+        ok=True,
+        model_a=inspect_local_checkpoint(ref_a),
+        model_b=inspect_local_checkpoint(ref_b),
+    )
+    # Preflight, job submission, and the engine must agree on the fingerprint
+    assert report.model_a.fingerprint == fingerprint_model_ref(ref_a)
+    bundle = RunBundle(run_id="run_old", fingerprint="fp", model_a=ref_a, model_b=ref_b, preflight=report)
+    from_prompt = bundle.model_copy(
+        update={
+            "preflight": None,
+            "prompts": [
+                PromptDiffResult(
+                    prompt_id="p1", prompt_text="x", checkpoint_fingerprint_b=fingerprint_model_ref(ref_b)
+                )
+            ],
+        }
+    )
+    check_checkpoints_unchanged(bundle)
+    check_checkpoints_unchanged(from_prompt)
+
+    _make_hf_safetensors_ckpt(tmp_path / "b", weight_seed=3)
+    for changed in (bundle, from_prompt):
+        with pytest.raises(ValueError, match="^CHECKPOINT_CHANGED: Model B"):
+            check_checkpoints_unchanged(changed)
+    # A run without any fingerprint cannot be checked
+    check_checkpoints_unchanged(bundle.model_copy(update={"preflight": None}))
+
+
+def _write_hf_cache_ref(cache: Path, repo_id: str, sha: str) -> Path:
+    repo_dir = cache / f"models--{repo_id.replace('/', '--')}"
+    (repo_dir / "refs").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "refs" / "main").write_text(sha, encoding="utf-8")
+    snapshot = repo_dir / "snapshots" / sha
+    snapshot.mkdir(parents=True, exist_ok=True)
+    return snapshot
+
+
+def test_hub_fingerprint_is_the_same_everywhere_and_follows_the_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-9: preflight and job submission must give one Hub model one fingerprint."""
+    from huggingface_hub import constants
+
+    from difflens.jobs import _quick_ref_fingerprint
+
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
+    ref = parse_model_ref("org/tiny")
+    before = fingerprint_hub_model("org/tiny")
+    assert _quick_ref_fingerprint(ref) == (before, True)
+    assert inspect_local_checkpoint(ref).fingerprint == before
+
+    _write_hf_cache_ref(tmp_path / "hub", "org/tiny", "a" * 40)
+    at_commit_a = fingerprint_hub_model("org/tiny")
+    assert at_commit_a == fingerprint_hub_model("org/tiny", "a" * 40)
+    _write_hf_cache_ref(tmp_path / "hub", "org/tiny", "b" * 40)
+    assert fingerprint_hub_model("org/tiny") not in {before, at_commit_a}
+
+
+def test_lora_inherits_chat_template_file_of_its_base(tmp_path: Path) -> None:
+    """P1-11: transformers 5 saves the template in `chat_template.jinja`, not in tokenizer_config.json."""
+    base = _make_hf_safetensors_ckpt(tmp_path / "base", chat_template=None)
+    (base / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+    lora = _make_lora_ckpt(tmp_path / "lora", base_model=str(base))
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        report = run_preflight(str(base), str(lora))
+        assert report.model_b.has_chat_template is True
+        assert report.model_b.chat_template_hash == report.model_a.chat_template_hash
+        assert not any(f.code == "CHAT_TEMPLATE_MISMATCH" for f in report.findings)
+
+        # An adapter with its own tokenizer uses its own template, so a real difference is still reported
+        _write_json(lora / "tokenizer_config.json", {"chat_template": "{{ other }}"})
+        report = run_preflight(str(base), str(lora))
+        assert any(f.code == "CHAT_TEMPLATE_MISMATCH" for f in report.findings)
+
+
+def test_lora_on_hub_base_inherits_the_cached_chat_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    snapshot = _write_hf_cache_ref(tmp_path / "hub", "org/base", "c" * 40)
+    _write_json(snapshot / "config.json", {"model_type": "llama"})
+    _write_json(snapshot / "tokenizer_config.json", {"eos_token": "</s>"})
+
+    def fake_cache(repo_id: str, filename: str, revision: str | None = None, **_: Any) -> str | None:
+        path = snapshot / filename
+        return str(path) if repo_id == "org/base" and path.is_file() else None
+
+    monkeypatch.setattr("huggingface_hub.try_to_load_from_cache", fake_cache)
+    lora = _make_lora_ckpt(tmp_path / "lora", base_model="org/base")
+
+    # The template file is not in the cache, so its presence is unknown on both sides
+    assert inspect_local_checkpoint(parse_model_ref("org/base")).has_chat_template is None
+    assert inspect_local_checkpoint(parse_model_ref(str(lora))).has_chat_template is None
+
+    (snapshot / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+    base_info = inspect_local_checkpoint(parse_model_ref("org/base"))
+    lora_info = inspect_local_checkpoint(parse_model_ref(str(lora)))
+    assert base_info.has_chat_template is True and lora_info.has_chat_template is True
+    assert base_info.chat_template_hash == lora_info.chat_template_hash
+
+
+def test_relative_base_model_becomes_absolute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-3: a stored run must mean the same models from any working directory."""
+    base = _make_hf_safetensors_ckpt(tmp_path / "runs" / "base")
+    lora = _make_lora_ckpt(tmp_path / "runs" / "lora", base_model="org/original-base")
+    monkeypatch.chdir(tmp_path)
+    ref = parse_model_ref("runs/lora", base_model="runs/base")
+    assert (ref.path, ref.base_model) == (str(lora.resolve()), str(base.resolve()))
+    assert parse_model_ref("h100:runs/lora", base_model="runs/base").base_model == "runs/base"
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        report = run_preflight("runs/base", ref, base_model="runs/base")
+    assert report.model_b.fingerprint == fingerprint_model_ref(ref)
+
+
+def test_snippets_import_does_not_load_torch() -> None:
+    """The snippet generator must work where torch is missing or aborts on import (for example a sandbox)."""
+    code = (
+        "import sys; sys.modules['torch'] = None\n"
+        "from difflens.engine.snippets import generate_repro_snippet\n"
+        "import difflens.engine\n"
+        "assert difflens.engine.generate_repro_snippet is generate_repro_snippet\n"
+        "assert 'difflens.engine.diff_engine' not in sys.modules\n"
+        "try:\n"
+        "    difflens.engine.no_such_name\n"
+        "except AttributeError:\n"
+        "    print('ok')\n"
+    )
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": src_dir},
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "ok"

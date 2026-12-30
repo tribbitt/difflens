@@ -197,6 +197,7 @@ class CheckOutcome(BaseModel):
     name: str
     passed: bool
     detail: str = ""
+    error: bool = False  # The check itself is invalid (for example a bad regex), so `passed` says nothing about the model
 
 
 class SegmentSpan(BaseModel):
@@ -243,6 +244,7 @@ class TokenDiff(BaseModel):
     top_k_b: list[TokenCandidate] = Field(default_factory=list)
     new_vocab_mass_a: float = 0.0
     new_vocab_mass_b: float = 0.0
+    oov_side: Literal["a", "b", "both", "none"] = "none"  # Model(s) whose vocabulary does not have `token_id`
 
 
 class TopKDeltaItem(BaseModel):
@@ -306,7 +308,8 @@ class TokenInternals(BaseModel):
     lens_last_layer_error: float | None = None
     top_k_delta: list[TopKDeltaItem] = Field(default_factory=list)
     delta_logit_lens: list[LayerLensPoint] = Field(default_factory=list)
-    inflection_layer: int | None = None
+    inflection_layer: int | None = None  # First layer from which the logit gap stays at its final side and scale
+    largest_step_layer: int | None = None  # Layer with the largest one-layer change of the logit gap
     inflection_summary: str = ""
     residual_shift: list[LayerResidualPoint] = Field(default_factory=list)
     block_dla: list[LayerDLAPoint] = Field(default_factory=list)
@@ -315,6 +318,9 @@ class TokenInternals(BaseModel):
     dla_residual_rel_error: float | None = None
     dla_summary: str = ""
     peak_layer_band: list[int] = Field(default_factory=list)
+    # Input positions where a side got a substitute token because it has no embedding for the real one
+    oov_input_tokens_a: int = 0
+    oov_input_tokens_b: int = 0
 
 
 class RebranchResult(BaseModel):
@@ -327,6 +333,8 @@ class RebranchResult(BaseModel):
     stop_reason_b: Literal["eos", "max_tokens", "loop", "unknown"] = "unknown"
     tokens_generated_a: int = 0
     tokens_generated_b: int = 0
+    oov_input_tokens_a: int = 0
+    oov_input_tokens_b: int = 0
 
 
 class PromptDiffResult(BaseModel):
@@ -335,6 +343,7 @@ class PromptDiffResult(BaseModel):
     category: str | None = None
     prompt_text: str
     original_prompt: PromptItem | None = None
+    error: str | None = None  # Set when this prompt could not run; all measurements are then empty
     rendered_prompt_a: str | None = None
     rendered_prompt_b: str | None = None
     rendered_prompt_match: bool = True
@@ -377,6 +386,13 @@ class PromptDiffResult(BaseModel):
     noise_floor_kl: float = 0.0
     has_non_finite_logits: bool = False
     non_finite_side: Literal["a", "b", "both", "none"] = "none"
+    oov_input_tokens_a: int = 0
+    oov_input_tokens_b: int = 0
+    lockstep_caution: str | None = None
+
+    # Fingerprints of the local checkpoints that produced this result
+    checkpoint_fingerprint_a: str | None = None
+    checkpoint_fingerprint_b: str | None = None
 
     # Raw token IDs for exact teacher forcing / rebranching / snippet export
     prompt_token_ids: list[int] = Field(default_factory=list)
@@ -426,6 +442,7 @@ class CoverageSummary(BaseModel):
     unmatched_a: int = 0
     unmatched_b: int = 0
     non_finite_prompts: int = 0
+    failed_prompts: int = 0
     suite_source: str = "smoke_pack"
     untested_note: str = ""
 

@@ -39,7 +39,10 @@ def get_difflens_home(home: str | Path | None = None) -> Path:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    """Write text to path atomically via same-directory temporary file + os.replace."""
+    """Write text to path atomically via same-directory temporary file + os.replace.
+
+    An existing file keeps its permissions.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=str(path.parent),
@@ -52,6 +55,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+        if path.exists():
+            shutil.copymode(path, tmp_path)
         os.replace(tmp_path, path)
     except Exception:
         try:
@@ -61,9 +66,15 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
-    """Atomically write JSON data so concurrent readers / SSE never observe partial writes."""
-    serialized = json.dumps(data, indent=2, ensure_ascii=False)
+def _atomic_write_json(path: Path, data: Any, *, compact: bool = False) -> None:
+    """Atomically write JSON data so concurrent readers / SSE never observe partial writes.
+
+    `compact` leaves out the indentation, which is several times faster and smaller for large runs.
+    """
+    if compact:
+        serialized = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+    else:
+        serialized = json.dumps(data, indent=2, ensure_ascii=False)
     _atomic_write_text(path, serialized)
 
 
@@ -73,8 +84,18 @@ def _validate_run_id(run_id: str) -> str:
     return run_id
 
 
+_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
 class RunStore:
-    """Filesystem-backed offline-first store for DiffLens RunBundles."""
+    """Filesystem-backed offline-first store for DiffLens RunBundles.
+
+    While a run is active, `update_progress` writes only small files next to `run.json`:
+    `live.json` (progress and one short entry per finished prompt) and `prompts/<n>.json`
+    (one finished prompt each). `load_run` merges them, and the next `save_run` puts everything
+    into `run.json` and deletes them. `live.json` names the `run.json` version it belongs to
+    (`base`), so files left by a crash are never merged into a newer `run.json`.
+    """
 
     def __init__(self, home: str | Path | None = None) -> None:
         self.home = get_difflens_home(home)
@@ -97,6 +118,12 @@ class RunStore:
 
     def annotations_file(self, run_id: str) -> Path:
         return self.run_dir(run_id) / "annotations.json"
+
+    def live_file(self, run_id: str) -> Path:
+        return self.run_dir(run_id) / "live.json"
+
+    def live_prompts_dir(self, run_id: str) -> Path:
+        return self.run_dir(run_id) / "prompts"
 
     # ------------------------------------------------------------------
     # Index helpers
@@ -148,6 +175,8 @@ class RunStore:
     @staticmethod
     def _prompt_outcome(p: PromptDiffResult) -> str:
         """Classify a prompt into an explainable outcome key matching frontend `promptStatus`."""
+        if p.error is not None:
+            return "unreliable"
         has_non_finite = bool(p.has_non_finite_logits)
         if not has_non_finite and p.mean_kl is not None and not math.isfinite(p.mean_kl):
             has_non_finite = True
@@ -166,7 +195,17 @@ class RunStore:
         return "same"
 
     @classmethod
-    def _bundle_summary(cls, bundle: RunBundle) -> dict[str, Any]:
+    def _live_prompt_entry(cls, p: PromptDiffResult, file_name: str) -> dict[str, Any]:
+        return {
+            "prompt_id": p.prompt_id,
+            "file": file_name,
+            "outcome": cls._prompt_outcome(p),
+            "failed": p.error is not None,
+            "mean_kl": float(p.mean_kl) if p.mean_kl is not None and math.isfinite(p.mean_kl) else None,
+        }
+
+    @staticmethod
+    def _outcome_counts(entries: list[dict[str, Any]]) -> dict[str, Any]:
         outcomes = {
             "unreliable": 0,
             "broke": 0,
@@ -175,18 +214,18 @@ class RunStore:
             "changed": 0,
             "same": 0,
         }
-        top_kl: float | None = None
-        non_finite_prompts = 0
-        for p in bundle.prompts:
-            key = cls._prompt_outcome(p)
-            outcomes[key] += 1
-            if key == "unreliable":
-                non_finite_prompts += 1
-            elif p.mean_kl is not None and math.isfinite(p.mean_kl):
-                val = float(p.mean_kl)
-                if top_kl is None or val > top_kl:
-                    top_kl = val
+        for e in entries:
+            outcomes[e["outcome"]] += 1
+        kls = [e["mean_kl"] for e in entries if e["outcome"] != "unreliable" and e["mean_kl"] is not None]
+        return {
+            "outcomes": outcomes,
+            "top_kl": max(kls, default=None),
+            "non_finite_prompts": sum(1 for e in entries if e["outcome"] == "unreliable" and not e["failed"]),
+        }
 
+    @classmethod
+    def _bundle_summary(cls, bundle: RunBundle) -> dict[str, Any]:
+        counts = cls._outcome_counts([cls._live_prompt_entry(p, "") for p in bundle.prompts])
         return {
             "run_id": bundle.run_id,
             "fingerprint": bundle.fingerprint,
@@ -200,10 +239,10 @@ class RunStore:
             "total_prompts": bundle.coverage.total_prompts or len(bundle.prompts),
             "guard_regressions": bundle.coverage.guard_regressions,
             "regressions_total": bundle.coverage.regressions_total,
-            "outcomes": outcomes,
-            "top_kl": top_kl,
+            "outcomes": counts["outcomes"],
+            "top_kl": counts["top_kl"],
             "noise_floor_kl": bundle.noise_floor_kl,
-            "non_finite_prompts": non_finite_prompts,
+            "non_finite_prompts": counts["non_finite_prompts"],
             "progress": bundle.progress.model_dump(mode="json"),
         }
 
@@ -266,25 +305,92 @@ class RunStore:
                             seen.add(key)
                     bundle.annotations = merged
             _atomic_write_json(afile, [a.model_dump(mode="json") for a in bundle.annotations])
-            _atomic_write_json(rfile, bundle.model_dump(mode="json"))
+            _atomic_write_json(rfile, bundle.model_dump(mode="json"), compact=True)
+            self._clear_live_unlocked(bundle.run_id)
 
         self._index_upsert(bundle)
         return rfile
 
-    def load_run(self, run_id: str) -> RunBundle:
-        """Load a RunBundle by ID, syncing persisted annotations from annotations.json."""
+    # ------------------------------------------------------------------
+    # Live progress files of an active run
+    # ------------------------------------------------------------------
+
+    def _clear_live_unlocked(self, run_id: str) -> None:
+        self.live_file(run_id).unlink(missing_ok=True)
+        shutil.rmtree(self.live_prompts_dir(run_id), ignore_errors=True)
+
+    def _read_live(self, run_id: str, base: str) -> dict[str, Any] | None:
+        """Return `live.json` if it belongs to the `run.json` version saved at `base`."""
+        try:
+            live = json.loads(self.live_file(run_id).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return live if isinstance(live, dict) and live.get("base") == base else None
+
+    def _read_run_json(self, run_id: str) -> tuple[dict[str, Any], tuple[int, int]]:
+        """Read `run.json` and identify the exact file version that was read."""
         rfile = self.run_file(run_id)
         if not rfile.is_file():
             raise FileNotFoundError(f"Run '{run_id}' not found in {self.runs_dir}")
+        with rfile.open(encoding="utf-8") as f:
+            st = os.fstat(f.fileno())
+            return json.loads(f.read()), (st.st_ino, st.st_mtime_ns)
 
-        raw = json.loads(rfile.read_text(encoding="utf-8"))
+    def _read_merged(self, run_id: str) -> tuple[dict[str, Any], tuple[int, int]]:
+        """Read `run.json` merged with the live progress files that belong to it."""
+        raw, version = self._read_run_json(run_id)
+        live = self._read_live(run_id, str(raw.get("updated_at")))
+        if live is not None:
+            raw["status"] = live["status"]
+            raw["progress"] = live["progress"]
+            raw["updated_at"] = live["updated_at"]
+            if live["prompts"]:
+                pdir = self.live_prompts_dir(run_id)
+                raw["prompts"] = [
+                    json.loads((pdir / e["file"]).read_text(encoding="utf-8")) for e in live["prompts"]
+                ]
+        return raw, version
+
+    def _load_run_unlocked(self, run_id: str) -> RunBundle:
+        raw, _ = self._read_merged(run_id)
+        return self._bundle_with_annotations(run_id, raw)
+
+    def _bundle_with_annotations(self, run_id: str, raw: dict[str, Any]) -> RunBundle:
         bundle = RunBundle.model_validate(raw)
-
-        afile = self.annotations_file(run_id)
-        if afile.is_file():
-            anns = self._read_annotations_unlocked(run_id)
-            bundle.annotations = anns
+        if self.annotations_file(run_id).is_file():
+            bundle.annotations = self._read_annotations_unlocked(run_id)
         return bundle
+
+    def load_run(self, run_id: str) -> RunBundle:
+        """Load a RunBundle by ID, syncing persisted annotations from annotations.json."""
+        rfile = self.run_file(run_id)
+        # Readers take no lock, so a slow read never blocks the engine. If `save_run` replaced
+        # `run.json` during the read, the merged result can miss prompts: read again.
+        for _attempt in range(3):
+            try:
+                raw, version = self._read_merged(run_id)
+                st = rfile.stat()
+            except FileNotFoundError:
+                if not rfile.is_file():
+                    raise
+                continue
+            if (st.st_ino, st.st_mtime_ns) == version:
+                return self._bundle_with_annotations(run_id, raw)
+        with self._run_lock(run_id):
+            return self._load_run_unlocked(run_id)
+
+    def _with_live_summary(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """Add the current progress of an active run to its index entry."""
+        if entry.get("status") in _TERMINAL_STATUSES:
+            return entry
+        live = self._read_live(str(entry["run_id"]), str(entry.get("updated_at")))
+        if live is None:
+            return entry
+        entry.update(status=live["status"], progress=live["progress"], updated_at=live["updated_at"])
+        if live["prompts"]:
+            entry.update(self._outcome_counts(live["prompts"]))
+            entry["total_prompts"] = max(int(entry.get("total_prompts") or 0), len(live["prompts"]))
+        return entry
 
     def list_run_summaries(self, limit: int = 50) -> list[dict[str, Any]]:
         """Fast O(index) run summary listing without deserializing full run.json files."""
@@ -297,7 +403,7 @@ class RunStore:
                 continue
             rid = raw_entry.get("run_id")
             if rid and all(k in raw_entry for k in required_keys):
-                run_entries.append(dict(raw_entry))
+                run_entries.append(self._with_live_summary(dict(raw_entry)))
                 indexed_ids.add(str(rid))
 
         if self.runs_dir.is_dir():
@@ -377,9 +483,20 @@ class RunStore:
         progress: RunProgress,
         prompt_result: PromptDiffResult | None = None,
     ) -> None:
-        """Atomically update run progress and optionally append/replace a prompt result."""
+        """Atomically update run progress and optionally append/replace a prompt result.
+
+        The cost does not grow with the size of the earlier prompt results.
+        """
+        if not self.run_file(run_id).is_file():
+            raise FileNotFoundError(f"Run '{run_id}' not found in {self.runs_dir}")
         with self._run_lock(run_id):
-            bundle = self.load_run(run_id)
+            base, _ = self._read_run_json(run_id)
+            if not base.get("prompts"):
+                self._write_live_unlocked(run_id, base, progress, prompt_result)
+                return
+
+            # `run.json` already holds results (for example a finished run): update it directly.
+            bundle = self._load_run_unlocked(run_id)
             bundle.progress = progress
             if progress.stage in {"preflight", "loading", "running", "internals"} and bundle.status == "queued":
                 bundle.status = "running"
@@ -395,13 +512,48 @@ class RunStore:
                 if not replaced:
                     bundle.prompts.append(prompt_result)
 
-            _atomic_write_json(self.run_file(run_id), bundle.model_dump(mode="json"))
+            _atomic_write_json(self.run_file(run_id), bundle.model_dump(mode="json"), compact=True)
+            self._clear_live_unlocked(run_id)
         self._index_upsert(bundle)
+
+    def _write_live_unlocked(
+        self,
+        run_id: str,
+        base: dict[str, Any],
+        progress: RunProgress,
+        prompt_result: PromptDiffResult | None,
+    ) -> None:
+        base_version = str(base.get("updated_at"))
+        live = self._read_live(run_id, base_version)
+        if live is None:
+            self._clear_live_unlocked(run_id)
+            live = {"base": base_version, "status": base.get("status"), "prompts": []}
+
+        if prompt_result is not None:
+            entries: list[dict[str, Any]] = live["prompts"]
+            idx = next(
+                (i for i, e in enumerate(entries) if e["prompt_id"] == prompt_result.prompt_id),
+                len(entries),
+            )
+            entry = self._live_prompt_entry(prompt_result, f"{idx:06d}.json")
+            # Write the prompt file first, so `live.json` never names a file that does not exist
+            _atomic_write_json(
+                self.live_prompts_dir(run_id) / entry["file"],
+                prompt_result.model_dump(mode="json"),
+                compact=True,
+            )
+            entries[idx : idx + 1] = [entry]
+
+        if progress.stage in {"preflight", "loading", "running", "internals"} and live["status"] == "queued":
+            live["status"] = "running"
+        live["progress"] = progress.model_dump(mode="json")
+        live["updated_at"] = utcnow_iso()
+        _atomic_write_json(self.live_file(run_id), live, compact=True)
 
     def add_annotation(self, run_id: str, annotation: Annotation) -> RunBundle:
         """Append an annotation to annotations.json under per-run lock without clobbering run.json."""
         with self._run_lock(run_id):
-            bundle = self.load_run(run_id)
+            bundle = self._load_run_unlocked(run_id)
             anns = list(bundle.annotations)
             anns.append(annotation)
             _atomic_write_json(

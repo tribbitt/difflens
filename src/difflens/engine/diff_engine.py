@@ -6,9 +6,10 @@ import math
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterator, Literal
 
 import torch
 import torch.nn as nn
@@ -26,7 +27,10 @@ from difflens.checks import (
 from difflens.engine.hooks import (
     ModelAccessor,
     PositionTrace,
+    _unwrap_peft_model,
     capture_position_trace,
+    clamp_token_ids,
+    input_vocab_size,
     project_linear_delta_to_vocab,
     project_to_vocab,
 )
@@ -34,6 +38,7 @@ from difflens.engine.loader import (
     ModelHandle,
     get_vram_stats,
     load_model_pair,
+    release_exception_frames,
     render_prompt,
 )
 from difflens.schemas import (
@@ -56,7 +61,7 @@ from difflens.schemas import (
     TopKDeltaItem,
     utcnow_iso,
 )
-from difflens.specs import compute_run_fingerprint, fingerprint_local_checkpoint
+from difflens.specs import checkpoint_changed_error, compute_run_fingerprint, fingerprint_model_ref
 
 ProgressCallback = Callable[[RunProgress, PromptDiffResult | None], None]
 
@@ -64,6 +69,9 @@ _NOISE_FLOOR_MIN = 1e-3
 _NON_FINITE_KL_SENTINEL = 100.0
 _NON_FINITE_JS_SENTINEL = 0.693147  # ln(2)
 _DLA_CONSERVATION_MAX_REL_ERR = 0.15
+_MIN_SPLIT_LOGIT_GAP = 0.5  # Below this, a logit gap is too small to call a split
+_FLAT_MAX_SHARE = 0.10  # Layers count as flat while the gap is at most this share of the final gap
+_LASTING_MIN_SHARE = 0.25  # A gap lasts when its final value is at least this share of its peak
 _LARGE_VOCAB_FP16_THRESHOLD = 32768
 _SEQ_LOGITS_RAM_BUDGET_BYTES = 256 * 1024 * 1024
 
@@ -99,6 +107,29 @@ class _SideInternalsData:
     def __post_init__(self) -> None:
         if self.component_kinds is None:
             self.component_kinds = [None] * len(self.layer_residuals)
+
+
+@dataclass
+class _LockstepPlan:
+    """Which raw token IDs both models score for one prompt."""
+
+    source: Literal["a", "b", "none"]
+    prompt_ids: list[int]
+    completion_ids: list[int]
+    oov_b: int = 0
+
+
+@dataclass
+class _SideACapture:
+    """Model A half of one token's internals, kept until Model B is loaded (sequential mode)."""
+
+    prompt_result: PromptDiffResult
+    token_pos: int
+    side: Literal["a", "b"]
+    token_a_id: int
+    token_b_id: int
+    data_a: _SideInternalsData
+    oov_a: int
 
 
 @dataclass
@@ -219,6 +250,13 @@ def _ensure_nonempty_prompt_ids(prompt_ids: list[int], tokenizer: PreTrainedToke
     return [int(fallback_id)]
 
 
+def _token_id_limit(model: nn.Module) -> int:
+    """Return the first token ID that `model` cannot use as input."""
+    vocab_size = ModelAccessor(model).vocab_size
+    rows = input_vocab_size(model)
+    return vocab_size if rows is None else min(vocab_size, rows)
+
+
 def _collect_eos_ids(model: nn.Module, tokenizer: PreTrainedTokenizerBase) -> set[int]:
     ids: set[int] = set()
     for src in (
@@ -235,6 +273,59 @@ def _collect_eos_ids(model: nn.Module, tokenizer: PreTrainedTokenizerBase) -> se
     return ids
 
 
+@contextmanager
+def _generation_config_override(model: nn.Module, config: GenerationConfig) -> Iterator[None]:
+    """Replace the model's own `generation_config` while `generate()` runs.
+
+    `generate()` fills in values from the model's own config, even when the caller passes a config.
+    transformers 4.50 to 4.57 also does this for each passed value that equals the global default, so
+    `do_sample=False` turns into the `do_sample=True` of the model. The only safe way to give A and B
+    the same settings is to hide their own configs during the call.
+    """
+    base = _unwrap_peft_model(model)
+    # A PEFT wrapper copies its own attribute to the base model at the start of `generate()`
+    targets = [model] if base is model else [model, base]
+    saved = [("generation_config" in vars(t), vars(t).get("generation_config")) for t in targets]
+    try:
+        for t in targets:
+            t.generation_config = config
+        yield
+    finally:
+        for t, (was_set, previous) in zip(targets, saved):
+            if was_set:
+                t.generation_config = previous
+            else:
+                vars(t).pop("generation_config", None)
+
+
+def _build_generation_config(
+    sampling: SamplingConfig,
+    *,
+    pad_token_id: int,
+    eos_token_id: int | list[int] | None,
+) -> GenerationConfig:
+    """Build the generation settings that both models get, with every sampling filter set explicitly."""
+    if sampling.mode == "sampled":
+        mode_kwargs: dict[str, Any] = {
+            "do_sample": True,
+            "temperature": max(float(sampling.temperature), 1e-5),
+            "top_p": float(sampling.top_p),
+            "top_k": 0,  # Off. `None` means "not set", which `generate()` replaces with 50
+        }
+    else:
+        mode_kwargs = {"do_sample": False, "temperature": None, "top_p": None, "top_k": None}
+    return GenerationConfig(
+        **mode_kwargs,
+        typical_p=None,
+        min_p=None,
+        repetition_penalty=1.0,
+        no_repeat_ngram_size=0,
+        max_new_tokens=int(sampling.max_new_tokens),
+        pad_token_id=pad_token_id,
+        eos_token_id=eos_token_id,
+    )
+
+
 def _generate_one(
     model: nn.Module,
     tokenizer: PreTrainedTokenizerBase,
@@ -245,6 +336,12 @@ def _generate_one(
 ) -> _GenOutput:
     """Run greedy or deterministic sampled generation from exact raw token IDs."""
     prompt_ids = _ensure_nonempty_prompt_ids(prompt_ids, tokenizer)
+    vocab_limit = input_vocab_size(model)
+    if vocab_limit is not None and max(prompt_ids) >= vocab_limit:
+        raise ValueError(
+            f"Prompt token ID {max(prompt_ids)} is outside the model's {vocab_limit}-row input embedding. "
+            "The tokenizer has tokens that the model was never resized for."
+        )
     input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
     attention_mask = torch.ones_like(input_ids)
 
@@ -261,31 +358,9 @@ def _generate_one(
         torch.manual_seed(seed)
         if device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
-        gen_cfg = GenerationConfig(
-            do_sample=True,
-            temperature=max(float(sampling.temperature), 1e-5),
-            top_p=float(sampling.top_p),
-            top_k=None,
-            repetition_penalty=1.0,
-            no_repeat_ngram_size=0,
-            max_new_tokens=int(sampling.max_new_tokens),
-            pad_token_id=int(pad_id),
-            eos_token_id=eos_cfg,
-        )
-    else:
-        gen_cfg = GenerationConfig(
-            do_sample=False,
-            temperature=None,
-            top_p=None,
-            top_k=None,
-            repetition_penalty=1.0,
-            no_repeat_ngram_size=0,
-            max_new_tokens=int(sampling.max_new_tokens),
-            pad_token_id=int(pad_id),
-            eos_token_id=eos_cfg,
-        )
+    gen_cfg = _build_generation_config(sampling, pad_token_id=int(pad_id), eos_token_id=eos_cfg)
 
-    with torch.no_grad():
+    with torch.no_grad(), _generation_config_override(model, gen_cfg):
         out = model.generate(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -320,6 +395,20 @@ def _generate_for_prompt(
         for i in range(num_samples)
     ]
     return _PromptSideGen(primary=outputs[0], all_outputs=outputs)
+
+
+def _plan_lockstep(
+    ids_a: list[int],
+    ids_b: list[int],
+    gen_a: _PromptSideGen,
+    gen_b: _PromptSideGen,
+) -> _LockstepPlan:
+    """Score Model B's answer, or Model A's answer when B gave none."""
+    if gen_b.primary.token_ids:
+        return _LockstepPlan("b", ids_b, gen_b.primary.token_ids)
+    if gen_a.primary.token_ids:
+        return _LockstepPlan("a", ids_a, gen_a.primary.token_ids)
+    return _LockstepPlan("none", ids_b, [])
 
 
 def _forward_completion_logits(
@@ -359,6 +448,9 @@ def _estimate_noise_floor(
     if not sample_ids:
         return floor
     short_ids = sample_ids[: min(len(sample_ids), 16)]
+    vocab_limit = input_vocab_size(model)
+    if vocab_limit is not None and max(short_ids) >= vocab_limit:
+        return floor
     inp = torch.tensor([short_ids], dtype=torch.long, device=device)
     try:
         with torch.no_grad():
@@ -573,6 +665,9 @@ def _compute_lockstep_token_diffs_with_health(
 
         prob_a_tok = float(pa_full[tid].item()) if tid < v_a else 0.0
         prob_b_tok = float(pb_full[tid].item()) if tid < v_b else 0.0
+        oov_side: Literal["a", "b", "both", "none"] = (
+            "both" if tid >= max(v_a, v_b) else ("a" if tid >= v_a else ("b" if tid >= v_b else "none"))
+        )
 
         diffs.append(
             TokenDiff(
@@ -599,6 +694,7 @@ def _compute_lockstep_token_diffs_with_health(
                 top_k_b=top_k_b,
                 new_vocab_mass_a=round(new_mass_a, 6),
                 new_vocab_mass_b=round(new_mass_b, 6),
+                oov_side=oov_side,
             )
         )
 
@@ -629,6 +725,127 @@ def _compute_lockstep_token_diffs(
         thresholds=thresholds,
     )
     return diffs
+
+
+def _summarize_inflection(
+    gaps: list[float],
+    *,
+    choices_differ_at_end: bool,
+) -> tuple[int | None, int | None, str]:
+    """Describe where the A/B logit gap appears across layers.
+
+    `gaps[l]` is the Delta Logit Lens value at layer `l`. `choices_differ_at_end` says whether A and B
+    prefer different tokens at the last layer. Returns `(split_layer, largest_step_layer, summary)`.
+
+    The split layer is the first layer from which the gap keeps the sign of the final gap and at least
+    half of its size. It is None when the models do not split or when the gap closes again.
+    """
+    last = len(gaps) - 1
+    peak_layer = max(range(len(gaps)), key=lambda l: abs(gaps[l]))
+    peak, final = gaps[peak_layer], gaps[last]
+    if abs(peak) < 1e-5:
+        return None, None, "Identical logits across all layers (Δ=0.00)"
+
+    steps = [gaps[0]] + [gaps[l] - gaps[l - 1] for l in range(1, len(gaps))]
+    step_layer = max(range(len(steps)), key=lambda l: abs(steps[l]))
+    if not choices_differ_at_end:
+        if abs(peak) < _MIN_SPLIT_LOGIT_GAP:
+            return None, step_layer, f"No meaningful split: the largest gap is {peak:+.2f} logit at L{peak_layer}"
+        if abs(final) < _LASTING_MIN_SHARE * abs(peak):
+            return (
+                None,
+                step_layer,
+                f"No lasting split: the gap peaks at L{peak_layer} ({peak:+.2f} logit) "
+                f"and closes to {final:+.2f} at L{last}",
+            )
+
+    split = last
+    while split > 0 and gaps[split - 1] * final > 0 and abs(gaps[split - 1]) >= 0.5 * abs(final):
+        split -= 1
+
+    before = "L0" if split == 1 else f"L0-L{split - 1}"
+    largest_before = max((abs(g) for g in gaps[:split]), default=0.0)
+    if split == 0:
+        prefix = "Splits at L0"
+    elif largest_before <= _FLAT_MAX_SHARE * abs(final):
+        prefix = f"Flat {before} -> Splits at L{split}"
+    else:
+        prefix = f"Not flat {before} (gap up to {largest_before:.2f}) -> Splits at L{split}"
+    details = [f"gap {gaps[split]:+.2f} logit"]
+    if split != last:
+        details.append(f"{final:+.2f} at L{last}")
+    if step_layer != split:
+        details.append(f"largest step {steps[step_layer]:+.2f} at L{step_layer}")
+    return split, step_layer, f"{prefix} ({', '.join(details)})"
+
+
+def _dla_component_label(attn: float, mlp: float, direction: float, seq_label: str) -> str:
+    """Name the sublayer that pushes in `direction` (+1 or -1), given signed contributions."""
+    attn_push, mlp_push = attn * direction, mlp * direction
+    if mlp_push > 0 and mlp_push >= 1.5 * attn_push:
+        return "MLP"
+    if attn_push > 0 and attn_push >= 1.5 * mlp_push:
+        return seq_label
+    return f"{seq_label}+MLP"
+
+
+def _seq_label(points: list[LayerDLAPoint]) -> str:
+    """Accurate component label for SSM / Recurrent vs Attention blocks (P2-2)."""
+    kinds = {k for p in points for k in (p.component_kind_a, p.component_kind_b) if k}
+    if kinds == {"ssm"}:
+        return "SSM"
+    if kinds == {"recurrent"}:
+        return "Recurrent"
+    if "ssm" in kinds or "recurrent" in kinds:
+        return "SeqMixer"
+    return "Attn"
+
+
+def _summarize_block_dla(block_dla: list[LayerDLAPoint], *, shift: float) -> tuple[list[int], str]:
+    """Name the blocks that drive the A -> B logit shift, and the strongest block that works against it.
+
+    A positive contribution pushes toward Model B's choice, a negative one pushes against it. `shift` is
+    the real shift of the final logits. Only blocks with its sign can be its cause, so the peak band
+    holds only those. Returns `(peak_layer_band, summary)`.
+    """
+    totals = [p.total_delta_logit or 0.0 for p in block_dla]
+    total_abs = sum(abs(t) for t in totals)
+    if total_abs <= 1e-8:
+        return [], "Identical logits across all blocks (0% shift)"
+
+    direction = 1.0 if (shift if shift != 0.0 else sum(totals)) >= 0 else -1.0
+    if not any(t * direction > 0 for t in totals):
+        direction = -direction
+    pushes = [t * direction for t in totals]
+    peak = max(range(len(pushes)), key=lambda l: pushes[l])
+    band = [l for l in (peak - 1, peak, peak + 1) if 0 <= l < len(pushes) and pushes[l] >= 0.35 * pushes[peak]]
+
+    points = [block_dla[l] for l in band]
+    comp = _dla_component_label(
+        sum(p.attn_delta_logit or 0.0 for p in points),
+        sum(p.mlp_delta_logit or 0.0 for p in points),
+        direction,
+        _seq_label(points),
+    )
+    band_str = f"L{band[0]}" if len(band) == 1 else f"L{band[0]}-L{band[-1]}"
+    toward, against = "toward Model B's choice", "against Model B's choice"
+    share_pct = sum(pushes[l] for l in band) / total_abs * 100.0
+    summary = (
+        f"Peak: {band_str} {comp} pushes {toward if direction > 0 else against} "
+        f"({sum(totals[l] for l in band):+.2f} logit, {share_pct:.0f}% of all block movement)"
+    )
+
+    opposing = min(range(len(pushes)), key=lambda l: pushes[l])
+    if pushes[opposing] <= -0.35 * pushes[peak]:
+        p = block_dla[opposing]
+        opp_comp = _dla_component_label(
+            p.attn_delta_logit or 0.0, p.mlp_delta_logit or 0.0, -direction, _seq_label([p])
+        )
+        summary += (
+            f"; opposed by L{opposing} {opp_comp}, which pushes {against if direction > 0 else toward} "
+            f"({totals[opposing]:+.2f} logit)"
+        )
+    return band, summary
 
 
 def _choose_comparison_tokens(
@@ -737,6 +954,9 @@ def _assemble_token_internals(
     data_b: _SideInternalsData,
     tokenizer_a: PreTrainedTokenizerBase,
     tokenizer_b: PreTrainedTokenizerBase,
+    *,
+    oov_input_tokens_a: int = 0,
+    oov_input_tokens_b: int = 0,
 ) -> TokenInternals:
     """Combine Model A and Model B side traces into a complete `TokenInternals` object."""
     la_final = torch.nan_to_num(data_a.final_logits.float(), nan=-1e9, posinf=1e4, neginf=-1e9)
@@ -828,31 +1048,31 @@ def _assemble_token_internals(
                 )
             )
 
+    # Compared tokens that one side has no logit for: their logit counts as 0 on that side
+    missing_note = "".join(
+        f" (Model {name} has no logit for token ID {tid}; it counts as 0)"
+        for name, size in (("A", v_a), ("B", v_b))
+        for tid in dict.fromkeys((token_a_id, token_b_id))
+        if tid >= size
+    )
+
     inflection_layer: int | None = None
+    largest_step_layer: int | None = None
     inflection_summary = ""
     if not lens_available:
         inflection_summary = lens_unavailable_reason or "Logit lens unavailable on this architecture"
     elif delta_logit_lens:
-        max_abs_diff = max(abs(pt.delta_logit_diff) for pt in delta_logit_lens)
-        if max_abs_diff < 1e-5:
-            inflection_layer = None
-            inflection_summary = "Identical logits across all layers (Δ=0.00)"
-        else:
-            jumps: list[float] = []
-            for idx, pt in enumerate(delta_logit_lens):
-                prev = delta_logit_lens[idx - 1].delta_logit_diff if idx > 0 else 0.0
-                jumps.append(pt.delta_logit_diff - prev)
-            best_l = max(range(len(jumps)), key=lambda i: abs(jumps[i]))
-            inflection_layer = best_l
-            best_jump = jumps[best_l]
-            if best_l == 0:
-                inflection_summary = f"Diverges at L0 ({best_jump:+.2f} logit)"
-            elif best_l == 1:
-                inflection_summary = f"Flat L0 -> Splits at L1 ({best_jump:+.2f} logit)"
-            else:
-                inflection_summary = f"Flat L0-L{best_l - 1} -> Splits at L{best_l} ({best_jump:+.2f} logit)"
+        end = delta_logit_lens[-1]
+        inflection_layer, largest_step_layer, inflection_summary = _summarize_inflection(
+            [pt.delta_logit_diff for pt in delta_logit_lens],
+            choices_differ_at_end=(
+                (end.logit_a_token_b - end.logit_a_token_a) * (end.logit_b_token_b - end.logit_b_token_a) < 0
+            ),
+        )
+        if largest_step_layer is not None:
             if layer_count_mismatch:
                 inflection_summary += f" (truncated to shared L0-L{num_layers - 1}; A has {num_layers_a}L, B has {num_layers_b}L)"
+            inflection_summary += missing_note
 
     # Residual stream shift (cosine_sim is None when hidden dimensions differ)
     residual_shift: list[LayerResidualPoint] = []
@@ -908,6 +1128,7 @@ def _assemble_token_internals(
             top_k_delta=top_k_delta,
             delta_logit_lens=delta_logit_lens,
             inflection_layer=inflection_layer,
+            largest_step_layer=largest_step_layer,
             inflection_summary=inflection_summary,
             residual_shift=residual_shift,
             block_dla=[],
@@ -916,6 +1137,8 @@ def _assemble_token_internals(
             dla_residual_rel_error=round(rel_err, 4),
             dla_summary="DLA unavailable (lens/conservation check failed)",
             peak_layer_band=[],
+            oov_input_tokens_a=oov_input_tokens_a,
+            oov_input_tokens_b=oov_input_tokens_b,
         )
 
     # Block DLA (Attention/Mixer + MLP delta logit contribution to tok_B - tok_A).
@@ -963,58 +1186,17 @@ def _assemble_token_internals(
     peak_layer_band: list[int] = []
     dla_summary = ""
     if block_dla:
-        abs_totals = [abs(p.total_delta_logit or 0.0) for p in block_dla]
-        total_abs = sum(abs_totals)
         if layer_count_mismatch:
             dla_summary = (
                 f"Layer counts differ (A={num_layers_a}L vs B={num_layers_b}L); "
                 f"showing unaligned shared prefix L0-L{num_layers - 1} without peak share."
             )
-        elif total_abs <= 1e-8:
-            dla_summary = "Identical logits across all blocks (0% shift)"
         else:
-            peak_l = max(range(len(abs_totals)), key=lambda i: abs_totals[i])
-            peak_val = abs_totals[peak_l]
-            band = [peak_l]
-            for neighbor in (peak_l - 1, peak_l + 1):
-                if 0 <= neighbor < len(abs_totals) and peak_val > 0 and abs_totals[neighbor] >= 0.35 * peak_val:
-                    band.append(neighbor)
-            peak_layer_band = sorted(band)
-
-            band_abs = sum(abs_totals[i] for i in peak_layer_band)
-            share_pct = band_abs / total_abs * 100.0
-            band_attn = sum(abs(block_dla[i].attn_delta_logit or 0.0) for i in peak_layer_band)
-            band_mlp = sum(abs(block_dla[i].mlp_delta_logit or 0.0) for i in peak_layer_band)
-
-            # Accurate component label for SSM / Recurrent vs Attention blocks (P2-2)
-            band_kinds = {
-                k
-                for i in peak_layer_band
-                for k in (block_dla[i].component_kind_a, block_dla[i].component_kind_b)
-                if k
-            }
-            if band_kinds == {"ssm"}:
-                seq_label = "SSM"
-            elif band_kinds == {"recurrent"}:
-                seq_label = "Recurrent"
-            elif "ssm" in band_kinds or "recurrent" in band_kinds:
-                seq_label = "SeqMixer"
-            else:
-                seq_label = "Attn"
-
-            if band_mlp >= 1.5 * band_attn:
-                comp = "MLP"
-            elif band_attn >= 1.5 * band_mlp:
-                comp = seq_label
-            else:
-                comp = f"{seq_label}+MLP"
-
-            band_str = (
-                f"L{peak_layer_band[0]}"
-                if len(peak_layer_band) == 1
-                else f"L{peak_layer_band[0]}-L{peak_layer_band[-1]}"
+            peak_layer_band, dla_summary = _summarize_block_dla(
+                block_dla, shift=delta_logit_lens[-1].delta_logit_diff
             )
-            dla_summary = f"Peak: {band_str} {comp} ({share_pct:.0f}% of logit shift)"
+            if peak_layer_band:
+                dla_summary += missing_note
 
     return TokenInternals(
         token_ref=f"{prompt_id}.{side}.t{token_pos}",
@@ -1035,6 +1217,7 @@ def _assemble_token_internals(
         top_k_delta=top_k_delta,
         delta_logit_lens=delta_logit_lens,
         inflection_layer=inflection_layer,
+        largest_step_layer=largest_step_layer,
         inflection_summary=inflection_summary,
         residual_shift=residual_shift,
         block_dla=block_dla,
@@ -1043,6 +1226,8 @@ def _assemble_token_internals(
         dla_residual_rel_error=round(rel_err, 4),
         dla_summary=dla_summary,
         peak_layer_band=peak_layer_band,
+        oov_input_tokens_a=oov_input_tokens_a,
+        oov_input_tokens_b=oov_input_tokens_b,
     )
 
 
@@ -1088,12 +1273,41 @@ def _select_top_n_candidates(
     return selected
 
 
-def _fingerprint_ref(ref: ModelRef, preflight_fp: str | None = None) -> str:
-    if preflight_fp:
-        return preflight_fp
-    if ref.kind == "local":
-        return fingerprint_local_checkpoint(Path(ref.path))
-    return f"{ref.kind}:{ref.path}@{ref.revision or 'main'}"
+def _is_fatal_engine_error(exc: BaseException) -> bool:
+    """True for errors that would also stop every later prompt: out of memory, or a broken CUDA context."""
+    oom_cls = getattr(torch, "OutOfMemoryError", None)
+    if isinstance(exc, MemoryError) or (isinstance(oom_cls, type) and isinstance(exc, oom_cls)):
+        return True
+    text = str(exc).lower()
+    return "out of memory" in text or "device-side assert" in text or "cuda error" in text
+
+
+def _describe_error(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _failed_prompt_result(item: PromptItem, error: str) -> PromptDiffResult:
+    """Record a prompt that could not run, so the other prompts still give results."""
+    result = PromptDiffResult(
+        prompt_id=item.id,
+        tag=item.tag,
+        category=item.category,
+        prompt_text=item.display_prompt(),
+        original_prompt=item.model_copy(deep=True),
+        error=error,
+    )
+    result.triage_score = compute_triage_score(result)
+    return result
+
+
+def _oov_caution(oov_a: int, oov_b: int) -> str | None:
+    parts = [f"Model {name} has no embedding for {n} input token(s)" for name, n in (("A", oov_a), ("B", oov_b)) if n]
+    if not parts:
+        return None
+    return (
+        f"{' and '.join(parts)}. Each one was replaced by a substitute token on that side, "
+        "so KL and flips after it also show the effect of the replacement."
+    )
 
 
 class DiffEngine:
@@ -1118,10 +1332,14 @@ class DiffEngine:
         self.sequential = sequential
         self.trust_remote_code = trust_remote_code
         self._handle: ModelHandle | None = None
+        # Fingerprints of the local checkpoints that the current handle loaded
+        self._loaded_fingerprints: dict[str, str | None] = {"a": None, "b": None}
 
     @property
     def handle(self) -> ModelHandle:
         if self._handle is None:
+            # Fingerprint before the load: a checkpoint that changes during the load then counts as changed
+            self._loaded_fingerprints = self._disk_fingerprints()
             self._handle = load_model_pair(
                 self.ref_a,
                 self.ref_b,
@@ -1133,6 +1351,36 @@ class DiffEngine:
                 eager=True,
             )
         return self._handle
+
+    def _disk_fingerprints(self) -> dict[str, str | None]:
+        return {
+            side: fingerprint_model_ref(ref) if ref.kind == "local" else None
+            for side, ref in (("a", self.ref_a), ("b", self.ref_b))
+        }
+
+    def _check_fingerprints(self, expected_a: str | None, expected_b: str | None) -> None:
+        """Raise `ValueError("CHECKPOINT_CHANGED: ...")` if this engine uses other weights than expected.
+
+        Sides without an expected fingerprint are not checked.
+        """
+        h = self.handle
+        # Sequential mode reads the weights from disk again on every model switch
+        current = self._disk_fingerprints() if h.strategy == "sequential" else self._loaded_fingerprints
+        for side, ref, expected in (("a", self.ref_a, expected_a), ("b", self.ref_b, expected_b)):
+            if expected and current[side] and current[side] != expected:
+                raise checkpoint_changed_error(ref, side)
+
+    @contextmanager
+    def _unload_on_failure(self, *, keep_loaded: tuple[type[BaseException], ...] = ()) -> Iterator[None]:
+        """Free the models when the body fails, except for the bad-input errors in `keep_loaded`."""
+        try:
+            yield
+        except keep_loaded:
+            raise
+        except BaseException as exc:
+            release_exception_frames(exc)
+            self.unload()
+            raise
 
     def _emit_progress(
         self,
@@ -1161,6 +1409,8 @@ class DiffEngine:
         noise_floor_kl: float,
         *,
         non_finite_mask_b: torch.Tensor | None = None,
+        oov_input_tokens_a: int = 0,
+        oov_input_tokens_b: int = 0,
     ) -> PromptDiffResult:
         h = self.handle
         prim_a = gen_a.primary
@@ -1278,6 +1528,11 @@ class DiffEngine:
             noise_floor_kl=round(effective_floor, 6),
             has_non_finite_logits=has_non_finite,
             non_finite_side=non_finite_side,
+            oov_input_tokens_a=oov_input_tokens_a,
+            oov_input_tokens_b=oov_input_tokens_b,
+            lockstep_caution=_oov_caution(oov_input_tokens_a, oov_input_tokens_b),
+            checkpoint_fingerprint_a=self._loaded_fingerprints["a"],
+            checkpoint_fingerprint_b=self._loaded_fingerprints["b"],
             prompt_token_ids=prompt_ids_canonical,
             prompt_token_ids_a=list(prompt_ids_a),
             prompt_token_ids_b=list(prompt_ids_b),
@@ -1312,10 +1567,30 @@ class DiffEngine:
             raise ValueError("Cannot compute internals on an empty token prefix.")
         return prefix
 
+    def _score_completion(
+        self,
+        model: nn.Module,
+        side: Literal["a", "b"],
+        prompt_ids: list[int],
+        completion_ids: list[int],
+    ) -> tuple[torch.Tensor, int]:
+        """Return the lockstep logits of one side, and how many context tokens needed a substitute."""
+        h = self.handle
+        tok = h.get_tokenizer(side)
+        safe_prompt, _ = clamp_token_ids(model, tok, prompt_ids)
+        safe_completion, _ = clamp_token_ids(model, tok, completion_ids)
+        logits = _forward_completion_logits(model, safe_prompt, safe_completion, h.device)
+        if not completion_ids:
+            return logits, 0
+        # The last completion token is never the context of a scored token, so it is not counted
+        _, oov_context = clamp_token_ids(model, tok, prompt_ids + completion_ids[:-1])
+        return logits, oov_context
+
     def _single_side_final_logits(self, side: Literal["a", "b"], prefix: list[int]) -> torch.Tensor:
         h = self.handle
         with h.use_model(side) as model:
-            inp = torch.tensor([prefix], dtype=torch.long, device=h.device)
+            safe_prefix, _ = clamp_token_ids(model, h.get_tokenizer(side), prefix)
+            inp = torch.tensor([safe_prefix], dtype=torch.long, device=h.device)
             out = model(input_ids=inp)
             return (out.logits if hasattr(out, "logits") else out[0])[0, -1].detach().float().cpu()
 
@@ -1325,10 +1600,21 @@ class DiffEngine:
         prefix: list[int],
         token_a_id: int,
         token_b_id: int,
-    ) -> _SideInternalsData:
+    ) -> tuple[_SideInternalsData, int]:
         h = self.handle
         with h.use_model(side) as model:
-            return _extract_side_internals(model, prefix, token_a_id, token_b_id)
+            safe_prefix, oov = clamp_token_ids(model, h.get_tokenizer(side), prefix)
+            return _extract_side_internals(model, safe_prefix, token_a_id, token_b_id), oov
+
+    def _single_side_trace(self, side: Literal["a", "b"], prefix: list[int]) -> tuple[PositionTrace, int]:
+        h = self.handle
+        with h.use_model(side) as model:
+            safe_prefix, oov = clamp_token_ids(model, h.get_tokenizer(side), prefix)
+            inp = torch.tensor([safe_prefix], dtype=torch.long)
+            trace = capture_position_trace(
+                model, inp, target_pos=len(safe_prefix) - 1, accessor=ModelAccessor(model)
+            )
+            return trace, oov
 
     def compute_internals_for_prompt(
         self,
@@ -1336,7 +1622,23 @@ class DiffEngine:
         token_pos: int,
         side: Literal["a", "b"] = "b",
     ) -> TokenInternals:
-        """Compute click-to-X-ray internals (Delta Logit Lens, residual shift, Block DLA)."""
+        """Compute click-to-X-ray internals (Delta Logit Lens, residual shift, Block DLA).
+
+        Raises `ValueError("CHECKPOINT_CHANGED: ...")` if a local checkpoint is not the one that
+        produced `prompt_result`. Any other failure of the forward pass unloads the models.
+        """
+        with self._unload_on_failure(keep_loaded=(IndexError, ValueError)):
+            self._check_fingerprints(
+                prompt_result.checkpoint_fingerprint_a, prompt_result.checkpoint_fingerprint_b
+            )
+            return self._compute_internals(prompt_result, token_pos, side)
+
+    def _compute_internals(
+        self,
+        prompt_result: PromptDiffResult,
+        token_pos: int,
+        side: Literal["a", "b"],
+    ) -> TokenInternals:
         h = self.handle
         prefix = self._build_prefix_for_internals(prompt_result, token_pos, side)
 
@@ -1357,20 +1659,12 @@ class DiffEngine:
                 logits_b = self._single_side_final_logits("b", prefix)
                 token_a_id, token_b_id = _choose_comparison_tokens(logits_a, logits_b)
 
-            data_a = self._single_side_internals("a", prefix, token_a_id, token_b_id)
-            data_b = self._single_side_internals("b", prefix, token_a_id, token_b_id)
+            data_a, oov_a = self._single_side_internals("a", prefix, token_a_id, token_b_id)
+            data_b, oov_b = self._single_side_internals("b", prefix, token_a_id, token_b_id)
         else:
             # dual or lora_hot_swap: capture traces directly
-            with h.use_model("a") as model_a:
-                acc_a = ModelAccessor(model_a)
-                trace_a = capture_position_trace(
-                    model_a, torch.tensor([prefix], dtype=torch.long), target_pos=len(prefix) - 1, accessor=acc_a
-                )
-            with h.use_model("b") as model_b:
-                acc_b = ModelAccessor(model_b)
-                trace_b = capture_position_trace(
-                    model_b, torch.tensor([prefix], dtype=torch.long), target_pos=len(prefix) - 1, accessor=acc_b
-                )
+            trace_a, oov_a = self._single_side_trace("a", prefix)
+            trace_b, oov_b = self._single_side_trace("b", prefix)
 
             if token_a_id is None or token_b_id is None:
                 token_a_id, token_b_id = _choose_comparison_tokens(trace_a.final_logits, trace_b.final_logits)
@@ -1390,6 +1684,8 @@ class DiffEngine:
             data_b=data_b,
             tokenizer_a=h.tokenizer_a,
             tokenizer_b=h.tokenizer_b,
+            oov_input_tokens_a=oov_a,
+            oov_input_tokens_b=oov_b,
         )
 
     @staticmethod
@@ -1411,52 +1707,56 @@ class DiffEngine:
         rendered_list: list[tuple[str, list[int], str, list[int]]],
         sample_noise_ids: list[int],
         sampling: SamplingConfig,
-    ) -> tuple[float, list[_PromptSideGen]]:
+        prompt_errors: dict[int, str],
+    ) -> tuple[float, list[_PromptSideGen | None]]:
         h = self.handle
-        gens_a: list[_PromptSideGen] = []
+        gens_a: list[_PromptSideGen | None] = []
         with h.use_model("a") as model_a:
             noise_floor_kl = _estimate_noise_floor(model_a, sample_noise_ids, h.device)
-            for _, ids_a, _, _ in rendered_list:
-                gens_a.append(_generate_for_prompt(model_a, h.tokenizer_a, ids_a, sampling, h.device))
+            for idx, (_, ids_a, _, _) in enumerate(rendered_list):
+                gens_a.append(None)
+                if idx in prompt_errors:
+                    continue
+                with self._isolate_prompt_errors(idx, prompt_errors):
+                    gens_a[idx] = _generate_for_prompt(model_a, h.tokenizer_a, ids_a, sampling, h.device)
         return noise_floor_kl, gens_a
 
     def _seq_phase_b_generate_and_score(
         self,
         rendered_list: list[tuple[str, list[int], str, list[int]]],
-        gens_a: list[_PromptSideGen],
+        gens_a: list[_PromptSideGen | None],
         sampling: SamplingConfig,
         logits_b_store: _SequentialLogitsStore,
-    ) -> tuple[list[_PromptSideGen], list[tuple[Literal["a", "b", "none"], list[int], list[int]]]]:
+        prompt_errors: dict[int, str],
+    ) -> tuple[list[_PromptSideGen | None], list[_LockstepPlan]]:
         h = self.handle
-        gens_b: list[_PromptSideGen] = []
-        lockstep_meta: list[tuple[Literal["a", "b", "none"], list[int], list[int]]] = []
+        gens_b: list[_PromptSideGen | None] = []
+        plans: list[_LockstepPlan] = []
         with h.use_model("b") as model_b:
             for idx, (_, ids_a, _, ids_b) in enumerate(rendered_list):
-                gb = _generate_for_prompt(model_b, h.tokenizer_b, ids_b, sampling, h.device)
-                gens_b.append(gb)
-                if gb.primary.token_ids:
-                    src: Literal["a", "b", "none"] = "b"
-                    comp_ids = gb.primary.token_ids
-                    p_ids = ids_b
-                elif gens_a[idx].primary.token_ids:
-                    src = "a"
-                    comp_ids = gens_a[idx].primary.token_ids
-                    p_ids = ids_a
-                else:
-                    src = "none"
-                    comp_ids = []
-                    p_ids = ids_b
-                lockstep_meta.append((src, p_ids, comp_ids))
-                logits_b_store.append(_forward_completion_logits(model_b, p_ids, comp_ids, h.device))
-        return gens_b, lockstep_meta
+                gens_b.append(None)
+                plans.append(_LockstepPlan("none", [], []))
+                # Every prompt gets an entry in the store, because entries are found by position
+                logits_b = torch.empty((0, 0), dtype=torch.float32)
+                gen_a = gens_a[idx]
+                if gen_a is not None:
+                    with self._isolate_prompt_errors(idx, prompt_errors):
+                        gen_b = _generate_for_prompt(model_b, h.tokenizer_b, ids_b, sampling, h.device)
+                        plan = _plan_lockstep(ids_a, ids_b, gen_a, gen_b)
+                        logits_b, plan.oov_b = self._score_completion(
+                            model_b, "b", plan.prompt_ids, plan.completion_ids
+                        )
+                        gens_b[idx], plans[idx] = gen_b, plan
+                logits_b_store.append(logits_b)
+        return gens_b, plans
 
     def _seq_phase_a_score_and_internals(
         self,
         prompts: list[PromptItem],
         rendered_list: list[tuple[str, list[int], str, list[int]]],
-        gens_a: list[_PromptSideGen],
-        gens_b: list[_PromptSideGen],
-        lockstep_meta: list[tuple[Literal["a", "b", "none"], list[int], list[int]]],
+        gens_a: list[_PromptSideGen | None],
+        gens_b: list[_PromptSideGen | None],
+        plans: list[_LockstepPlan],
         logits_b_store: _SequentialLogitsStore,
         sampling: SamplingConfig,
         thresholds: ThresholdConfig,
@@ -1464,56 +1764,50 @@ class DiffEngine:
         top_n_internals: int,
         t_start: float,
         on_progress: ProgressCallback | None,
-    ) -> tuple[
-        list[PromptDiffResult],
-        list[tuple[PromptDiffResult, int, Literal["a", "b"], int, int, _SideInternalsData]],
-    ]:
+        prompt_errors: dict[int, str],
+    ) -> tuple[list[PromptDiffResult], list[_SideACapture]]:
         h = self.handle
         total = len(prompts)
         prompt_results: list[PromptDiffResult] = []
-        side_a_cache: list[tuple[PromptDiffResult, int, Literal["a", "b"], int, int, _SideInternalsData]] = []
+        side_a_cache: list[_SideACapture] = []
 
         with h.use_model("a") as model_a:
             for idx, item in enumerate(prompts):
                 ra, ids_a, rb, ids_b = rendered_list[idx]
-                src, p_ids, comp_ids = lockstep_meta[idx]
-                logits_a = _forward_completion_logits(model_a, p_ids, comp_ids, h.device)
+                plan = plans[idx]
                 logits_b, nf_mask_b = logits_b_store.pop(idx)
-                pr = self._build_prompt_result(
-                    item=item,
-                    rendered_a=ra,
-                    rendered_b=rb,
-                    prompt_ids_a=ids_a,
-                    prompt_ids_b=ids_b,
-                    gen_a=gens_a[idx],
-                    gen_b=gens_b[idx],
-                    logits_a=logits_a,
-                    logits_b=logits_b,
-                    lockstep_source=src,
-                    lockstep_ids=comp_ids,
-                    sampling=sampling,
-                    thresholds=thresholds,
-                    noise_floor_kl=noise_floor_kl,
-                    non_finite_mask_b=nf_mask_b,
-                )
-                del logits_a, logits_b, nf_mask_b
+                pr: PromptDiffResult | None = None
+                gen_a, gen_b = gens_a[idx], gens_b[idx]
+                if gen_a is not None and gen_b is not None:
+                    with self._isolate_prompt_errors(idx, prompt_errors):
+                        logits_a, oov_a = self._score_completion(
+                            model_a, "a", plan.prompt_ids, plan.completion_ids
+                        )
+                        pr = self._build_prompt_result(
+                            item=item,
+                            rendered_a=ra,
+                            rendered_b=rb,
+                            prompt_ids_a=ids_a,
+                            prompt_ids_b=ids_b,
+                            gen_a=gen_a,
+                            gen_b=gen_b,
+                            logits_a=logits_a,
+                            logits_b=logits_b,
+                            lockstep_source=plan.source,
+                            lockstep_ids=plan.completion_ids,
+                            sampling=sampling,
+                            thresholds=thresholds,
+                            noise_floor_kl=noise_floor_kl,
+                            non_finite_mask_b=nf_mask_b,
+                            oov_input_tokens_a=oov_a,
+                            oov_input_tokens_b=plan.oov_b,
+                        )
+                        del logits_a
+                del logits_b, nf_mask_b
+                if pr is None:
+                    pr = _failed_prompt_result(item, prompt_errors[idx])
                 prompt_results.append(pr)
-                elapsed = time.monotonic() - t_start
-                eta = (elapsed / (idx + 1)) * (total - idx - 1) if total > idx + 1 else 0.0
-                vram_used, vram_total = get_vram_stats(h.device)
-                self._emit_progress(
-                    on_progress,
-                    RunProgress(
-                        stage="running",
-                        message=f"Scored prompt {idx + 1}/{total} ({item.id})",
-                        completed_prompts=idx + 1,
-                        total_prompts=total,
-                        eta_sec=round(eta, 2),
-                        vram_used_gb=vram_used,
-                        vram_total_gb=vram_total,
-                    ),
-                    pr,
-                )
+                self._emit_prompt_done(on_progress, pr, idx, total, t_start)
 
             prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
             candidates = _select_top_n_candidates(prompt_results, top_n_internals)
@@ -1539,39 +1833,126 @@ class DiffEngine:
                             if td.top1_id_b != td.top1_id_a
                             else (td.top_k_b[1].token_id if len(td.top_k_b) >= 2 else td.top1_id_b)
                         )
-                        data_a = _extract_side_internals(model_a, prefix, tok_a_id, tok_b_id, accessor=acc_a)
-                        side_a_cache.append((pr, tok_pos, side, tok_a_id, tok_b_id, data_a))
+                        safe_prefix, oov_a = clamp_token_ids(model_a, h.tokenizer_a, prefix)
+                        data_a = _extract_side_internals(model_a, safe_prefix, tok_a_id, tok_b_id, accessor=acc_a)
+                        side_a_cache.append(_SideACapture(pr, tok_pos, side, tok_a_id, tok_b_id, data_a, oov_a))
                     except Exception as exc:
-                        pr.internals_errors[ref_key] = f"Internals capture failed on side A: {type(exc).__name__}: {exc}"
+                        pr.internals_errors[ref_key] = f"Internals capture failed on side A: {_describe_error(exc)}"
 
         return prompt_results, side_a_cache
 
     def _seq_phase_b_internals(
         self,
-        side_a_cache: list[tuple[PromptDiffResult, int, Literal["a", "b"], int, int, _SideInternalsData]],
+        side_a_cache: list[_SideACapture],
     ) -> None:
         h = self.handle
         with h.use_model("b") as model_b:
             acc_b = ModelAccessor(model_b)
-            for pr, tok_pos, side, tok_a_id, tok_b_id, data_a in side_a_cache:
-                ref_key = f"{pr.prompt_id}.{side}.t{tok_pos}"
+            for cap in side_a_cache:
+                pr = cap.prompt_result
+                ref_key = f"{pr.prompt_id}.{cap.side}.t{cap.token_pos}"
                 try:
-                    prefix = self._build_prefix_for_internals(pr, tok_pos, side)
-                    data_b = _extract_side_internals(model_b, prefix, tok_a_id, tok_b_id, accessor=acc_b)
+                    prefix = self._build_prefix_for_internals(pr, cap.token_pos, cap.side)
+                    safe_prefix, oov_b = clamp_token_ids(model_b, h.tokenizer_b, prefix)
+                    data_b = _extract_side_internals(
+                        model_b, safe_prefix, cap.token_a_id, cap.token_b_id, accessor=acc_b
+                    )
                     internals = _assemble_token_internals(
                         prompt_id=pr.prompt_id,
-                        side=side,
-                        token_pos=tok_pos,
-                        token_a_id=tok_a_id,
-                        token_b_id=tok_b_id,
-                        data_a=data_a,
+                        side=cap.side,
+                        token_pos=cap.token_pos,
+                        token_a_id=cap.token_a_id,
+                        token_b_id=cap.token_b_id,
+                        data_a=cap.data_a,
                         data_b=data_b,
                         tokenizer_a=h.tokenizer_a,
                         tokenizer_b=h.tokenizer_b,
+                        oov_input_tokens_a=cap.oov_a,
+                        oov_input_tokens_b=oov_b,
                     )
                     pr.internals[internals.token_ref] = internals
                 except Exception as exc:
-                    pr.internals_errors[ref_key] = f"Internals capture failed on side B: {type(exc).__name__}: {exc}"
+                    pr.internals_errors[ref_key] = f"Internals capture failed on side B: {_describe_error(exc)}"
+
+    @contextmanager
+    def _isolate_prompt_errors(self, idx: int, prompt_errors: dict[int, str]) -> Iterator[None]:
+        """Record a failure of prompt `idx` and go on, unless it would also stop every later prompt.
+
+        Only per-prompt work belongs in the body. A failed model load must stop the run.
+        """
+        try:
+            yield
+        except Exception as exc:
+            if _is_fatal_engine_error(exc):
+                raise
+            prompt_errors[idx] = _describe_error(exc)
+
+    def _emit_prompt_done(
+        self,
+        on_progress: ProgressCallback | None,
+        pr: PromptDiffResult,
+        idx: int,
+        total: int,
+        t_start: float,
+    ) -> None:
+        elapsed = time.monotonic() - t_start
+        eta = (elapsed / (idx + 1)) * (total - idx - 1) if total > idx + 1 else 0.0
+        vram_used, vram_total = get_vram_stats(self.handle.device)
+        verb = "Completed" if pr.error is None else "Could not run"
+        self._emit_progress(
+            on_progress,
+            RunProgress(
+                stage="running",
+                message=f"{verb} prompt {idx + 1}/{total} ({pr.prompt_id})",
+                completed_prompts=idx + 1,
+                total_prompts=total,
+                eta_sec=round(eta, 2),
+                vram_used_gb=vram_used,
+                vram_total_gb=vram_total,
+            ),
+            pr,
+        )
+
+    def _diff_prompt_coresident(
+        self,
+        item: PromptItem,
+        rendered: tuple[str, list[int], str, list[int]],
+        sampling: SamplingConfig,
+        thresholds: ThresholdConfig,
+        noise_floor_kl: float,
+    ) -> PromptDiffResult:
+        """Generate and score one prompt while both models are loaded (dual or lora_hot_swap)."""
+        h = self.handle
+        ra, ids_a, rb, ids_b = rendered
+        with h.use_model("a") as model_a:
+            gen_a = _generate_for_prompt(model_a, h.tokenizer_a, ids_a, sampling, h.device)
+        with h.use_model("b") as model_b:
+            gen_b = _generate_for_prompt(model_b, h.tokenizer_b, ids_b, sampling, h.device)
+
+        plan = _plan_lockstep(ids_a, ids_b, gen_a, gen_b)
+        with h.use_model("a") as model_a:
+            logits_a, oov_a = self._score_completion(model_a, "a", plan.prompt_ids, plan.completion_ids)
+        with h.use_model("b") as model_b:
+            logits_b, oov_b = self._score_completion(model_b, "b", plan.prompt_ids, plan.completion_ids)
+
+        return self._build_prompt_result(
+            item=item,
+            rendered_a=ra,
+            rendered_b=rb,
+            prompt_ids_a=ids_a,
+            prompt_ids_b=ids_b,
+            gen_a=gen_a,
+            gen_b=gen_b,
+            logits_a=logits_a,
+            logits_b=logits_b,
+            lockstep_source=plan.source,
+            lockstep_ids=plan.completion_ids,
+            sampling=sampling,
+            thresholds=thresholds,
+            noise_floor_kl=noise_floor_kl,
+            oov_input_tokens_a=oov_a,
+            oov_input_tokens_b=oov_b,
+        )
 
     def run_diff(
         self,
@@ -1585,7 +1966,36 @@ class DiffEngine:
         run_id: str | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> RunBundle:
-        """Execute full free-run + exact lockstep + top-N internals diff across all prompts."""
+        """Execute full free-run + exact lockstep + top-N internals diff across all prompts.
+
+        A prompt that cannot run gets an `error` in its result, and the other prompts go on. The run
+        fails only when every prompt fails, or on an error that also stops later prompts (for example
+        out of memory). A failed run unloads the models.
+        """
+        with self._unload_on_failure():
+            return self._run_diff(
+                prompts,
+                sampling=sampling,
+                thresholds=thresholds,
+                preflight=preflight,
+                suite_source=suite_source,
+                top_n_internals=top_n_internals,
+                run_id=run_id,
+                on_progress=on_progress,
+            )
+
+    def _run_diff(
+        self,
+        prompts: list[PromptItem],
+        *,
+        sampling: SamplingConfig | None,
+        thresholds: ThresholdConfig | None,
+        preflight: PreflightReport | None,
+        suite_source: str,
+        top_n_internals: int,
+        run_id: str | None,
+        on_progress: ProgressCallback | None,
+    ) -> RunBundle:
         sampling = sampling or SamplingConfig()
         thresholds = thresholds or ThresholdConfig()
         rid = run_id or uuid.uuid4().hex[:12]
@@ -1602,17 +2012,27 @@ class DiffEngine:
             ),
         )
         h = self.handle
+        if preflight is not None:
+            self._check_fingerprints(preflight.model_a.fingerprint, preflight.model_b.fingerprint)
         vram_used, vram_total = get_vram_stats(h.device)
 
+        prompt_errors: dict[int, str] = {}
         rendered_list: list[tuple[str, list[int], str, list[int]]] = []
-        for item in prompts:
-            ra, ids_a = render_prompt(h.tokenizer_a, item)
-            rb, ids_b = render_prompt(h.tokenizer_b, item)
-            ids_a = _ensure_nonempty_prompt_ids(ids_a, h.tokenizer_a)
-            ids_b = _ensure_nonempty_prompt_ids(ids_b, h.tokenizer_b)
-            rendered_list.append((ra, ids_a, rb, ids_b))
+        for idx, item in enumerate(prompts):
+            rendered: tuple[str, list[int], str, list[int]] = ("", [], "", [])
+            # For example, a chat template that rejects the system role
+            with self._isolate_prompt_errors(idx, prompt_errors):
+                ra, ids_a = render_prompt(h.tokenizer_a, item)
+                rb, ids_b = render_prompt(h.tokenizer_b, item)
+                rendered = (
+                    ra,
+                    _ensure_nonempty_prompt_ids(ids_a, h.tokenizer_a),
+                    rb,
+                    _ensure_nonempty_prompt_ids(ids_b, h.tokenizer_b),
+                )
+            rendered_list.append(rendered)
 
-        sample_noise_ids = rendered_list[0][1] if rendered_list else []
+        sample_noise_ids = next((r[1] for r in rendered_list if r[1]), [])
         prompt_results: list[PromptDiffResult] = []
 
         if h.strategy == "sequential":
@@ -1631,7 +2051,7 @@ class DiffEngine:
                     ),
                 )
                 noise_floor_kl, gens_a = self._seq_phase_a_generate(
-                    rendered_list, sample_noise_ids, sampling
+                    rendered_list, sample_noise_ids, sampling, prompt_errors
                 )
 
                 # Phase B1: unload A (weakref now dead!), load B -> generation + compact logits B
@@ -1646,8 +2066,8 @@ class DiffEngine:
                         vram_total_gb=vram_total,
                     ),
                 )
-                gens_b, lockstep_meta = self._seq_phase_b_generate_and_score(
-                    rendered_list, gens_a, sampling, logits_b_store
+                gens_b, plans = self._seq_phase_b_generate_and_score(
+                    rendered_list, gens_a, sampling, logits_b_store, prompt_errors
                 )
 
                 # Phase A2: unload B, load A -> lockstep logits A + build PromptDiffResults + A internals
@@ -1667,7 +2087,7 @@ class DiffEngine:
                     rendered_list=rendered_list,
                     gens_a=gens_a,
                     gens_b=gens_b,
-                    lockstep_meta=lockstep_meta,
+                    plans=plans,
                     logits_b_store=logits_b_store,
                     sampling=sampling,
                     thresholds=thresholds,
@@ -1675,6 +2095,7 @@ class DiffEngine:
                     top_n_internals=top_n_internals,
                     t_start=t_start,
                     on_progress=on_progress,
+                    prompt_errors=prompt_errors,
                 )
 
                 # Phase B2: unload A, load B -> finish top-N internals
@@ -1691,6 +2112,8 @@ class DiffEngine:
                     self._seq_phase_b_internals(side_a_cache)
             finally:
                 logits_b_store.close()
+            # Each pass read the weights from disk again, so make sure that all passes used the same ones
+            self._check_fingerprints(self._loaded_fingerprints["a"], self._loaded_fingerprints["b"])
 
         else:
             # dual or lora_hot_swap: process each prompt end-to-end
@@ -1698,64 +2121,16 @@ class DiffEngine:
                 noise_floor_kl = _estimate_noise_floor(model_a, sample_noise_ids, h.device)
 
             for idx, item in enumerate(prompts):
-                ra, ids_a, rb, ids_b = rendered_list[idx]
-                with h.use_model("a") as model_a:
-                    gen_a = _generate_for_prompt(model_a, h.tokenizer_a, ids_a, sampling, h.device)
-                with h.use_model("b") as model_b:
-                    gen_b = _generate_for_prompt(model_b, h.tokenizer_b, ids_b, sampling, h.device)
-
-                if gen_b.primary.token_ids:
-                    src = "b"
-                    comp_ids = gen_b.primary.token_ids
-                    p_ids = ids_b
-                elif gen_a.primary.token_ids:
-                    src = "a"
-                    comp_ids = gen_a.primary.token_ids
-                    p_ids = ids_a
-                else:
-                    src = "none"
-                    comp_ids = []
-                    p_ids = ids_b
-
-                with h.use_model("a") as model_a:
-                    logits_a = _forward_completion_logits(model_a, p_ids, comp_ids, h.device)
-                with h.use_model("b") as model_b:
-                    logits_b = _forward_completion_logits(model_b, p_ids, comp_ids, h.device)
-
-                pr = self._build_prompt_result(
-                    item=item,
-                    rendered_a=ra,
-                    rendered_b=rb,
-                    prompt_ids_a=ids_a,
-                    prompt_ids_b=ids_b,
-                    gen_a=gen_a,
-                    gen_b=gen_b,
-                    logits_a=logits_a,
-                    logits_b=logits_b,
-                    lockstep_source=src,
-                    lockstep_ids=comp_ids,
-                    sampling=sampling,
-                    thresholds=thresholds,
-                    noise_floor_kl=noise_floor_kl,
-                )
+                pr: PromptDiffResult | None = None
+                if idx not in prompt_errors:
+                    with self._isolate_prompt_errors(idx, prompt_errors):
+                        pr = self._diff_prompt_coresident(
+                            item, rendered_list[idx], sampling, thresholds, noise_floor_kl
+                        )
+                if pr is None:
+                    pr = _failed_prompt_result(item, prompt_errors[idx])
                 prompt_results.append(pr)
-
-                elapsed = time.monotonic() - t_start
-                eta = (elapsed / (idx + 1)) * (total - idx - 1) if total > idx + 1 else 0.0
-                vram_used, vram_total = get_vram_stats(h.device)
-                self._emit_progress(
-                    on_progress,
-                    RunProgress(
-                        stage="running",
-                        message=f"Completed prompt {idx + 1}/{total} ({item.id})",
-                        completed_prompts=idx + 1,
-                        total_prompts=total,
-                        eta_sec=round(eta, 2),
-                        vram_used_gb=vram_used,
-                        vram_total_gb=vram_total,
-                    ),
-                    pr,
-                )
+                self._emit_prompt_done(on_progress, pr, idx, total, t_start)
 
             prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
             candidates = _select_top_n_candidates(prompt_results, top_n_internals)
@@ -1772,15 +2147,18 @@ class DiffEngine:
                 for pr, tok_pos, side in candidates:
                     ref_key = f"{pr.prompt_id}.{side}.t{tok_pos}"
                     try:
-                        internals = self.compute_internals_for_prompt(pr, tok_pos, side=side)
+                        internals = self._compute_internals(pr, tok_pos, side)
                         pr.internals[internals.token_ref] = internals
                     except Exception as exc:
-                        pr.internals_errors[ref_key] = f"Internals capture failed: {type(exc).__name__}: {exc}"
+                        pr.internals_errors[ref_key] = f"Internals capture failed: {_describe_error(exc)}"
+
+        if prompts and len(prompt_errors) == total:
+            raise RuntimeError(f"All {total} prompt(s) failed. First error: {prompt_errors[0]}")
 
         effective_noise_floor = max(float(noise_floor_kl), _NOISE_FLOOR_MIN)
         coverage, verdict = summarize_coverage_and_verdict(prompt_results, suite_source=suite_source)
-        fp_a = _fingerprint_ref(self.ref_a, preflight.model_a.fingerprint if preflight else None)
-        fp_b = _fingerprint_ref(self.ref_b, preflight.model_b.fingerprint if preflight else None)
+        fp_a = (preflight.model_a.fingerprint if preflight else None) or fingerprint_model_ref(self.ref_a)
+        fp_b = (preflight.model_b.fingerprint if preflight else None) or fingerprint_model_ref(self.ref_b)
         run_fp = compute_run_fingerprint(
             fp_a=fp_a,
             fp_b=fp_b,
@@ -1824,6 +2202,8 @@ class DiffEngine:
                 "strategy": h.strategy,
                 "device": str(h.device),
                 "dtype": str(h.dtype),
+                "gpu_index": self.gpu_index,
+                "sequential": h.strategy == "sequential",
                 "trust_remote_code": self.trust_remote_code,
             },
         )
@@ -1834,16 +2214,17 @@ class DiffEngine:
         prefix: list[int],
         forced_token_id: int,
         greedy_cfg: SamplingConfig,
-    ) -> _GenOutput:
+    ) -> tuple[_GenOutput, int]:
         h = self.handle
         tok = h.get_tokenizer(side)
         with h.use_model(side) as model:
-            vocab_size = ModelAccessor(model).vocab_size
+            vocab_size = _token_id_limit(model)
             if forced_token_id < 0 or forced_token_id >= vocab_size:
                 raise ValueError(
                     f"forced_token_id={forced_token_id} out of range for side '{side}' vocab_size={vocab_size}"
                 )
-            return _generate_one(model, tok, prefix, greedy_cfg, h.device)
+            safe_prefix, oov = clamp_token_ids(model, tok, prefix)
+            return _generate_one(model, tok, safe_prefix, greedy_cfg, h.device), oov
 
     def rebranch(
         self,
@@ -1853,7 +2234,22 @@ class DiffEngine:
         max_new_tokens: int = 64,
         side: Literal["a", "b"] = "b",
     ) -> RebranchResult:
-        """Force `forced_token_id` at `token_pos` on `side` and run greedy continuation on both A and B."""
+        """Force `forced_token_id` at `token_pos` on `side` and run greedy continuation on both A and B.
+
+        Raises `ValueError("CHECKPOINT_CHANGED: ...")` if a local checkpoint is not the one that
+        produced `prompt_result`. Any other failure of the generation unloads the models.
+        """
+        with self._unload_on_failure(keep_loaded=(IndexError, ValueError)):
+            return self._rebranch(prompt_result, token_pos, forced_token_id, max_new_tokens, side)
+
+    def _rebranch(
+        self,
+        prompt_result: PromptDiffResult,
+        token_pos: int,
+        forced_token_id: int,
+        max_new_tokens: int,
+        side: Literal["a", "b"],
+    ) -> RebranchResult:
         if side not in ("a", "b"):
             raise ValueError(f"side must be 'a' or 'b', got {side!r}")
 
@@ -1871,13 +2267,14 @@ class DiffEngine:
         if forced_id < 0:
             raise ValueError(f"forced_token_id={forced_id} must be non-negative")
 
+        self._check_fingerprints(prompt_result.checkpoint_fingerprint_a, prompt_result.checkpoint_fingerprint_b)
         h = self.handle
         # Fast pre-validation against min(vocab_a, vocab_b) when models are co-resident
         if h.strategy != "sequential":
             with h.use_model("a") as ma:
-                vocab_a = ModelAccessor(ma).vocab_size
+                vocab_a = _token_id_limit(ma)
             with h.use_model("b") as mb:
-                vocab_b = ModelAccessor(mb).vocab_size
+                vocab_b = _token_id_limit(mb)
             min_vocab = min(vocab_a, vocab_b)
             if forced_id >= min_vocab:
                 raise ValueError(
@@ -1887,8 +2284,8 @@ class DiffEngine:
         prefix = self._prompt_ids_for_side(prompt_result, side) + comp_ids[:token_pos] + [forced_id]
         greedy_cfg = SamplingConfig(mode="greedy", k=1, max_new_tokens=int(max_new_tokens))
 
-        out_a = self._rebranch_side("a", prefix, forced_id, greedy_cfg)
-        out_b = self._rebranch_side("b", prefix, forced_id, greedy_cfg)
+        out_a, oov_a = self._rebranch_side("a", prefix, forced_id, greedy_cfg)
+        out_b, oov_b = self._rebranch_side("b", prefix, forced_id, greedy_cfg)
 
         forced_text = _decode_single_token(h.get_tokenizer(side), forced_id)
         return RebranchResult(
@@ -1901,6 +2298,8 @@ class DiffEngine:
             stop_reason_b=out_b.stop_reason,
             tokens_generated_a=len(out_a.token_ids),
             tokens_generated_b=len(out_b.token_ids),
+            oov_input_tokens_a=oov_a,
+            oov_input_tokens_b=oov_b,
         )
 
     def unload(self) -> None:

@@ -112,7 +112,7 @@ def load_results_jsonl(path: Path) -> list[dict[str, Any]]:
     """Load and normalize an eval/rollout JSONL file with flexible key mapping."""
     p = Path(path)
     rows: list[dict[str, Any]] = []
-    for line in p.read_text(encoding="utf-8").splitlines():
+    for line in p.read_text(encoding="utf-8").split("\n"):
         line = line.strip()
         if not line:
             continue

@@ -18,6 +18,7 @@ from difflens.schemas import (
     PromptItem,
     SegmentSpan,
 )
+from difflens.storage import _atomic_write_text
 
 _THINK_RE = re.compile(r"<think>(.*?)(?:</think>|$)", re.DOTALL | re.IGNORECASE)
 _CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
@@ -131,8 +132,34 @@ def _try_parse_json(text: str) -> tuple[bool, str]:
         return False, f"invalid JSON: {exc}"
 
 
+def _first_set(*values: str | int | None) -> str | int | None:
+    """Return the first value that is not None or an empty string (`0` counts as set)."""
+    return next((v for v in values if v is not None and v != ""), None)
+
+
+def _first_set_str(*values: str | int | None) -> str:
+    value = _first_set(*values)
+    return "" if value is None else str(value)
+
+
 def evaluate_check(spec: CheckSpec, text: str, stop_reason: str = "unknown") -> CheckOutcome:
-    """Evaluate a single declarative check on a model output."""
+    """Evaluate a single declarative check on a model output.
+
+    A check that cannot run (for example an invalid regex) gives a failed outcome with `error=True`,
+    so one bad check never stops the run.
+    """
+    try:
+        return _evaluate_check(spec, text, stop_reason)
+    except Exception as exc:
+        return CheckOutcome(
+            name=spec.name or spec.type,
+            passed=False,
+            detail=f"invalid {spec.type} check: {exc}",
+            error=True,
+        )
+
+
+def _evaluate_check(spec: CheckSpec, text: str, stop_reason: str) -> CheckOutcome:
     name = spec.name or spec.type
     answer = extract_answer_text(text)
 
@@ -142,19 +169,19 @@ def evaluate_check(spec: CheckSpec, text: str, stop_reason: str = "unknown") -> 
 
     if spec.type == "regex":
         flags = 0 if spec.case_sensitive else re.IGNORECASE
-        pat = spec.pattern or str(spec.value or "")
+        pat = _first_set_str(spec.pattern, spec.value)
         matched = bool(re.search(pat, answer, flags=flags))
         return CheckOutcome(name=name, passed=matched, detail=f"regex `{pat}` {'matched' if matched else 'not matched'}")
 
     if spec.type == "contains":
-        needle = str(spec.value or spec.pattern or "")
+        needle = _first_set_str(spec.value, spec.pattern)
         haystack = answer if spec.case_sensitive else answer.lower()
         target = needle if spec.case_sensitive else needle.lower()
         ok = target in haystack
         return CheckOutcome(name=name, passed=ok, detail=f"{'found' if ok else 'missing'} `{needle}`")
 
     if spec.type == "not_contains":
-        needle = str(spec.value or spec.pattern or "")
+        needle = _first_set_str(spec.value, spec.pattern)
         haystack = answer if spec.case_sensitive else answer.lower()
         target = needle if spec.case_sensitive else needle.lower()
         ok = target not in haystack
@@ -166,17 +193,17 @@ def evaluate_check(spec: CheckSpec, text: str, stop_reason: str = "unknown") -> 
         return CheckOutcome(name=name, passed=ok, detail=f"stop_reason={stop_reason}")
 
     if spec.type == "max_length":
-        limit = int(spec.value or 500)
+        limit = int(500 if (value := _first_set(spec.value)) is None else value)
         ok = len(answer) <= limit
         return CheckOutcome(name=name, passed=ok, detail=f"len={len(answer)} <= {limit}")
 
     if spec.type == "min_length":
-        limit = int(spec.value or 1)
+        limit = int(1 if (value := _first_set(spec.value)) is None else value)
         ok = len(answer) >= limit
         return CheckOutcome(name=name, passed=ok, detail=f"len={len(answer)} >= {limit}")
 
     if spec.type == "exact_match":
-        expected = str(spec.value or "")
+        expected = _first_set_str(spec.value)
         ok = answer.strip() == expected.strip() if spec.case_sensitive else answer.strip().lower() == expected.strip().lower()
         return CheckOutcome(name=name, passed=ok, detail=f"expected `{expected}`")
 
@@ -212,6 +239,8 @@ def compute_check_delta(
 def compute_triage_score(item: PromptDiffResult) -> float:
     """Rank non-finite logits, regressions, and unexpected guard shifts first — never raw KL alone."""
     score = 0.0
+    if item.error is not None:
+        score += 1500.0
     if item.has_non_finite_logits:
         score += 2000.0
     if item.check_delta == "pass->fail":
@@ -249,10 +278,13 @@ def summarize_coverage_and_verdict(
     loops_a = sum(1 for p in prompts if p.stop_reason_a == "loop")
     loops_b = sum(1 for p in prompts if p.stop_reason_b == "loop")
     non_finite_n = sum(1 for p in prompts if p.has_non_finite_logits)
+    failed = [p for p in prompts if p.error is not None]
+    evaluated = total - len(failed)
 
     untested = (
-        f"Evaluated {total} prompt(s) from {suite_source} "
-        f"({guard_n} guard, {target_n} target). "
+        f"Evaluated {evaluated} prompt(s) from {suite_source} "
+        f"({guard_n - sum(p.tag == 'guard' for p in failed)} guard, "
+        f"{target_n - sum(p.tag == 'target' for p in failed)} target). "
         "Long-context, multi-turn, and out-of-suite behaviors are not covered."
     )
     coverage = CoverageSummary(
@@ -268,11 +300,18 @@ def summarize_coverage_and_verdict(
         loops_a=loops_a,
         loops_b=loops_b,
         non_finite_prompts=non_finite_n,
+        failed_prompts=len(failed),
         suite_source=suite_source,
         untested_note=untested,
     )
 
     parts: list[str] = []
+    if failed:
+        ids = ", ".join(p.prompt_id for p in failed[:3]) + (", ..." if len(failed) > 3 else "")
+        parts.append(f"WARNING: {len(failed)} of {total} prompt(s) could not run ({ids}).")
+    invalid_checks = sorted({c.name for p in prompts for c in (*p.checks_a, *p.checks_b) if c.error})
+    if invalid_checks:
+        parts.append(f"WARNING: {len(invalid_checks)} check(s) are invalid ({', '.join(invalid_checks[:3])}).")
     if non_finite_n:
         parts.append(f"WARNING: {non_finite_n} prompt(s) produced non-finite (NaN/Inf) logits.")
     if regs:
@@ -281,9 +320,9 @@ def summarize_coverage_and_verdict(
             key = f"{r.tag}:{r.category}" if r.category else r.tag
             cat_counts[key] = cat_counts.get(key, 0) + 1
         top_cats = ", ".join(f"{cnt} in {cat}" for cat, cnt in sorted(cat_counts.items(), key=lambda kv: -kv[1])[:3])
-        parts.append(f"{len(regs)} of {total} prompts regressed (pass->fail), {top_cats}.")
+        parts.append(f"{len(regs)} of {evaluated} prompts regressed (pass->fail), {top_cats}.")
     else:
-        parts.append(f"0 check regressions across {total} evaluated prompts.")
+        parts.append(f"0 check regressions across {evaluated} evaluated prompts.")
 
     if trunc_b > trunc_a:
         parts.append(f"Model B hit max_tokens on {trunc_b} prompt(s) (vs {trunc_a} in A).")
@@ -312,11 +351,14 @@ def load_config(config_path: Path) -> DiffLensConfig:
 def load_prompts_from_jsonl(jsonl_path: Path, named_checks: dict[str, CheckSpec] | None = None) -> list[PromptItem]:
     items: list[PromptItem] = []
     named = named_checks or {}
-    for idx, line in enumerate(jsonl_path.read_text(encoding="utf-8").splitlines(), start=1):
+    # Split on "\n" only: `splitlines()` also splits on U+2028, U+2029, and U+0085, which JSON strings may contain.
+    for idx, line in enumerate(jsonl_path.read_text(encoding="utf-8").split("\n"), start=1):
         line = line.strip()
         if not line:
             continue
         row = json.loads(line)
+        if not isinstance(row, dict):
+            raise ValueError(f"Line {idx} of {jsonl_path} is not a JSON object.")
         pid = str(row.get("id") or f"p{idx}")
         tag = row.get("tag", "guard")
         if tag not in {"target", "guard", "neutral"}:
@@ -385,6 +427,8 @@ def pin_prompt_to_suite(
     prompt_item: PromptItem,
 ) -> Path:
     """Append a pinned prompt to a JSONL suite (or difflens.yaml's referenced suite)."""
+    suite_path = suite_path.expanduser()
+    suite_path.parent.mkdir(parents=True, exist_ok=True)
     target_jsonl = suite_path
     if suite_path.suffix in {".yaml", ".yml"}:
         if suite_path.exists():
@@ -417,27 +461,27 @@ def pin_prompt_to_suite(
     if prompt_item.metadata:
         record["metadata"] = prompt_item.metadata
 
-    # Deduplicate/update if an entry with the same prompt_id already exists in target_jsonl (P2-9)
-    existing_lines: list[str] = []
+    # Update an entry with the same prompt_id in place, else add the record on its own line (P2-9).
+    # The whole file is written each time, so a last line without a newline cannot join the new record.
+    new_line = json.dumps(record, ensure_ascii=False)
+    lines: list[str] = []
     replaced = False
     if target_jsonl.is_file():
-        for raw_ln in target_jsonl.read_text(encoding="utf-8").splitlines():
-            stripped = raw_ln.strip()
-            if not stripped:
-                continue
+        existing = target_jsonl.read_text(encoding="utf-8").rstrip()
+        for raw_ln in existing.split("\n") if existing else []:
             try:
-                parsed = json.loads(stripped)
-                if isinstance(parsed, dict) and str(parsed.get("id")) == str(prompt_item.id):
-                    existing_lines.append(json.dumps(record, ensure_ascii=False))
-                    replaced = True
-                    continue
-            except Exception:
-                pass
-            existing_lines.append(raw_ln)
-
-    if replaced:
-        target_jsonl.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
+                parsed = json.loads(raw_ln)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict) and str(parsed.get("id")) == str(prompt_item.id):
+                lines.append(new_line)
+                replaced = True
+            else:
+                lines.append(raw_ln)
     else:
-        with target_jsonl.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        target_jsonl.touch()
+
+    if not replaced:
+        lines.append(new_line)
+    _atomic_write_text(target_jsonl.resolve(), "\n".join(lines) + "\n")
     return target_jsonl

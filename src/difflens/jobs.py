@@ -40,8 +40,9 @@ from difflens.schemas import (
     ThresholdConfig,
 )
 from difflens.specs import (
+    absolute_if_local_dir,
     compute_run_fingerprint,
-    fingerprint_local_checkpoint,
+    fingerprint_model_ref,
     parse_model_ref,
     validate_same_host,
 )
@@ -58,6 +59,49 @@ def _coerce_model_ref(raw: Any, base_model: str | None = None) -> ModelRef:
     if isinstance(raw, dict):
         return ModelRef.model_validate(raw)
     return parse_model_ref(str(raw), base_model=base_model)
+
+
+# Run metadata holds the torch name of the dtype once the engine has finished
+_DTYPE_SHORT_NAMES = {
+    "torch.bfloat16": "bf16",
+    "torch.float16": "fp16",
+    "torch.float32": "fp32",
+}
+
+
+def _portable_ref(ref: ModelRef, base_model: str | None = None) -> ModelRef:
+    """Copy a stored ModelRef so it means the same model from any working directory."""
+    updates: dict[str, Any] = {}
+    if ref.kind == "local":
+        updates["raw"] = ref.path
+    if base_model:
+        updates["base_model"] = base_model if ref.kind == "ssh" else absolute_if_local_dir(base_model)
+    return ref.model_copy(update=updates)
+
+
+def apply_from_run_settings(params: dict[str, Any], prev: RunBundle) -> dict[str, Any]:
+    """Fill each job setting that `params` leaves out (or sets to None) from an earlier run.
+
+    A model given as the same text as in the earlier run gets the earlier run's reference, so a relative
+    path still means the same checkpoint and a LoRA keeps the base model it was compared on.
+    """
+    merged = dict(params)
+    if prev.mode != "gpu_diff":
+        return merged
+    for side, ref in (("a", prev.model_a), ("b", prev.model_b)):
+        key = f"model_{side}"
+        if merged.get(key) in (None, ref.raw, ref.path):
+            base = params.get(f"base_model_{side}") or params.get("base_model")
+            merged[key] = _portable_ref(ref, base_model=base)
+    if merged.get("dtype") is None:
+        prev_dtype = prev.metadata.get("dtype")
+        if prev_dtype:
+            merged["dtype"] = _DTYPE_SHORT_NAMES.get(str(prev_dtype), str(prev_dtype))
+    for key, value in (("sampling", prev.sampling), ("thresholds", prev.thresholds)):
+        given = merged.get(key)
+        if given is None or isinstance(given, dict):
+            merged[key] = {**value.model_dump(), **{k: v for k, v in (given or {}).items() if v is not None}}
+    return merged
 
 
 def _coerce_prompts_source_and_config(
@@ -140,8 +184,6 @@ def _quick_ref_fingerprint(ref: ModelRef, *, dtype: str = "bf16") -> tuple[str, 
     for the real content fingerprint; if probing fails, returns a unique non-cacheable
     fallback so stale runs are never erroneously reused by `host:path` alone.
     """
-    if ref.kind == "local":
-        return fingerprint_local_checkpoint(Path(ref.path), base_model=ref.base_model), True
     if ref.kind == "ssh":
         if ref.host:
             try:
@@ -151,7 +193,7 @@ def _quick_ref_fingerprint(ref: ModelRef, *, dtype: str = "bf16") -> tuple[str, 
             except Exception:
                 pass
         return f"ssh_unprobed:{ref.host or ''}:{ref.path}:{uuid.uuid4().hex[:8]}", False
-    return f"{ref.kind}:{ref.host or ''}:{ref.path}:{ref.revision or ''}", True
+    return fingerprint_model_ref(ref), True
 
 
 def _compute_job_fingerprint(
@@ -214,6 +256,8 @@ def _compute_job_fingerprint(
 def start_async_diff_job(params: dict[str, Any], store: RunStore | None = None) -> RunBundle:
     """Enqueue and start a detached diff job, returning the initial (or cached idempotent) RunBundle immediately."""
     active_store = store or get_store(params.get("home"))
+    if params.get("from_run"):
+        params = apply_from_run_settings(params, active_store.load_run(str(params["from_run"])))
 
     ref_a = _coerce_model_ref(params["model_a"], base_model=params.get("base_model_a") or params.get("base_model"))
     ref_b = _coerce_model_ref(params["model_b"], base_model=params.get("base_model_b") or params.get("base_model"))
@@ -278,8 +322,6 @@ def start_async_diff_job(params: dict[str, Any], store: RunStore | None = None) 
         "skip_preflight": bool(params.get("skip_preflight", False)),
         "python_path": params.get("python_path"),
     }
-    _atomic_write_json(rdir / "job_params.json", serialized_params)
-
     log_path = rdir / "worker.log"
     cmd = [
         sys.executable,
@@ -290,15 +332,30 @@ def start_async_diff_job(params: dict[str, Any], store: RunStore | None = None) 
         "--home",
         str(active_store.home),
     ]
-    with log_path.open("ab") as log_file:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=log_file,
-            stderr=log_file,
-            start_new_session=True,
-            close_fds=True,
+    try:
+        _atomic_write_json(rdir / "job_params.json", serialized_params)
+        with log_path.open("ab") as log_file:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=log_file,
+                start_new_session=True,
+                close_fds=True,
+            )
+    except Exception as exc:
+        # Without this, the run has no PID to check: it stays "running" and blocks every identical request
+        _mark_failed(
+            active_store,
+            bundle,
+            StructuredError(
+                error_code="WORKER_START_FAILED",
+                message=f"Could not start the background worker: {exc}",
+                recoverable=True,
+                details={"exception_type": type(exc).__name__, "run_id": run_id},
+            ),
         )
+        raise
 
     _SPAWNED_PROCS[run_id] = proc
     bundle.worker_pid = proc.pid
@@ -756,6 +813,19 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
         # Preserve run identity, original ModelRefs, preflight, and any live annotations
         latest = store.load_run(run_id)
         final_bundle.run_id = run_id
+        if preflight_report is not None and "hf_hub" in {ref_a.kind, ref_b.kind}:
+            # The first run downloads the model, so its commit is known only now. Later requests use it.
+            bundle.fingerprint = _compute_job_fingerprint(
+                params,
+                ref_a,
+                ref_b,
+                prompts,
+                sampling,
+                thresholds=thresholds,
+                fp_a_override=None if ref_a.kind == "hf_hub" else preflight_report.model_a.fingerprint,
+                fp_b_override=None if ref_b.kind == "hf_hub" else preflight_report.model_b.fingerprint,
+                ignore_explicit=True,
+            )
         final_bundle.fingerprint = bundle.fingerprint
         final_bundle.model_a = ref_a
         final_bundle.model_b = ref_b
@@ -765,7 +835,10 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
             final_bundle.annotations = latest.annotations
         final_bundle.status = "completed"
         final_bundle.metadata = {
+            **bundle.metadata,
             **(final_bundle.metadata or {}),
+            "gpu_index": gpu_index,
+            "sequential": sequential,
             "trust_remote_code": trust_remote_code,
         }
         final_bundle.progress = RunProgress(

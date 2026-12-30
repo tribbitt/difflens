@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import ast
+import gc
+import shutil
+import warnings
+import weakref
 from pathlib import Path
 
 import pytest
@@ -30,8 +34,16 @@ from difflens.engine import (
     resolve_device,
     resolve_dtype,
 )
+from difflens.engine.diff_engine import (
+    _build_generation_config,
+    _generate_one,
+    _summarize_block_dla,
+    _summarize_inflection,
+)
+from difflens.engine.hooks import clamp_token_ids, input_vocab_size
 from difflens.schemas import (
     CheckSpec,
+    LayerDLAPoint,
     ModelRef,
     PromptItem,
     RunProgress,
@@ -1029,4 +1041,393 @@ def test_ssm_hybrid_and_modern_transformer_hooks_and_conservation() -> None:
     assert opt_tr.dla_residual_rel_error is not None and opt_tr.dla_residual_rel_error > 0.15
 
 
+# ---------------------------------------------------------------------------
+# Backbone audit regressions
+# ---------------------------------------------------------------------------
 
+
+@pytest.fixture(scope="module")
+def model_b_with_added_tokens(
+    tiny_checkpoints: dict[str, Path | int], tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """Model B with two chat tokens (IDs 256 and 257) that Model A does not have, used in every prompt."""
+    out = tmp_path_factory.mktemp("added_tokens") / "model_b_chat"
+    model = LlamaForCausalLM.from_pretrained(str(tiny_checkpoints["model_b"])).eval()
+    tok = PreTrainedTokenizerFast.from_pretrained(str(tiny_checkpoints["model_b"]))
+    tok.add_special_tokens({"additional_special_tokens": ["<|im_start|>", "<|im_end|>"]})
+    assert tok.convert_tokens_to_ids("<|im_end|>") == 257
+    tok.chat_template = "{% for m in messages %}<|im_start|> {{ m['content'] }} <|im_end|>{% endfor %}"
+    model.resize_token_embeddings(258)
+    model.save_pretrained(str(out))
+    tok.save_pretrained(str(out))
+    return out
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+def test_tokens_that_only_model_b_has_do_not_crash_the_run(
+    tiny_checkpoints: dict[str, Path | int], model_b_with_added_tokens: Path, sequential: bool
+) -> None:
+    """P0-1: B's prompt has token IDs outside of A's embedding. This raised IndexError."""
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_b = parse_model_ref(str(model_b_with_added_tokens))
+    engine = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=sequential)
+    try:
+        bundle = engine.run_diff(
+            [PromptItem(id="p_oov", prompt="hello world")],
+            sampling=SamplingConfig(max_new_tokens=4),
+            top_n_internals=1,
+        )
+        pr = bundle.prompts[0]
+        assert pr.error is None
+        assert {256, 257} <= set(pr.prompt_token_ids_b)
+        assert pr.lockstep_source == "b"
+        assert len(pr.lockstep_tokens) == len(pr.completion_token_ids_b)
+        assert pr.oov_input_tokens_a >= 2
+        assert pr.oov_input_tokens_b == 0
+        assert pr.lockstep_caution is not None and "Model A has no embedding" in pr.lockstep_caution
+        assert not pr.internals_errors
+        assert next(iter(pr.internals.values())).oov_input_tokens_a >= 2
+
+        # A click on a token and a re-branch use the same prefix
+        internals = engine.compute_internals_for_prompt(pr, token_pos=0, side="b")
+        assert internals.oov_input_tokens_a >= 2
+        reb = engine.rebranch(pr, 0, int(tiny_checkpoints["alpha_id"]), max_new_tokens=2, side="b")
+        assert reb.oov_input_tokens_a >= 2 and reb.oov_input_tokens_b == 0
+        with pytest.raises(ValueError, match="forced_token_id"):
+            engine.rebranch(pr, 0, 257, max_new_tokens=2, side="b")
+    finally:
+        engine.unload()
+
+
+def test_snippet_runs_when_the_prefix_has_tokens_that_model_a_lacks(
+    tiny_checkpoints: dict[str, Path | int], model_b_with_added_tokens: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    engine = DiffEngine(
+        parse_model_ref(str(tiny_checkpoints["model_a"])),
+        parse_model_ref(str(model_b_with_added_tokens)),
+        dtype="fp32",
+        device="cpu",
+    )
+    try:
+        bundle = engine.run_diff(
+            [PromptItem(id="p_oov", prompt="hello world")], sampling=SamplingConfig(max_new_tokens=2)
+        )
+    finally:
+        engine.unload()
+    snippet = generate_repro_snippet(bundle, bundle.prompts[0], token_pos=0, side="b")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # `torch_dtype` is deprecated in new transformers versions
+        exec(compile(snippet, "snippet.py", "exec"), {"__name__": "repro"})
+    assert "L02: delta_logit=" in capsys.readouterr().out
+
+
+def test_clamp_token_ids_prefers_unk_then_eos_then_zero(tiny_checkpoints: dict[str, Path | int]) -> None:
+    model = LlamaForCausalLM.from_pretrained(str(tiny_checkpoints["model_a"])).eval()
+    assert input_vocab_size(model) == 256
+
+    class _Tok:
+        def __init__(self, unk: int | None, eos: int | None) -> None:
+            self.unk_token_id = unk
+            self.eos_token_id = eos
+
+    assert clamp_token_ids(model, _Tok(3, 1), [5, 255]) == ([5, 255], 0)
+    assert clamp_token_ids(model, _Tok(3, 1), [5, 256, 900]) == ([5, 3, 3], 2)
+    assert clamp_token_ids(model, _Tok(None, 1), [256]) == ([1], 1)
+    # A substitute that is out of range itself is never used
+    assert clamp_token_ids(model, _Tok(999, None), [256]) == ([0], 1)
+
+
+def test_token_outside_a_vocabulary_is_marked(tiny_checkpoints: dict[str, Path | int]) -> None:
+    from difflens.engine.diff_engine import _compute_lockstep_token_diffs
+
+    tok = load_tokenizer(parse_model_ref(str(tiny_checkpoints["model_a"])))
+    diffs = _compute_lockstep_token_diffs(
+        lockstep_ids=[9, 257],
+        logits_a=torch.zeros((2, 256)),
+        logits_b=torch.zeros((2, 260)),
+        tokenizer_a=tok,
+        tokenizer_b=tok,
+        lockstep_source="b",
+        thresholds=ThresholdConfig(),
+    )
+    assert [d.oov_side for d in diffs] == ["none", "a"]
+    assert diffs[1].prob_a == 0.0 and diffs[1].prob_b > 0.0
+
+
+def _spy_on_generate(model: torch.nn.Module, seen: list[tuple[object, object]]) -> None:
+    original = model.generate
+
+    def _spy(**kwargs):
+        seen.append((kwargs["generation_config"], model.generation_config))
+        return original(**kwargs)
+
+    model.generate = _spy
+
+
+@pytest.mark.parametrize("mode", ["greedy", "sampled"])
+def test_model_generation_config_never_reaches_generate(
+    tiny_checkpoints: dict[str, Path | int], mode: str
+) -> None:
+    """P0-2 and P1-2: `generate()` takes values from the model's own config, even when the caller passes one.
+
+    On transformers 4.50 to 4.57, this turned a greedy run into a random one.
+    """
+    tok = load_tokenizer(parse_model_ref(str(tiny_checkpoints["model_a"])))
+    sampling = SamplingConfig(mode=mode, max_new_tokens=3)
+    ids = tok.encode("hello world")
+    settings: list[dict] = []
+    for own_top_k in (20, 7):
+        model = LlamaForCausalLM.from_pretrained(str(tiny_checkpoints["model_a"])).eval()
+        own = model.generation_config
+        own.do_sample, own.top_k, own.min_p, own.repetition_penalty = True, own_top_k, 0.2, 1.3
+        seen: list[tuple[object, object]] = []
+        _spy_on_generate(model, seen)
+        _generate_one(model, tok, ids, sampling, torch.device("cpu"))
+        passed, during_call = seen[0]
+        assert during_call is passed  # The model's own values are not visible during the call
+        assert model.generation_config is own and own.top_k == own_top_k
+        settings.append(passed.to_dict())
+    assert settings[0] == settings[1]
+    assert settings[0]["do_sample"] is (mode == "sampled")
+    if mode == "sampled":
+        assert settings[0]["top_k"] == 0
+
+
+def test_generation_config_override_restores_peft_models(tiny_checkpoints: dict[str, Path | int]) -> None:
+    ref_base = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_lora = parse_model_ref(str(tiny_checkpoints["lora_b"]))
+    engine = DiffEngine(ref_base, ref_lora, dtype="fp32", device="cpu")
+    try:
+        with engine.handle.use_model("b") as peft_model:
+            base = peft_model.get_base_model()
+            own = base.generation_config
+            own.do_sample, own.top_k = True, 20
+            had_own_attribute = "generation_config" in vars(peft_model)
+            seen: list[tuple[object, object]] = []
+            _spy_on_generate(base, seen)
+            _generate_one(
+                peft_model, engine.handle.tokenizer_b, [6, 7], SamplingConfig(max_new_tokens=2), torch.device("cpu")
+            )
+            passed, during_call = seen[0]
+            assert during_call is passed and passed.do_sample is False
+            assert base.generation_config is own
+            assert ("generation_config" in vars(peft_model)) is had_own_attribute
+    finally:
+        engine.unload()
+
+
+def test_greedy_settings_clear_every_sampling_filter() -> None:
+    cfg = _build_generation_config(SamplingConfig(mode="greedy"), pad_token_id=0, eos_token_id=1)
+    assert cfg.do_sample is False
+    assert [cfg.temperature, cfg.top_p, cfg.top_k, cfg.typical_p, cfg.min_p] == [None] * 5
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+def test_internals_and_rebranch_refuse_a_changed_checkpoint(
+    tiny_checkpoints: dict[str, Path | int], tmp_path: Path, sequential: bool
+) -> None:
+    """P0-3: layers of an old run must not come from the weights of a later training run."""
+    from safetensors.torch import load_file, save_file
+
+    dir_b = tmp_path / "latest"
+    shutil.copytree(Path(tiny_checkpoints["model_b"]), dir_b)
+    ref_a, ref_b = parse_model_ref(str(tiny_checkpoints["model_a"])), parse_model_ref(str(dir_b))
+    engine = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=sequential)
+    try:
+        bundle = engine.run_diff(
+            [PromptItem(id="p", prompt="hello world")], sampling=SamplingConfig(max_new_tokens=3), top_n_internals=0
+        )
+        pr = bundle.prompts[0]
+        engine.compute_internals_for_prompt(pr, 0)
+
+        tensors = load_file(str(dir_b / "model.safetensors"))
+        save_file({k: v + 0.25 for k, v in tensors.items()}, str(dir_b / "model.safetensors"), {"format": "pt"})
+
+        if sequential:
+            # This mode reads the weights again, so the engine that did the run is affected too
+            with pytest.raises(ValueError, match="^CHECKPOINT_CHANGED: Model B"):
+                engine.compute_internals_for_prompt(pr, 0)
+        else:
+            # The models of the run are still in memory, so the result is still correct
+            engine.compute_internals_for_prompt(pr, 0)
+    finally:
+        engine.unload()
+
+    later = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=sequential)
+    try:
+        with pytest.raises(ValueError, match="^CHECKPOINT_CHANGED: Model B"):
+            later.compute_internals_for_prompt(pr, 0)
+        with pytest.raises(ValueError, match="^CHECKPOINT_CHANGED: Model B"):
+            later.rebranch(pr, 0, int(tiny_checkpoints["alpha_id"]))
+    finally:
+        later.unload()
+
+
+def test_failed_load_of_model_b_frees_model_a(
+    tiny_checkpoints: dict[str, Path | int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-4: when B does not fit, A must not stay in memory while the error is handled."""
+    import difflens.engine.loader as loader
+
+    real_load = loader._load_single_model
+    loaded: list[weakref.ref] = []
+
+    def _second_load_fails(ref, **kwargs):
+        model = real_load(ref, **kwargs)
+        loaded.append(weakref.ref(model))
+        if len(loaded) == 2:
+            raise RuntimeError("CUDA out of memory")
+        return model
+
+    monkeypatch.setattr(loader, "_load_single_model", _second_load_fails)
+    engine = DiffEngine(
+        parse_model_ref(str(tiny_checkpoints["model_a"])),
+        parse_model_ref(str(tiny_checkpoints["model_b"])),
+        dtype="fp32",
+        device="cpu",
+    )
+    with pytest.raises(RuntimeError, match="out of memory"):
+        try:
+            _ = engine.handle
+        except RuntimeError:
+            gc.collect()
+            assert [r() for r in loaded] == [None, None]
+            raise
+    assert engine._handle is None
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+def test_out_of_memory_during_a_run_unloads_the_models(
+    tiny_checkpoints: dict[str, Path | int], monkeypatch: pytest.MonkeyPatch, sequential: bool
+) -> None:
+    """P0-4: the traceback of the error must not keep the models in memory."""
+    import difflens.engine.diff_engine as de
+
+    used: list[weakref.ref] = []
+
+    def _out_of_memory(model, *_args):
+        used.append(weakref.ref(model))
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(de, "_generate_for_prompt", _out_of_memory)
+    engine = DiffEngine(
+        parse_model_ref(str(tiny_checkpoints["model_a"])),
+        parse_model_ref(str(tiny_checkpoints["model_b"])),
+        dtype="fp32",
+        device="cpu",
+        sequential=sequential,
+    )
+    with pytest.raises(RuntimeError, match="out of memory"):
+        try:
+            engine.run_diff([PromptItem(id="p1", prompt="hello"), PromptItem(id="p2", prompt="world")])
+        except RuntimeError:
+            gc.collect()
+            assert len(used) == 1  # The run stops at once: later prompts would fail too
+            assert used[0]() is None
+            assert engine._handle is None
+            raise
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+def test_one_bad_prompt_does_not_stop_the_run(
+    tiny_checkpoints: dict[str, Path | int], tmp_path: Path, sequential: bool
+) -> None:
+    """P1-6: for example, a chat template that rejects the system role."""
+    dirs = []
+    for side in ("model_a", "model_b"):
+        dst = tmp_path / side
+        shutil.copytree(Path(tiny_checkpoints[side]), dst)
+        tok = PreTrainedTokenizerFast.from_pretrained(str(dst))
+        tok.chat_template = (
+            "{% if messages[0]['role'] == 'system' %}{{ raise_exception('System role not supported') }}{% endif %}"
+            "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+        )
+        tok.save_pretrained(str(dst))
+        dirs.append(dst)
+
+    bad = PromptItem(id="bad", messages=[{"role": "system", "content": "Be brief."}])
+    good = PromptItem(
+        id="good", prompt="hello world", checks=[CheckSpec(type="regex", pattern="[unclosed", name="bad_regex")]
+    )
+    events: list[tuple[RunProgress, object]] = []
+    engine = DiffEngine(
+        parse_model_ref(str(dirs[0])), parse_model_ref(str(dirs[1])), dtype="fp32", device="cpu", sequential=sequential
+    )
+    try:
+        bundle = engine.run_diff(
+            [bad, good],
+            sampling=SamplingConfig(max_new_tokens=3),
+            top_n_internals=1,
+            on_progress=lambda prog, pr: events.append((prog, pr)),
+        )
+        by_id = {p.prompt_id: p for p in bundle.prompts}
+        assert "System role not supported" in (by_id["bad"].error or "")
+        assert by_id["bad"].lockstep_tokens == []
+        assert by_id["good"].error is None
+        assert len(by_id["good"].lockstep_tokens) > 0
+        assert by_id["good"].checks_a[0].error is True
+        assert bundle.coverage.failed_prompts == 1
+        assert "1 of 2 prompt(s) could not run (bad)" in bundle.verdict
+        assert sum(1 for _, pr in events if pr is not None) == 2
+
+        with pytest.raises(RuntimeError, match=r"All 1 prompt\(s\) failed.*System role not supported"):
+            engine.run_diff([bad])
+    finally:
+        engine.unload()
+
+
+def test_inflection_summary_is_true_for_the_layers_it_names() -> None:
+    # Shape of a real run: "Flat L0-L20 -> Splits at L21" was wrong, because the gap was +10.1 at L20
+    gaps = [0.0] * 13 + [1.5, 2.8, 3.5, 4.2, 5.2, 6.5, 8.0, 10.1, 15.6, 16.0, 16.5, 17.0, 18.0, 19.3, 16.0, 13.0, 11.9]
+    layer, step_layer, summary = _summarize_inflection(gaps, choices_differ_at_end=True)
+    assert (layer, step_layer) == (18, 21)
+    assert summary.startswith("Not flat L0-L17 (gap up to 5.20) -> Splits at L18 (gap +6.50 logit")
+    assert "+11.90 at L29" in summary and "largest step +5.50 at L21" in summary
+
+    layer, step_layer, summary = _summarize_inflection([0.0, 0.01, 7.0], choices_differ_at_end=True)
+    assert (layer, step_layer) == (2, 2)
+    assert summary == "Flat L0-L1 -> Splits at L2 (gap +7.00 logit)"
+
+    assert _summarize_inflection([4.0, 4.2], choices_differ_at_end=True)[0] == 0
+    # An early gap with the other sign is not a part of the split
+    layer, _, summary = _summarize_inflection([3.0, -1.0, -4.0], choices_differ_at_end=True)
+    assert layer == 2 and "Flat" not in summary.replace("Not flat", "")
+
+
+def test_inflection_summary_reports_no_split_when_there_is_none() -> None:
+    layer, _, summary = _summarize_inflection([0.0, 0.1, 0.3], choices_differ_at_end=False)
+    assert layer is None and "No meaningful split" in summary
+    # A small gap that changes the choice of the model is a real split
+    assert _summarize_inflection([0.0, 0.0, 0.3], choices_differ_at_end=True)[0] == 2
+    layer, _, summary = _summarize_inflection([0.0, 8.0, 0.2], choices_differ_at_end=False)
+    assert layer is None and "No lasting split" in summary
+    assert _summarize_inflection([0.0, 0.0], choices_differ_at_end=False) == (
+        None,
+        None,
+        "Identical logits across all layers (Δ=0.00)",
+    )
+
+
+def test_dla_summary_tells_blocks_that_oppose_the_shift_from_blocks_that_cause_it() -> None:
+    def _points(*blocks: tuple[float, float]) -> list[LayerDLAPoint]:
+        return [
+            LayerDLAPoint(layer=i, attn_delta_logit=a, mlp_delta_logit=m, total_delta_logit=a + m)
+            for i, (a, m) in enumerate(blocks)
+        ]
+
+    # The largest block works against the shift, so it is not the peak
+    band, summary = _summarize_block_dla(_points((0.0, 0.1), (0.2, 2.5), (0.1, 0.2), (0.0, -3.1)), shift=1.0)
+    assert band == [1]
+    assert summary.startswith("Peak: L1 MLP pushes toward Model B's choice (+2.70 logit")
+    assert "opposed by L3 MLP, which pushes against Model B's choice (-3.10 logit)" in summary
+
+    # The shift itself goes against Model B's choice
+    band, summary = _summarize_block_dla(_points((-4.0, 0.0), (0.0, 0.5)), shift=-3.5)
+    assert band == [0]
+    assert summary.startswith("Peak: L0 Attn pushes against Model B's choice (-4.00 logit")
+    assert "opposed by" not in summary
+
+    assert _summarize_block_dla(_points((0.0, 0.0)), shift=0.0) == (
+        [],
+        "Identical logits across all blocks (0% shift)",
+    )

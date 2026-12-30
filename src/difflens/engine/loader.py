@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import threading
+import traceback
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Literal
@@ -76,12 +77,33 @@ def empty_device_cache(device: torch.device | str | None = None) -> None:
     gc.collect()
     dev_type = torch.device(device).type if device is not None else None
     if (dev_type is None or dev_type == "cuda") and torch.cuda.is_available():
-        torch.cuda.empty_cache()
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
     if (dev_type is None or dev_type == "mps") and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
         try:
             torch.mps.empty_cache()
         except Exception:
             pass
+
+
+def release_exception_frames(exc: BaseException | None) -> None:
+    """Drop the local variables of all finished frames in the traceback of `exc` and its causes.
+
+    A traceback keeps every local variable of its frames alive. After a failed load or forward pass,
+    those include the models, so their memory cannot be freed until the exception is gone. The
+    traceback text (file, line, function) stays available.
+    """
+    pending: list[BaseException | None] = [exc]
+    seen: set[int] = set()
+    while pending:
+        cur = pending.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        traceback.clear_frames(cur.__traceback__)
+        pending += [cur.__cause__, cur.__context__]
 
 
 def get_vram_stats(device: torch.device) -> tuple[float | None, float | None]:
@@ -645,7 +667,7 @@ class ModelHandle:
 
     def load_initial(self) -> None:
         """Eagerly load models for `dual` and `lora_hot_swap` strategies."""
-        with self._lock:
+        with self._lock, self._unload_on_failure():
             if self.strategy == "lora_hot_swap":
                 self._ensure_peft_loaded()
             elif self.strategy == "dual":
@@ -663,6 +685,16 @@ class ModelHandle:
                         dtype=self.dtype,
                         trust_remote_code=self.trust_remote_code,
                     )
+
+    @contextmanager
+    def _unload_on_failure(self) -> Iterator[None]:
+        """Free every model of this handle when a load fails partway (for example B runs out of memory after A)."""
+        try:
+            yield
+        except BaseException as exc:
+            release_exception_frames(exc)
+            self.unload()
+            raise
 
     def _ensure_peft_loaded(self) -> Any:
         if self._peft_model is not None:
@@ -719,12 +751,13 @@ class ModelHandle:
             empty_device_cache(self.device)
 
         ref = self.ref_a if side == "a" else self.ref_b
-        self._sequential_model = _load_single_model(
-            ref,
-            device=self.device,
-            dtype=self.dtype,
-            trust_remote_code=self.trust_remote_code,
-        )
+        with self._unload_on_failure():
+            self._sequential_model = _load_single_model(
+                ref,
+                device=self.device,
+                dtype=self.dtype,
+                trust_remote_code=self.trust_remote_code,
+            )
         self._sequential_side = side
         return self._sequential_model
 
@@ -733,7 +766,9 @@ class ModelHandle:
         """Yield Model A or Model B in eval mode under `torch.no_grad()` and re-entrant lock."""
         with self._lock:
             if self.strategy == "lora_hot_swap":
-                peft_model = self._ensure_peft_loaded()
+                self.load_initial()
+                peft_model = self._peft_model
+                assert peft_model is not None
                 is_base = (self._lora_mode == "base_vs_lora" and side == "a") or (
                     self._lora_mode == "lora_vs_base" and side == "b"
                 )

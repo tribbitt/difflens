@@ -152,8 +152,9 @@ model_a = {load_a}.eval()
 model_b = {load_b}.eval()
 
 def trace_layers(model, ids):
-    from difflens.engine.hooks import ModelAccessor, capture_position_trace, project_to_vocab
+    from difflens.engine.hooks import ModelAccessor, capture_position_trace, clamp_token_ids, project_to_vocab
 
+    ids, _ = clamp_token_ids(model, tokenizer, ids)  # a model can lack tokens that the other model added
     acc = ModelAccessor(model)
     tr = capture_position_trace(model, torch.tensor([ids]), target_pos=len(ids) - 1, accessor=acc)
     lens = [project_to_vocab(acc, r) for r in tr.layer_residuals]

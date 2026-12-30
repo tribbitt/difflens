@@ -89,6 +89,44 @@ def _unwrap_peft_model(model: nn.Module) -> nn.Module:
     return cur
 
 
+def input_vocab_size(model: nn.Module) -> int | None:
+    """Return the number of rows in the input embedding, or None when it cannot be found.
+
+    This is the real limit for input token IDs. `config.vocab_size` can differ from it.
+    """
+    base = _unwrap_peft_model(model)
+    getter = getattr(base, "get_input_embeddings", None)
+    if not callable(getter):
+        return None
+    try:
+        weight = getattr(getter(), "weight", None)
+    except NotImplementedError:
+        return None
+    return int(weight.shape[0]) if isinstance(weight, torch.Tensor) and weight.ndim == 2 else None
+
+
+def clamp_token_ids(model: nn.Module, tokenizer: Any, token_ids: list[int]) -> tuple[list[int], int]:
+    """Replace token IDs that `model` has no embedding for, and count them.
+
+    Without this, an ID that only the other model has (for example an added `<|im_end|>`) raises
+    `IndexError` on CPU, and on CUDA it breaks the device context for the whole process.
+    The substitute is the unknown token of `tokenizer`, else its end token, else ID 0.
+    """
+    limit = input_vocab_size(model)
+    if limit is None or all(0 <= t < limit for t in token_ids):
+        return list(token_ids), 0
+    substitute = next(
+        (
+            t
+            for t in (getattr(tokenizer, "unk_token_id", None), getattr(tokenizer, "eos_token_id", None))
+            if isinstance(t, int) and 0 <= t < limit
+        ),
+        0,
+    )
+    clamped = [t if 0 <= t < limit else substitute for t in token_ids]
+    return clamped, sum(1 for t in token_ids if not 0 <= t < limit)
+
+
 def _discover_layers(base_model: nn.Module) -> list[nn.Module]:
     for path in _LAYER_LIST_PATHS:
         candidate = _get_nested_attr(base_model, path)

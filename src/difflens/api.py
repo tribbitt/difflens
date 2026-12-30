@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 import re
 import secrets
+import sys
 import threading
+import traceback
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,6 +27,7 @@ from difflens.export_html import export_run_html
 from difflens.schemas import (
     Annotation,
     CheckSpec,
+    DiffLensConfig,
     PromptDiffResult,
     PromptItem,
     RemedyOption,
@@ -32,6 +37,9 @@ from difflens.schemas import (
     ThresholdConfig,
 )
 from difflens.smoke_pack import get_smoke_pack
+from difflens.specs import check_checkpoints_unchanged
+
+logger = logging.getLogger(__name__)
 
 TOKEN_REF_RE = re.compile(r"^(.+)\.(a|b)\.t(\d+)$")
 COOKIE_NAME = "difflens_token"
@@ -51,20 +59,50 @@ def parse_token_ref(token_ref: str) -> tuple[str, Literal["a", "b"], int]:
     return prompt_id, side, pos
 
 
+def _printable(value: object) -> str:
+    """Escape half surrogate pairs from a request body, because an error response must be valid UTF-8."""
+    return str(value).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def load_suite_checked(path: str | Path | None) -> tuple[list[PromptItem], DiffLensConfig | None, str]:
+    """Load a suite, and report every kind of malformed file as a ValueError."""
+    try:
+        return load_suite(path)
+    except (AttributeError, TypeError) as exc:
+        raise ValueError("Every suite row must be a JSON object with an `id` and a `prompt`.") from exc
+    except yaml.YAMLError as exc:
+        raise ValueError(f"The suite is not valid YAML: {exc}") from exc
+    except RuntimeError as exc:  # `~name` for a user that does not exist
+        raise ValueError(str(exc)) from exc
+
+
+def pin_to_suite_file(suite_path: str | Path, item: PromptItem) -> Path:
+    """Pin a prompt into a suite file, and report a malformed file or path as a ValueError."""
+    try:
+        return pin_prompt_to_suite(Path(suite_path), item)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"The suite '{suite_path}' is not valid YAML: {exc}") from exc
+    except RuntimeError as exc:  # `~name` for a user that does not exist
+        raise ValueError(str(exc)) from exc
+
+
 def _find_prompt(bundle: RunBundle, prompt_id: str) -> PromptDiffResult:
     for p in bundle.prompts:
         if p.prompt_id == prompt_id:
             return p
-    raise HTTPException(status_code=404, detail=f"Prompt '{prompt_id}' not found in run '{bundle.run_id}'")
+    raise HTTPException(
+        status_code=404,
+        detail=f"Prompt '{_printable(prompt_id)}' not found in run '{bundle.run_id}'",
+    )
 
 
 def _load_run_or_404(store: Any, run_id: str) -> RunBundle:
     try:
         bundle = store.load_run(run_id)
     except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found") from exc
+        raise HTTPException(status_code=404, detail=f"Run '{_printable(run_id)}' not found") from exc
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=_printable(exc)) from exc
     if bundle is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
     return bundle
@@ -104,6 +142,43 @@ def _current_ref_fingerprint(ref: Any) -> str:
 
         return fingerprint_local_checkpoint(Path(ref.path), base_model=getattr(ref, "base_model", None))
     return f"{getattr(ref, 'kind', '')}:{getattr(ref, 'host', '')}:{getattr(ref, 'path', '')}:{getattr(ref, 'revision', '')}"
+
+
+def _check_checkpoints(bundle: RunBundle) -> None:
+    """Raise a `CHECKPOINT_CHANGED` ValueError when a local checkpoint no longer holds the weights of the run."""
+    local_refs = [ref for ref in (bundle.model_a, bundle.model_b) if ref.kind == "local"]
+    # A deleted checkpoint is a different problem: no engine can attach, and that error says so.
+    if all(Path(ref.path).exists() for ref in local_refs):
+        check_checkpoints_unchanged(bundle)
+
+
+def _is_checkpoint_changed(exc: BaseException) -> bool:
+    return isinstance(exc, ValueError) and str(exc).startswith("CHECKPOINT_CHANGED")
+
+
+def _release_frames(exc: BaseException) -> None:
+    """Clear the local variables that a traceback keeps alive, so models named in them can be freed."""
+    pending: list[BaseException | None] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        traceback.clear_frames(current.__traceback__)
+        pending += [current.__cause__, current.__context__]
+
+
+def _free_device_cache() -> None:
+    """Give cached GPU memory back to other processes. Never imports torch only for this."""
+    if "torch" not in sys.modules:
+        return
+    try:
+        from difflens.engine.loader import empty_device_cache
+
+        empty_device_cache()
+    except Exception:
+        logger.exception("Could not free the device cache")
 
 
 def _engine_cache_key(bundle: RunBundle) -> tuple[Any, ...]:
@@ -404,7 +479,7 @@ class DiffJobRequest(BaseModel):
     suite: str | None = None
     from_run: str | None = None
     only_regressions: bool = False
-    dtype: str = "bf16"
+    dtype: str | None = None
     gpu_index: int | None = None
     sequential: bool = False
     force: bool = False
@@ -424,7 +499,7 @@ class ResultsDiffRequest(BaseModel):
     suite_path: str | None = None
     suite: str | None = None
     thresholds: ThresholdConfig | None = None
-    run_id: str | None = None
+    run_id: str | None = Field(default=None, max_length=128)
 
 
 class RebranchRequest(BaseModel):
@@ -757,11 +832,11 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
         suite_source: str | None = None
         if req.suite:
             try:
-                suite_prompts, suite_cfg, suite_source = load_suite(req.suite)
-            except (FileNotFoundError, ValueError, OSError, json.JSONDecodeError, yaml.YAMLError) as exc:
+                suite_prompts, suite_cfg, suite_source = load_suite_checked(req.suite)
+            except (ValueError, OSError) as exc:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Invalid suite '{req.suite}': {exc}",
+                    detail=_printable(f"Invalid suite '{req.suite}': {exc}"),
                 ) from exc
 
         base_sampling = (
@@ -780,11 +855,27 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
 
         params = req.model_dump(exclude_none=True)
         params["force"] = req.force
-        params["sampling"] = effective_sampling.model_dump()
-        params["thresholds"] = effective_thresholds.model_dump()
 
         if req.from_run:
             prev_bundle = _load_run_or_404(app.state.store, req.from_run)
+            if req.sampling is None and suite_cfg is None:
+                params["sampling"] = prev_bundle.sampling.model_dump()
+            else:
+                merged_s = prev_bundle.sampling.model_dump()
+                if suite_cfg is not None:
+                    merged_s.update(suite_cfg.sampling.model_dump())
+                if req.sampling is not None:
+                    merged_s.update(req.sampling.model_dump(exclude_unset=True))
+                params["sampling"] = SamplingConfig.model_validate(merged_s).model_dump()
+            if req.thresholds is None and suite_cfg is None:
+                params["thresholds"] = prev_bundle.thresholds.model_dump()
+            else:
+                merged_t = prev_bundle.thresholds.model_dump()
+                if suite_cfg is not None:
+                    merged_t.update(suite_cfg.thresholds.model_dump())
+                if req.thresholds is not None:
+                    merged_t.update(req.thresholds.model_dump(exclude_unset=True))
+                params["thresholds"] = ThresholdConfig.model_validate(merged_t).model_dump()
             suite_map = {item.id: item for item in (suite_prompts or [])}
             selected = [
                 p
@@ -799,14 +890,18 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
             params["suite_source"] = (
                 f"from_run:{req.from_run}{':regressions' if req.only_regressions else ''}"
             )
-        elif suite_prompts is not None:
-            params["prompts"] = [item.model_dump() for item in suite_prompts]
-            params["suite_source"] = suite_source
+        else:
+            params.setdefault("dtype", "bf16")
+            params["sampling"] = effective_sampling.model_dump()
+            params["thresholds"] = effective_thresholds.model_dump()
+            if suite_prompts is not None:
+                params["prompts"] = [item.model_dump() for item in suite_prompts]
+                params["suite_source"] = suite_source
 
         try:
             bundle = start_async_diff_job(params, store=app.state.store)
         except (FileNotFoundError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_printable(exc)) from exc
         return bundle.model_dump()
 
     @app.post("/api/runs/results-diff", dependencies=[Depends(verify_token)])
@@ -824,13 +919,13 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
         resolved_thresholds = req.thresholds
         if suite_path:
             try:
-                _, suite_cfg, _ = load_suite(suite_path)
+                _, suite_cfg, _ = load_suite_checked(suite_path)
                 if resolved_thresholds is None and suite_cfg is not None:
                     resolved_thresholds = suite_cfg.thresholds
-            except (FileNotFoundError, ValueError, OSError, json.JSONDecodeError, yaml.YAMLError) as exc:
+            except (ValueError, OSError) as exc:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Invalid suite '{suite_path}': {exc}",
+                    detail=_printable(f"Invalid suite '{suite_path}': {exc}"),
                 ) from exc
         try:
             bundle = run_results_diff(
@@ -841,11 +936,19 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
                 run_id=req.run_id,
             )
         except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (ValueError, json.JSONDecodeError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_printable(exc)) from exc
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_printable(exc)) from exc
 
-        app.state.store.save_run(bundle)
+        try:
+            app.state.store.save_run(bundle)
+        except UnicodeError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"The results contain text that is not valid Unicode: {_printable(exc)}",
+            ) from exc
+        except ValueError as exc:  # invalid run_id
+            raise HTTPException(status_code=400, detail=_printable(exc)) from exc
         return bundle.model_dump()
 
     @app.get("/api/runs/{run_id}", dependencies=[Depends(verify_token)])
@@ -955,15 +1058,10 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
     def _raise_structured_engine_error(exc: Exception) -> None:
         is_oom = isinstance(exc, MemoryError) or "out of memory" in str(exc).lower()
         if not is_oom:
-            try:
-                import torch
-
-                oom_cls = getattr(torch, "OutOfMemoryError", None)
-                cuda_oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
-                if (oom_cls and isinstance(exc, oom_cls)) or (cuda_oom_cls and isinstance(exc, cuda_oom_cls)):
-                    is_oom = True
-            except Exception:
-                pass
+            torch = sys.modules.get("torch")
+            oom_cls = getattr(torch, "OutOfMemoryError", None)
+            cuda_oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+            is_oom = any(cls is not None and isinstance(exc, cls) for cls in (oom_cls, cuda_oom_cls))
         if is_oom:
             err = StructuredError(
                 error_code="OUT_OF_MEMORY",
@@ -987,6 +1085,59 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
         )
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=err.model_dump()) from exc
 
+    def _use_live_engine(
+        bundle: RunBundle,
+        action: Callable[[Any], Any],
+        *,
+        allow_attach: bool,
+        missing_detail: str,
+    ) -> Any:
+        """Return `action(engine)`. After a failure, no broken engine and no GPU lease stay behind."""
+        with app.state.engine_lock:
+            warm_engine = app.state.active_engine
+            engine: Any = None
+            keep_engine = True
+            error: Exception
+            try:
+                _check_checkpoints(bundle)
+                engine = _get_or_attach_engine_locked(bundle, allow_attach=allow_attach)
+                if engine is None:
+                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=missing_detail)
+                keep_engine = False
+                try:
+                    result = action(engine)
+                except (HTTPException, IndexError, ValueError) as exc:
+                    # Bad input does not harm an engine that worked before.
+                    keep_engine = engine is warm_engine and not _is_checkpoint_changed(exc)
+                    raise
+                # The weights load during `action`, so a training job can replace them after the first check.
+                _check_checkpoints(bundle)
+                return result
+            except Exception as exc:
+                error = exc
+            # Unload outside `except`: until then the traceback keeps the models in memory.
+            if not keep_engine:
+                engine = None
+                _release_frames(error)
+                try:
+                    _unload_active_engine_locked()
+                except Exception:
+                    logger.exception("Could not unload the live engine")
+                _free_device_cache()
+
+        if isinstance(error, HTTPException):
+            raise error
+        if _is_checkpoint_changed(error):
+            changed = StructuredError(
+                error_code="CHECKPOINT_CHANGED",
+                message=str(error).removeprefix("CHECKPOINT_CHANGED: "),
+                details={"run_id": bundle.run_id},
+            )
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=changed.model_dump()) from error
+        if isinstance(error, (IndexError, ValueError)):
+            raise HTTPException(status_code=400, detail=_printable(error)) from error
+        _raise_structured_engine_error(error)
+
     @app.get("/api/runs/{run_id}/tokens/{token_ref:path}/internals", dependencies=[Depends(verify_token)])
     def api_get_token_internals(run_id: str, token_ref: str) -> dict[str, Any]:
         try:
@@ -1006,22 +1157,12 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
 
         _validate_token_pos(prompt_result, side, pos, allow_end=False)
 
-        with app.state.engine_lock:
-            try:
-                engine = _get_or_attach_engine_locked(bundle, allow_attach=True)
-                if engine is None:
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail="Live worker needed to compute internals for this uncached token",
-                    )
-                internals = engine.compute_internals_for_prompt(prompt_result, pos, side=side)
-            except HTTPException:
-                raise
-            except (IndexError, ValueError) as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            except Exception as exc:
-                _unload_active_engine_locked()
-                _raise_structured_engine_error(exc)
+        internals = _use_live_engine(
+            bundle,
+            lambda engine: engine.compute_internals_for_prompt(prompt_result, pos, side=side),
+            allow_attach=True,
+            missing_detail="Live worker needed to compute internals for this uncached token",
+        )
 
         # Re-read the latest run from disk before saving so annotations added concurrently
         # while the live engine computed internals are never overwritten.
@@ -1046,42 +1187,22 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
         _validate_token_pos(prompt_result, side, pos, allow_end=True)
         _check_forced_token_bounds(req.forced_token_id, bundle)
 
-        with app.state.engine_lock:
-            try:
-                engine = _get_or_attach_engine_locked(bundle, allow_attach=req.attach)
-                if engine is None:
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail="Live local DiffEngine worker is required for Edit & Re-branch",
-                    )
-                _check_forced_token_bounds(req.forced_token_id, bundle, engine=engine)
-                sig = inspect.signature(engine.rebranch)
-                if "side" in sig.parameters or any(
-                    param.kind == inspect.Parameter.VAR_KEYWORD
-                    for param in sig.parameters.values()
-                ):
-                    result = engine.rebranch(
-                        prompt_result,
-                        pos,
-                        req.forced_token_id,
-                        max_new_tokens=req.max_new_tokens,
-                        side=side,
-                    )
-                else:
-                    result = engine.rebranch(
-                        prompt_result,
-                        pos,
-                        req.forced_token_id,
-                        max_new_tokens=req.max_new_tokens,
-                    )
-            except HTTPException:
-                raise
-            except (IndexError, ValueError) as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            except Exception as exc:
-                _unload_active_engine_locked()
-                _raise_structured_engine_error(exc)
+        def _rebranch(engine: Any) -> Any:
+            _check_forced_token_bounds(req.forced_token_id, bundle, engine=engine)
+            kwargs: dict[str, Any] = {"max_new_tokens": req.max_new_tokens}
+            sig = inspect.signature(engine.rebranch)
+            if "side" in sig.parameters or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+            ):
+                kwargs["side"] = side
+            return engine.rebranch(prompt_result, pos, req.forced_token_id, **kwargs)
 
+        result = _use_live_engine(
+            bundle,
+            _rebranch,
+            allow_attach=req.attach,
+            missing_detail="Live local DiffEngine worker is required for Edit & Re-branch",
+        )
         return result.model_dump()
 
     @app.get("/api/runs/{run_id}/tokens/{token_ref:path}/snippet", dependencies=[Depends(verify_token)])
@@ -1095,6 +1216,7 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
 
         bundle = _load_run_or_404(app.state.store, run_id)
         prompt_result = _find_prompt(bundle, prompt_id)
+        _validate_token_pos(prompt_result, side, pos, allow_end=False)
         try:
             snippet = generate_repro_snippet(bundle, prompt_result, pos, side=side)
         except (IndexError, ValueError) as exc:
@@ -1127,7 +1249,13 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
             tag_override=req.tag,
             extra_checks=_build_check_from_shorthand(req.check),
         )
-        dest = pin_prompt_to_suite(Path(req.suite_path), item)
+        try:
+            dest = pin_to_suite_file(req.suite_path, item)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=_printable(f"Cannot pin to '{req.suite_path}': {exc}"),
+            ) from exc
         return {"pinned": True, "prompt_id": p.prompt_id, "suite_path": str(dest)}
 
     @app.get("/api/runs/{run_id}/export.html", response_class=HTMLResponse, dependencies=[Depends(verify_token)])
@@ -1137,13 +1265,14 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
         return HTMLResponse(
             content=html,
             media_type="text/html",
-            headers={"Content-Disposition": f'inline; filename="{run_id}.html"'},
+            headers={"Content-Disposition": f'inline; filename="difflens-{run_id}.html"'},
         )
 
     @app.post("/api/worker/unload", dependencies=[Depends(verify_token)])
     def api_worker_unload() -> dict[str, Any]:
         with app.state.engine_lock:
             unloaded = _unload_active_engine_locked()
+            _free_device_cache()
         if unloaded:
             return {"unloaded": True}
         return {"unloaded": False, "message": "No active worker loaded"}

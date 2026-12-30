@@ -36,7 +36,8 @@ from difflens.specs import parse_model_ref
 def emit_event(event: dict[str, Any], stream: TextIO | None = None) -> None:
     """Write a single newline-delimited JSON event to stdout and flush immediately."""
     out = stream if stream is not None else sys.stdout
-    out.write(json.dumps(event, ensure_ascii=False) + "\n")
+    # ASCII only, so the event does not depend on the remote locale
+    out.write(json.dumps(event) + "\n")
     out.flush()
 
 

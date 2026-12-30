@@ -301,6 +301,9 @@ def run_ssh_command(
         input=stdin_data,
         capture_output=True,
         text=True,
+        # A login banner can hold any bytes: never fail on text that is not valid UTF-8
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
     )
@@ -643,8 +646,19 @@ def main():
 
     cfg = read_json(path / "config.json") if path.is_dir() else None
     adapter_cfg = read_json(path / "adapter_config.json") if path.is_dir() else None
-    tok_cfg = read_json(path / "tokenizer_config.json") if path.is_dir() else None
-    added_tok = read_json(path / "added_tokens.json") if path.is_dir() else None
+    # A LoRA adapter without tokenizer files uses the tokenizer and chat template of its base model
+    tok_dir = path
+    if isinstance(adapter_cfg, dict) and not any(
+        (path / n).is_file()
+        for n in ("tokenizer.json", "tokenizer_config.json", "tokenizer.model", "vocab.json", "spiece.model")
+    ):
+        tok_base = (sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None) or adapter_cfg.get("base_model_name_or_path")
+        if tok_base:
+            base_dir = Path(os.path.expanduser(str(tok_base)))
+            # A Hub base is not inspected here, so its template stays unknown (None)
+            tok_dir = base_dir if base_dir.is_dir() else None
+    tok_cfg = read_json(tok_dir / "tokenizer_config.json") if tok_dir is not None and tok_dir.is_dir() else None
+    added_tok = read_json(tok_dir / "added_tokens.json") if tok_dir is not None and tok_dir.is_dir() else None
 
     st_files = sorted(path.glob("*.safetensors")) if path.is_dir() else []
     bin_files = sorted(list(path.glob("*.bin")) + list(path.glob("*.pt"))) if path.is_dir() else []
@@ -749,9 +763,9 @@ def main():
                 added.add(str(entry["content"]))
     result["added_tokens"] = sorted(added)
 
-    if not result["has_chat_template"] and path.is_dir() and (path / "chat_template.jinja").is_file():
+    if not result["has_chat_template"] and tok_dir is not None and (tok_dir / "chat_template.jinja").is_file():
         try:
-            ct_str = (path / "chat_template.jinja").read_text(encoding="utf-8")
+            ct_str = (tok_dir / "chat_template.jinja").read_text(encoding="utf-8")
             if ct_str.strip():
                 result["has_chat_template"] = True
                 result["chat_template_hash"] = hashlib.sha256(ct_str.encode("utf-8")).hexdigest()[:16]
@@ -1161,64 +1175,13 @@ def _check_local_packages() -> dict[str, str | None]:
 
 
 def _probe_local_gpus() -> list[GpuInfo]:
-    if shutil.which("nvidia-smi"):
-        try:
-            proc = subprocess.run(
-                [
-                    "nvidia-smi",
-                    "--query-gpu=index,name,memory.total,memory.free,memory.used",
-                    "--format=csv,noheader,nounits",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                gpus = parse_nvidia_smi_output(proc.stdout)
-                if gpus:
-                    return gpus
-        except Exception:
-            pass
+    """Detect local GPUs with the same probe as preflight, so `doctor` and `check` report the same VRAM."""
+    try:
+        from difflens.preflight import detect_local_gpus
 
-    # Check Apple Silicon MPS / torch CUDA fallback without requiring torch
-    if importlib.util.find_spec("torch") is not None:
-        try:
-            import torch  # type: ignore[import-not-found]
-
-            if torch.cuda.is_available():
-                gpus = []
-                for idx in range(torch.cuda.device_count()):
-                    props = torch.cuda.get_device_properties(idx)
-                    free_b, total_b = torch.cuda.mem_get_info(idx)
-                    used_b = max(0, total_b - free_b)
-                    gpus.append(
-                        GpuInfo(
-                            index=idx,
-                            name=props.name,
-                            total_vram_gb=round(total_b / (1024**3), 2),
-                            free_vram_gb=round(free_b / (1024**3), 2),
-                            used_vram_gb=round(used_b / (1024**3), 2),
-                            backend="cuda",
-                        )
-                    )
-                if gpus:
-                    return gpus
-            if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-                return [
-                    GpuInfo(
-                        index=0,
-                        name="Apple Silicon MPS",
-                        total_vram_gb=0.0,
-                        free_vram_gb=0.0,
-                        used_vram_gb=0.0,
-                        backend="mps",
-                    )
-                ]
-        except Exception:
-            pass
-
-    return []
+        return detect_local_gpus()
+    except Exception:
+        return []
 
 
 def doctor_host(
@@ -1375,6 +1338,16 @@ class RemoteWorkerError(RuntimeError):
         self.structured = structured
 
 
+def _stop_process(proc: subprocess.Popen[str], *, grace_sec: float = 5.0) -> int:
+    """Terminate `proc`, kill it if it does not stop in time, and reap it."""
+    proc.terminate()
+    try:
+        return proc.wait(timeout=grace_sec)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return proc.wait()
+
+
 def run_remote_diff_job(
     host: str,
     payload: dict[str, Any],
@@ -1411,6 +1384,8 @@ def run_remote_diff_job(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
     )
 
@@ -1436,20 +1411,24 @@ def run_remote_diff_job(
                 while stderr_len > max_stderr_chars * 2 and len(stderr_chunks) > 1:
                     dropped = stderr_chunks.pop(0)
                     stderr_len -= len(dropped)
-        except Exception:
-            pass
+        except (OSError, ValueError):
+            pass  # The pipe was closed during a read
 
     stderr_thread = threading.Thread(target=_drain_stderr, name="difflens-ssh-stderr", daemon=True)
     stderr_thread.start()
 
     final_bundle: RunBundle | None = None
     worker_error: RemoteWorkerError | None = None
+    stream_finished = False
 
     try:
         # Keep stdin open while worker executes so remote worker's stdin-EOF watchdog
         # detects unexpected SSH disconnects and exits cleanly instead of leaking VRAM.
-        proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        proc.stdin.flush()
+        try:
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+        except BrokenPipeError:
+            pass  # `ssh` already exited: its stderr and exit code below give the reason
 
         for raw_line in proc.stdout:
             line = raw_line.strip()
@@ -1482,15 +1461,23 @@ def run_remote_diff_job(
                     or "Remote worker returned an error"
                 )
                 worker_error = RemoteWorkerError(msg, structured=structured)
+        stream_finished = True
     finally:
         try:
             proc.stdin.close()
         except OSError:
             pass
+        if stream_finished:
+            returncode = proc.wait()
+        else:
+            returncode = _stop_process(proc)
+        stderr_thread.join(timeout=5.0)
+        proc.stdout.close()
+        # Closing a pipe that another thread still reads from would block
+        if not stderr_thread.is_alive():
+            proc.stderr.close()
 
-    stderr_thread.join(timeout=5.0)
     stderr_text = "".join(stderr_chunks)[-max_stderr_chars:].strip()
-    returncode = proc.wait()
 
     if worker_error is not None:
         raise worker_error

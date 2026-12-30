@@ -354,8 +354,24 @@ def test_residual_r1_to_r7_regressions(tmp_path: Path, monkeypatch: pytest.Monke
     key_after = _engine_cache_key(bundle)
     assert key_before != key_after
 
-    # R5: Uncached /internals compute does not clobber concurrently added annotations
+    # P0-3: The old run refuses layers from the new weights and stays unchanged
     store = get_store(tmp_path / "r5_store")
+    store.save_run(bundle)
+    client = TestClient(create_app(store=store, auth_token="r5-tok"))
+    url = f"/api/runs/{bundle.run_id}/tokens/p1.b.t0/internals"
+    r_changed = client.get(url, headers={"X-DiffLens-Token": "r5-tok"})
+    assert r_changed.status_code in {400, 409}, r_changed.text
+    assert "CHECKPOINT_CHANGED" in r_changed.text
+    assert store.load_run(bundle.run_id).prompts[0].internals == {}
+
+    # R5: Uncached /internals compute does not clobber concurrently added annotations
+    eng_new = DiffEngine(bundle.model_a, bundle.model_b, dtype="fp32", device="cpu")
+    bundle = eng_new.run_diff(
+        [PromptItem(id="p1", prompt="hello world")],
+        sampling=SamplingConfig(max_new_tokens=4),
+        top_n_internals=0,
+    )
+    eng_new.unload()
     store.save_run(bundle)
     store.add_annotation(bundle.run_id, Annotation(prompt_id="p1", label="noise", note="old"))
     app = create_app(store=store, auth_token="r5-tok")
