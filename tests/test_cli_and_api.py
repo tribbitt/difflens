@@ -1476,15 +1476,15 @@ def test_b1_b2_b3_run_summary_outcomes_prefs_and_recent_models(
     r_put = client.put(
         "/api/prefs",
         headers=headers,
-        json={"theme": "light", "sidebar": "rail", "unknown_key": "ignored"},
+        json={"theme": "light", "sidebar": "hidden", "unknown_key": "ignored"},
     )
     assert r_put.status_code == 200
-    assert r_put.json() == {"theme": "light", "sidebar": "rail"}
+    assert r_put.json() == {"theme": "light", "sidebar": "hidden"}
 
     r_idx = client.get(f"/?token={token}")
     assert r_idx.status_code == 200
     assert 'data-theme="light"' in r_idx.text
-    assert 'data-sidebar="rail"' in r_idx.text
+    assert 'data-sidebar="hidden"' in r_idx.text
 
     # B2: Recent models joins run models + HF cache
     fake_hf = tmp_path / "hf_hub"

@@ -789,6 +789,9 @@ def test_titlebar_has_an_empty_compact_toolbar_except_in_full_screen() -> None:
     assert native.toolbar() is None
     posted[appkit.NSWindowDidExitFullScreenNotification](None)
     assert native.toolbar() == toolbar
+    # The page leaves room for the window buttons only while they are there.
+    scripts = [call.args[0] for call in titlebar.evaluateJavaScript_completionHandler_.call_args_list]
+    assert [script.rpartition(" ")[2] for script in scripts] == ["'0'", "'1'"]
     assert native.frame() == frame  # a tiling manager set it, so it must not change
 
 

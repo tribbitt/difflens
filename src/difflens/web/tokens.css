@@ -11,7 +11,7 @@
   /* Surfaces, back to front. desktop.py reads --bg-window, so keep it as two hex values. */
   --bg-window: light-dark(#ffffff, #0b0c0f);
   --bg-sidebar: light-dark(#f5f6f8, #111317);
-  --bg-panel: light-dark(#ffffff, #15181e);
+  --bg-panel: light-dark(#ffffff, #12151a);
   --bg-raised: light-dark(#ffffff, #1d212a);
   --bg-well: light-dark(#f7f8fa, #0f1116);
   /* Overlays, not surfaces. They work on every surface, so do not use them alone behind text that must hide what is under it. */
@@ -92,8 +92,7 @@
   --h-control: 28px;
   --h-large: 36px;
   --h-topbar: 44px;
-  --w-sidebar: 228px;
-  --w-rail: 52px;
+  --w-sidebar: 248px;
   --w-prompts: 244px;
   --w-xray: 372px;
 

@@ -16,6 +16,10 @@
 <body>
 <button type="button" class="btn skip" id="skip">Skip to the page</button>
 <div class="app" data-page="new" data-xray="closed">
+  <div class="shell-tools">
+    <button type="button" class="btn btn-icon" id="toggle-sidebar"></button>
+    <a class="btn btn-icon new-tool" id="new-tool" href="#new"></a>
+  </div>
   <aside class="sidebar" aria-label="Workspace">
     <div class="sidebar-head">
       <a class="brand" href="#new" title="DiffLens">
@@ -25,7 +29,6 @@
         </svg>
         <span>DiffLens</span>
       </a>
-      <button type="button" class="btn btn-icon" id="toggle-sidebar"></button>
     </div>
     <div class="sidebar-new"><a class="btn btn-primary" id="new-comparison" href="#new"></a></div>
     <h2 class="sidebar-title">Recent</h2>
@@ -48,7 +51,7 @@
   </div>
 </div>
 
-<div id="host-panel" class="popover host-panel" role="dialog" aria-label="Machine and session"></div>
+<div id="host-panel" class="popover host-panel" popover role="dialog" aria-label="Machine and session"></div>
 <dialog id="palette" class="palette" aria-label="Search"></dialog>
 <dialog id="shortcuts" class="shortcuts" aria-label="Keyboard shortcuts"></dialog>
 <dialog id="confirm" class="confirm" aria-labelledby="confirm-title"></dialog>

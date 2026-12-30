@@ -2,7 +2,7 @@
 
 /* Live app: session, sidebar, top bar, routes, SSE updates, and the command palette. */
 (() => {
-  const { h, icon, fill, timeAgo, kbd, motionOf, prefs } = FL;
+  const { h, icon, fill, timeAgo, kbd, glide, prefs } = FL;
   const byId = (id) => document.getElementById(id);
   const appEl = document.querySelector(".app");
   const workspace = document.querySelector(".workspace");
@@ -146,14 +146,15 @@
         h("div", { class: "host-actions" }, h("button", { type: "button", class: "btn", onclick: () => { panel.hidePopover(); reconnect(); } }, "Try again")));
       return;
     }
-    const packages = ["torch", "transformers", "peft"].map((name) => report?.packages?.[name] && `${name} ${report.packages[name]}`).filter(Boolean);
+    // Each row has its place from the start, so the panel does not grow when the report comes in.
+    const packages = ["torch", "transformers", "peft"].map((name) => [h("dt", null, name), h("dd", null, report ? report.packages?.[name] || "not installed" : "…")]);
     const unloadButton = h("button", { type: "button", class: "btn", onclick: () => unload(unloadButton) }, "Unload models");
     fill(panel, h("h3", null, machine.name),
       h("dl", { class: "host-facts" },
-        machine.gpus.length ? machine.gpus.map((g) => [h("dt", null, g.name), h("dd", null, `${FL.num(g.free_vram_gb, 1)} of ${FL.num(g.total_vram_gb, 1)} GB free`)])
-          : [h("dt", null, "GPU"), h("dd", null, "None found, so it runs on the CPU")],
+        machine.gpus.length ? machine.gpus.map((g) => [h("dt", { class: "truncate", title: g.name }, g.name), h("dd", null, `${FL.num(g.free_vram_gb, 1)} of ${FL.num(g.total_vram_gb, 1)} GB free`)])
+          : [h("dt", null, "GPU"), h("dd", null, "None, runs on the CPU")],
         report && !report.ok && [h("dt", null, "Problem"), h("dd", { class: "is-warn" }, report.error || "Not ready")],
-        packages.length > 0 && [h("dt", null, "Packages"), h("dd", null, packages.join(", "))],
+        packages,
         version && [h("dt", null, "DiffLens"), h("dd", null, version)]),
       h("div", { class: "host-actions" }, unloadButton),
       h("p", { class: "hint" }, "X-ray keeps both models in memory."));
@@ -210,44 +211,53 @@
   const THEMES = { system: "System", light: "Light", dark: "Dark" };
   const setTheme = (theme) => prefs.set("theme", theme);
 
-  // A window that is too narrow for the full sidebar shows the rail, and the full sidebar opens over the page.
-  // These are the widths of shell.css.
+  // The sidebar has its own column, or it opens over the page as a drawer. These are the widths of shell.css.
   const narrow = matchMedia("(max-width: 900px)");
   const narrowForXray = matchMedia("(max-width: 1239px)");
-  const isRailForced = () => narrow.matches || (narrowForXray.matches && appEl.dataset.xray === "open");
+  const hasRoomForSidebar = () => !narrow.matches && !(narrowForXray.matches && appEl.dataset.xray === "open");
+
+  const DRAWER_OUT = { opacity: 0, translate: "-12px 0" };
 
   function openDrawer() {
+    const isNew = !appEl.dataset.drawer; // and not on its way out
     appEl.dataset.drawer = "open";
+    if (isNew) sidebar.animate([DRAWER_OUT, { opacity: 1, translate: "0 0" }], FL.timing("--enter"));
+    else glide(sidebar, { opacity: 1, translate: "0 0" }, "--enter");
     (byId("run-list").querySelector('[aria-current="page"]') || byId("new-comparison")).focus({ preventScroll: true });
   }
 
   async function closeDrawer() {
     if (appEl.dataset.drawer !== "open") return;
+    if (sidebar.contains(document.activeElement)) byId("toggle-sidebar").focus({ preventScroll: true });
     appEl.dataset.drawer = "closing";
-    await motionOf(sidebar);
-    if (appEl.dataset.drawer === "closing") delete appEl.dataset.drawer;
+    if (!await glide(sidebar, DRAWER_OUT, "--exit")) return; // it is open again
+    dropDrawer();
+  }
+
+  function dropDrawer() {
+    delete appEl.dataset.drawer;
+    sidebar.getAnimations().forEach((motion) => motion.cancel());
   }
 
   function toggleSidebar() {
     if (appEl.dataset.drawer === "open") { closeDrawer(); return; }
-    if (isRailForced()) { openDrawer(); return; }
-    const before = workspace.offsetLeft;
-    prefs.set("sidebar", prefs.get("sidebar") === "full" ? "rail" : "full");
-    slide([workspace, sidebar], before - workspace.offsetLeft);
+    if (!hasRoomForSidebar()) { openDrawer(); return; }
+    if (sidebar.contains(document.activeElement)) byId("toggle-sidebar").focus({ preventScroll: true });
+    movePage(() => prefs.set("sidebar", prefs.get("sidebar") === "full" ? "hidden" : "full"));
   }
 
-  let slides = 0;
-  /** The layout is already the new one. Move the parts from where they were, so that only the compositor works. */
-  async function slide(parts, from) {
-    const turn = ++slides;
-    for (const el of parts) {
-      el.classList.remove("is-sliding");
-      el.style.setProperty("--slide-from", `${from}px`);
-    }
-    void workspace.offsetWidth; // starts the motion again after a fast second click
-    parts.forEach((el) => el.classList.add("is-sliding"));
-    await motionOf(workspace);
-    if (turn === slides) parts.forEach((el) => el.classList.remove("is-sliding"));
+  let moves = 0;
+  /** `change` gives the sidebar its column or takes it. The layout is new at once, and then only the compositor works. */
+  async function movePage(change) {
+    const turn = ++moves;
+    const before = workspace.getBoundingClientRect().left; // where it is now, also in the middle of a move
+    change();
+    workspace.getAnimations().forEach((motion) => motion.cancel());
+    const from = before - workspace.offsetLeft;
+    if (!from) return;
+    workspace.classList.add("is-sliding");
+    await workspace.animate([{ translate: `${from}px 0` }, { translate: "0 0" }], FL.timing("--slide")).finished.catch(() => {});
+    if (turn === moves) workspace.classList.remove("is-sliding");
   }
 
   // ---------------------------------------------------------------- sidebar: runs
@@ -348,8 +358,8 @@
     const { names, headline, tone } = FL.explain.summarizeRunRow(row);
     const { completed_prompts: done = 0, total_prompts: planned = 0 } = row.progress || {};
     const isLive = LIVE.has(row.status);
-    const line = [headline, detail].filter(Boolean).join(" · ");
-    const link = h("a", { class: "run-item", href: runHash(row.run_id), title: `${names.a} → ${names.b}\n${headline}\n${row.run_id}, ${when}` },
+    const line = [detail, headline].filter(Boolean).join(" · "); // the end can be cut off, so the part that tells it apart comes first
+    const link = h("a", { class: "run-item", href: runHash(row.run_id), title: `${names.a} → ${names.b}\n${headline}\n${row.run_id}, ${new Date(row.created_at).toLocaleString()}` },
       h("i", { class: `run-dot ${runTone(row, tone)}` }),
       h("span", { class: "run-name truncate" }, names.b), h("span", { class: "run-when" }, isLive ? "" : when.replace(/^just | ago$/g, "")),
       h("span", { class: "run-line truncate" }, line),
@@ -358,17 +368,38 @@
       !isLive && h("button", { type: "button", class: "btn btn-icon run-delete", title: "Delete this run", "aria-label": `Delete the run ${names.a} → ${names.b}`, onclick: () => confirmDelete(row) }, icon("trash")));
   }
 
-  /** For runs with the same Model B, name Model A. If that is the same, too, give the number of prompts if it differs. */
+  /** For runs with the same Model B, name Model A if it differs, and give the first fact of the run that differs. */
   function detailOf(row, allNames) {
     const { a, b } = FL.explain.summarizeRunRow(row).names;
     const sameB = runs.filter((_, i) => allNames[i].b === b);
     if (sameB.length < 2) return "";
     const count = (r) => r.total_prompts || r.progress?.total_prompts || 0;
     const twins = runs.filter((_, i) => allNames[i].b === b && allNames[i].a === a);
-    const parts = [];
-    if (twins.length < sameB.length) parts.push(`vs ${a}`);
-    if (count(row) && twins.some((r) => count(r) !== count(row))) parts.push(FL.plural(count(row), "prompt"));
-    return parts.join(" · ");
+    // A run from before the list had its settings has none here, and then there is nothing to compare.
+    const facts = [
+      [count, (n) => FL.plural(n, "prompt")],
+      [(r) => r.settings?.max_new_tokens, (n) => `limit ${FL.plural(n, "token")}`],
+      [(r) => r.settings?.sampling, (mode) => mode],
+      [(r) => DTYPES[r.settings?.dtype] || r.settings?.dtype, (dtype) => dtype],
+    ];
+    const fact = facts.find(([of]) => of(row) && twins.some((r) => of(r) && of(r) !== of(row)));
+    return [twins.length < sameB.length && `vs ${a}`, fact && fact[1](fact[0](row))].filter(Boolean).join(" · ");
+  }
+
+  const CLOCKS = [{ month: "short", day: "numeric" }, { hour: "numeric", minute: "2-digit" }, { hour: "numeric", minute: "2-digit", second: "2-digit" }]
+    .map((form) => new Intl.DateTimeFormat(undefined, form)).map((clock) => (iso) => (Number.isNaN(Date.parse(iso)) ? "" : clock.format(new Date(iso))));
+
+  /** What each run shows in the list: `{ detail, when }`. Runs that would look the same get a date or a time instead of the age. */
+  function describeRuns() {
+    const allNames = runs.map((row) => FL.explain.summarizeRunRow(row).names);
+    const shown = new Map(runs.map((row) => [row, { detail: detailOf(row, allNames), when: timeAgo(row.created_at) }]));
+    const alike = Map.groupBy(runs, (row) => JSON.stringify([allNames[runs.indexOf(row)].b, FL.explain.summarizeRunRow(row).headline, shown.get(row).detail]));
+    for (const rows of alike.values()) {
+      const isTold = (form) => new Set(rows.map((row) => form(row.created_at))).size === rows.length;
+      const form = [timeAgo, ...CLOCKS].find(isTold) || timeAgo;
+      for (const row of rows) shown.get(row).when = form(row.created_at);
+    }
+    return shown;
   }
 
   /** A deleted run cannot be made again without its models, so ask first. */
@@ -378,7 +409,7 @@
     const cancel = h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel");
     fill(dialog,
       h("div", { class: "confirm-body" }, h("h2", { id: "confirm-title" }, "Delete this run?"),
-        h("p", null, `${names.a} → ${names.b}`, h("br"), h("span", { class: "muted" }, `${headline}, ${timeAgo(row.created_at)}`)),
+        h("p", null, `${names.a} → ${names.b}`, h("br"), h("span", { class: "muted" }, `${headline}, ${new Date(row.created_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`)),
         h("p", null, "This removes its answers and measurements from the disk. The models stay.")),
       h("div", { class: "dialog-foot" }, h("div", { class: "spacer" }), cancel,
         h("button", { type: "button", class: "btn btn-danger", onclick: () => { dialog.close(); deleteRun(row); } }, "Delete")));
@@ -414,11 +445,10 @@
     const words = filter.hidden ? [] : filter.value.toLowerCase().split(/\s+/).filter(Boolean);
     const shown = runs.filter((row) => words.every((w) => runText(row).includes(w)));
     shown.sort((a, b) => LIVE.has(b.status) - LIVE.has(a.status)); // the sort is stable, so the newest stay first
-    const allNames = runs.map((row) => FL.explain.summarizeRunRow(row).names);
+    const described = describeRuns();
     const focused = list.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
     const rows = shown.map((row) => {
-      const when = timeAgo(row.created_at);
-      const detail = detailOf(row, allNames);
+      const { detail, when } = described.get(row);
       const key = JSON.stringify([row, detail, when]);
       if (drawnRuns.get(row.run_id)?.key !== key) drawnRuns.set(row.run_id, { key, el: runItem(row, detail, when) });
       return drawnRuns.get(row.run_id).el;
@@ -486,7 +516,10 @@
     showPage("run"); // before the view, because charts measure their width
     view = new FL.RunView(byId("view-run"), run, {
       mode: "live", api, notify,
-      onXray: (open) => { appEl.dataset.xray = open ? "open" : "closed"; },
+      onXray: (open) => {
+        const change = () => { appEl.dataset.xray = open ? "open" : "closed"; };
+        if (view) movePage(change); else change(); // a new page is in its place from the start
+      },
       onRunChange: (updated) => {
         if (updated.run_id !== current?.run_id) return;
         current = updated;
@@ -674,7 +707,7 @@
       canEdit ? h("button", { type: "button", class: "pair is-button", title: `Change models or run again\nA: ${current.model_a.raw}\nB: ${current.model_b.raw}`, onclick: () => editRun(current.run_id) }, pair, icon("note")) : h("div", { class: "pair" }, pair),
       h("span", { class: "topbar-meta pywebview-drag-region", title: detail }, where),
       h("div", { class: "spacer pywebview-drag-region" }), search,
-      h("button", { type: "button", class: "btn", disabled: !current.prompts?.length, title: "Save as one HTML file", onclick: () => exportRun(current.run_id) }, "Export"));
+      h("button", { type: "button", class: "btn btn-quiet export", disabled: !current.prompts?.length, title: "Export as one HTML file", "aria-label": "Export", onclick: () => exportRun(current.run_id) }, icon("save"), h("span", null, "Export")));
   }
 
   async function route() {
@@ -790,6 +823,8 @@
   fill(byId("theme"), icon("theme"));
   fill(byId("new-comparison"), icon("plus"), h("span", null, "New comparison"));
   byId("new-comparison").title = "New comparison";
+  fill(byId("new-tool"), icon("plus"));
+  label(byId("new-tool"), "New comparison");
   label(byId("theme"), "Switch between light and dark");
   label(byId("toggle-sidebar"), `Show or hide the sidebar (${isMac ? "⌘" : "Ctrl+"}\\)`);
   // The native window takes ⌘N. A browser keeps it for itself.
@@ -806,14 +841,13 @@
 
   byId("toggle-sidebar").addEventListener("click", toggleSidebar);
   byId("theme").addEventListener("click", prefs.flipTheme);
-  for (const query of [narrow, narrowForXray]) query.addEventListener("change", closeDrawer);
-  document.addEventListener("pointerdown", (ev) => { if (!sidebar.contains(ev.target) && !ev.target.closest("[popover], dialog")) closeDrawer(); });
+  for (const query of [narrow, narrowForXray]) query.addEventListener("change", dropDrawer);
+  document.addEventListener("pointerdown", (ev) => { if (!sidebar.contains(ev.target) && !ev.target.closest(".shell-tools, [popover], dialog")) closeDrawer(); });
   // At the window, before the page: Escape closes the sidebar, and not the X-ray under it.
   window.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape" || appEl.dataset.drawer !== "open" || document.querySelector(":popover-open, dialog[open]")) return;
     ev.stopPropagation();
     closeDrawer();
-    byId("toggle-sidebar").focus();
   }, { capture: true });
   byId("run-filter").addEventListener("input", () => renderRuns());
   byId("run-list").addEventListener("keydown", moveInRuns);

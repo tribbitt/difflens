@@ -244,6 +244,12 @@ class RunStore:
             "noise_floor_kl": bundle.noise_floor_kl,
             "non_finite_prompts": counts["non_finite_prompts"],
             "progress": bundle.progress.model_dump(mode="json"),
+            # Eval files say nothing about how their answers were made.
+            "settings": None if bundle.mode == "results_diff" else {
+                "max_new_tokens": bundle.sampling.max_new_tokens,
+                "sampling": bundle.sampling.mode,
+                "dtype": str((bundle.metadata or {}).get("dtype") or "").replace("torch.", "") or None,
+            },
         }
 
     def _index_upsert(self, bundle: RunBundle) -> None:
@@ -621,7 +627,7 @@ def _sanitize_prefs(raw: Any) -> dict[str, Any]:
     if theme in {"system", "light", "dark"}:
         out["theme"] = theme
     sidebar = raw.get("sidebar")
-    if sidebar in {"full", "rail"}:
+    if sidebar in {"full", "hidden"}:
         out["sidebar"] = sidebar
     return out
 

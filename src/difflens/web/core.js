@@ -80,6 +80,7 @@ const FL = (() => {
     scan: "M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3M4.5 8h7",
     layers: "M8 2l6 3-6 3-6-3zM2 8l6 3 6-3M2 11l6 3 6-3",
     theme: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 2v12M8 5h4.5M8 8h6M8 11h4.5",
+    save: "M8 2.5v7.5M5 7.2l3 3 3-3M3 13h10",
     trash: "M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.6 8.5h6.8l.6-8.5M6.7 7v3.5M9.3 7v3.5",
     copy: "M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3",
     pin: "M6 2.5h4M7 2.5v4L4.5 9.5h7L9 6.5v-4M8 9.5v4",
@@ -303,40 +304,58 @@ const FL = (() => {
 
   // ---------------------------------------------------------------- motion
 
-  /** Resolves when the CSS motion of `el` is over, or at once if it has none. */
-  const motionOf = (el) => Promise.allSettled(el.getAnimations().map((motion) => motion.finished));
+  /** `--enter: 140ms cubic-bezier(...)` of tokens.css as options for `animate`. It is 0 for a user who wants no motion. */
+  function timing(token) {
+    const [duration, ...easing] = getComputedStyle(document.documentElement).getPropertyValue(token).trim().split(" ");
+    return { duration: parseFloat(duration) * (duration.endsWith("ms") ? 1 : 1000), easing: easing.join(" ") || "linear" };
+  }
 
-  /** Play the way out of `el`. The caller, or the browser, takes it away after that. */
+  /**
+   * Move `el` from how it looks now to `end`, also in the middle of another motion, so a fast second click shows no jump.
+   * Resolves to true at the end, or to false if a newer motion took over.
+   */
+  async function glide(el, end, token) {
+    const { opacity, translate } = getComputedStyle(el);
+    el.getAnimations().forEach((motion) => motion.cancel());
+    const motion = el.animate([{ opacity, translate }, end], { ...timing(token), fill: "forwards" });
+    return motion.finished.then(() => true, () => false);
+  }
+  const SHOWN = { opacity: 1, translate: "0 0" };
+
+  /** Play the way out of `el`. The caller takes it away after that. */
   function leave(el) {
     el.classList.add("is-leaving");
-    return motionOf(el);
+    return glide(el, { opacity: 0, translate: `0 ${getComputedStyle(el).getPropertyValue("--rise") || 0}` }, "--exit");
   }
 
   // Safari drops a dialog or a popover when it closes, also if CSS has a transition for that. So keep each one with its own
   // `display` until it is out. For the page it is closed at once: the focus, the keys and the clicks do not wait.
   globalThis.document?.addEventListener("beforetoggle", async (ev) => {
     const el = ev.target;
-    const turn = (el.leaveTurn = (el.leaveTurn || 0) + 1);
     if (ev.newState === "closed") {
       el.style.display = getComputedStyle(el).display;
-      await leave(el);
-      if (el.leaveTurn !== turn) return; // it is open again
+      if (!await leave(el)) return; // it is open again
+      el.style.display = "";
+      el.classList.remove("is-leaving");
+      el.getAnimations().forEach((motion) => motion.cancel());
+    } else if (el.classList.contains("is-leaving")) {
+      el.style.display = "";
+      el.classList.remove("is-leaving");
+      glide(el, SHOWN, "--enter");
     }
-    el.classList.remove("is-leaving");
-    el.style.display = "";
   }, { capture: true });
 
   // ---------------------------------------------------------------- saved settings
 
   /**
-   * Settings: `theme` ("system", "light", "dark") and `sidebar` ("full", "rail").
+   * Settings: `theme` ("system", "light", "dark") and `sidebar` ("full", "hidden").
    *
    * The current value is on <html> as `data-theme` and `data-sidebar`, and CSS reads it
    * there. The live server puts the saved values there when it sends the page. The offline report has no server, so it
    * reads localStorage. The native window clears localStorage when it closes, so the live app must call `connect`.
    */
   const prefs = (() => {
-    const KNOWN = { theme: ["system", "light", "dark"], sidebar: ["full", "rail"] }; // default first
+    const KNOWN = { theme: ["system", "light", "dark"], sidebar: ["full", "hidden"] }; // default first
     const data = globalThis.document?.documentElement.dataset ?? {}; // the tests load this file without a page
     const values = {};
     const listeners = new Set();
@@ -401,6 +420,6 @@ const FL = (() => {
 
   return {
     h, s, fill, icon, ICONS, isNum, num, signed, kl, pct, arrows, plural, tokenText, modelName, timeAgo, duration,
-    chip, kbd, tokenChip, segmented, diffText, showTip, hideTip, copyText, isTyping, motionOf, leave, prefs,
+    chip, kbd, tokenChip, segmented, diffText, showTip, hideTip, copyText, isTyping, timing, glide, leave, prefs,
   };
 })();

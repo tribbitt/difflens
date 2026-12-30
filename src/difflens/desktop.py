@@ -559,14 +559,21 @@ def _configure_macos_inset_titlebar(window: Any) -> None:
     # pywebview paints this view, the titlebar, in the system window color. That would cover the top of the page.
     nswin.contentView().superview().subviews().lastObject().setBackgroundColor_(NSColor.clearColor())
 
-    # In full screen, macOS moves the toolbar to a window of its own, which covers the top bar and takes its clicks.
+    def set_titlebar(is_inset: bool) -> None:
+        nswin.setToolbar_(toolbar if is_inset else None)
+        script = f"document.documentElement.dataset.inset = '{int(is_inset)}'"
+        # Not `evaluate_js` of pywebview, which waits for the main thread.
+        nswin.contentView().evaluateJavaScript_completionHandler_(script, None)
+
+    # In full screen, macOS moves the toolbar to a window of its own, which covers the top bar and takes its clicks. The
+    # window buttons are gone, too, so the page needs no room for them.
     center = NSNotificationCenter.defaultCenter()
     center.addObserverForName_object_queue_usingBlock_(
-        NSWindowWillEnterFullScreenNotification, nswin, None, lambda _: nswin.setToolbar_(None)
+        NSWindowWillEnterFullScreenNotification, nswin, None, lambda _: set_titlebar(False)
     )
     # AppKit drops a toolbar that is set before the exit ends.
     center.addObserverForName_object_queue_usingBlock_(
-        NSWindowDidExitFullScreenNotification, nswin, None, lambda _: nswin.setToolbar_(toolbar)
+        NSWindowDidExitFullScreenNotification, nswin, None, lambda _: set_titlebar(True)
     )
 
 

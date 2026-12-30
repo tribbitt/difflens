@@ -3,8 +3,8 @@
 /* The window never scrolls. Each pane scrolls inside. */
 html, body, .app { height: 100%; overflow: hidden; }
 /* `clip` also stops scrolling from code, such as scrollIntoView. */
-.app { position: relative; display: grid; grid-template-columns: var(--w-sidebar) minmax(0, 1fr); overflow: clip; background: var(--bg-sidebar); }
-.workspace { position: relative; grid-column: 2; display: grid; grid-template-rows: var(--h-topbar) auto minmax(0, 1fr); min-width: 0; min-height: 0; background: var(--bg-window); border-left: 1px solid var(--line); }
+.app { position: relative; display: grid; grid-template-columns: var(--dock) minmax(0, 1fr); overflow: clip; background: var(--bg-window); }
+.workspace { position: relative; grid-column: 2; display: grid; grid-template-rows: var(--h-topbar) auto minmax(0, 1fr); min-width: 0; min-height: 0; background: var(--bg-window); box-shadow: -1px 0 var(--line); }
 .workspace-main { grid-row: 3; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); min-width: 0; min-height: 0; }
 .workspace-main > * { min-width: 0; min-height: 0; }
 
@@ -13,27 +13,32 @@ html, body, .app { height: 100%; overflow: hidden; }
 .skip:not(:focus) { opacity: 0; pointer-events: none; }
 .workspace-main:focus-visible { outline: none; }
 
-/* The rail is the user's choice, or the window is too narrow for the full sidebar. */
-:root[data-sidebar="rail"] .app { grid-template-columns: var(--w-rail) minmax(0, 1fr); }
-@media (max-width: 1239px) {
-  .app[data-xray="open"] { grid-template-columns: var(--w-rail) minmax(0, 1fr); }
-}
-@media (max-width: 900px) { .app { grid-template-columns: var(--w-rail) minmax(0, 1fr); } }
-/* In a window that is too narrow, the sidebar opens over the page. app.js sets this. */
-.app[data-drawer] .sidebar { position: absolute; z-index: 40; inset: 0 auto 0 0; width: min(var(--w-sidebar), 100%); border-right: 1px solid var(--line); box-shadow: var(--shadow-pop); animation: drawer var(--enter); }
-.app[data-drawer="closing"] .sidebar { pointer-events: none; animation: drawer-out var(--exit) forwards; }
-@keyframes drawer { from { opacity: 0; translate: -12px 0; } }
-@keyframes drawer-out { to { opacity: 0; translate: -12px 0; } }
+/*
+ * The sidebar has its own column, or it is hidden and opens over the page as a drawer. It is hidden when the user chose
+ * that, or when the window is too narrow for it. app.js knows the same widths.
+ */
+.app { --dock: var(--w-sidebar); --dock-visibility: visible; --topbar-start: var(--s4); --w-tools: 56px; }
+:root[data-sidebar="hidden"] .app { --dock: 0px; --dock-visibility: hidden; --new-tool-visibility: visible; --topbar-start: calc(var(--x-tools) + var(--w-tools) + var(--s2)); }
+@media (max-width: 1239px) { .app[data-xray="open"] { --dock: 0px; --dock-visibility: hidden; --new-tool-visibility: visible; --topbar-start: calc(var(--x-tools) + var(--w-tools) + var(--s2)); } }
+@media (max-width: 900px) { .app { --dock: 0px; --dock-visibility: hidden; --new-tool-visibility: visible; --topbar-start: calc(var(--x-tools) + var(--w-tools) + var(--s2)); } }
 
-/* The grid changes once, and then the page moves to its new place. */
-.workspace.is-sliding { animation: slide var(--slide); }
-.sidebar.is-sliding > * { animation: fade var(--slide); }
-@keyframes slide { from { translate: var(--slide-from) 0; } }
-@keyframes fade { from { opacity: 0; } }
+/* These stay in one place, with the sidebar open or hidden. The top bar starts after them. */
+.shell-tools { position: absolute; z-index: 45; top: 0; left: var(--x-tools); display: flex; align-items: center; height: var(--h-topbar); }
+/* "New comparison", for when the sidebar is hidden. On its own page, or in a small window, the names need the space. */
+.new-tool { visibility: var(--new-tool-visibility, hidden); }
+.app[data-page="new"] { --w-tools: 28px; }
+.app[data-page="new"] .new-tool { display: none; }
+@media (max-width: 560px) { .app { --w-tools: 28px; } .new-tool { display: none; } }
+
+.app[data-drawer] .sidebar { z-index: 40; visibility: visible; border-right: 1px solid var(--line); box-shadow: var(--shadow-pop); }
+.app[data-drawer="open"] .new-tool { visibility: hidden; }
+.app[data-drawer="closing"] .sidebar { pointer-events: none; }
+
+.app:has(> .is-sliding) .sidebar { visibility: visible; } /* the page moves over it */
 
 /* A page fades in when it takes the place of the other one, but not when the app starts. */
 .workspace-main > * { transition: opacity var(--enter); }
-@starting-style { .app[data-started] .workspace-main > * { opacity: 0; } }
+@starting-style { .app[data-started] .workspace-main > * { opacity: 0.3; } } /* not 0, so there is no empty frame */
 
 /* A run that takes long to load. The run on the page is still the last one, so it steps back. */
 .workspace[aria-busy="true"] :is(.workspace-main, .pair, .topbar-meta) { opacity: 0.4; }
@@ -46,16 +51,16 @@ html, body, .app { height: 100%; overflow: hidden; }
 
 /* ---- sidebar */
 
-.sidebar { container: sidebar / inline-size; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg-sidebar); }
-.sidebar-head { display: flex; align-items: center; gap: var(--s2); flex: none; height: var(--h-topbar); padding: 0 var(--s2) 0 var(--s4); }
-.brand { display: flex; align-items: center; gap: var(--s2); flex: 1; min-width: 0; font-weight: 600; letter-spacing: -0.01em; color: inherit; text-decoration: none; }
+.sidebar { position: absolute; inset: 0 auto 0 0; visibility: var(--dock-visibility); display: flex; width: min(var(--w-sidebar), 100%); flex-direction: column; min-width: 0; min-height: 0; background: var(--bg-sidebar); }
+.sidebar-head { display: flex; align-items: center; gap: var(--s2); flex: none; height: var(--h-topbar); padding: 0 var(--s4) 0 calc(var(--x-tools) + 36px); }
+.brand { display: flex; align-items: center; gap: var(--s2); min-width: 0; font-weight: 600; letter-spacing: -0.01em; color: inherit; text-decoration: none; }
 .brand-mark { width: 18px; height: 18px; flex: none; }
 .brand-mark .is-a { fill: var(--side-a); }
 .brand-mark .is-b { fill: var(--side-b); }
 .sidebar-new { flex: none; padding: var(--s1) var(--s2) var(--s3); }
 /* Quiet on purpose. The one filled button of the page is the one that starts a comparison. */
 .sidebar-new .btn { justify-content: flex-start; gap: var(--s2); width: 100%; height: 32px; padding: 0 var(--s2); font-weight: 500; color: var(--ink); background-color: var(--bg-raised); border-color: var(--line-strong); }
-.sidebar-new .btn:hover { background: linear-gradient(var(--bg-hover), var(--bg-hover)) var(--bg-raised); border-color: var(--ink-3); }
+.sidebar-new .btn:hover { background: linear-gradient(var(--bg-hover), var(--bg-hover)) var(--bg-raised); }
 .sidebar-new .btn .icon { color: var(--ink-3); }
 .sidebar-new .btn kbd { margin-left: auto; color: var(--ink-3); background: none; }
 .sidebar-title { flex: none; padding: var(--s1) var(--s4); font-size: var(--fs-small); line-height: 16px; font-weight: 500; letter-spacing: 0; color: var(--ink-3); }
@@ -92,38 +97,22 @@ html, body, .app { height: 100%; overflow: hidden; }
 .status-actions { display: flex; flex: none; }
 .host-panel { --rise: 4px; } /* it opens above its button */
 .host-panel h3 { font-size: var(--fs-title); }
-.host-facts { display: grid; gap: var(--s1); margin-top: var(--s2); }
-.host-facts dt { font-size: var(--fs-small); line-height: 16px; color: var(--ink-3); }
-.host-facts dd + dt { margin-top: var(--s1); }
+.host-facts { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px var(--s3); margin-top: var(--s2); font-size: var(--fs-small); }
+.host-facts dt { color: var(--ink-3); }
+.host-facts dd { text-align: right; }
 .host-actions { display: flex; margin-top: var(--s3); }
 .token-form { display: grid; gap: var(--s2); }
 
-@container sidebar (max-width: 80px) {
-  .brand, .sidebar-title, .run-filter, .run-delete, .run-name, .run-when, .run-line, .run-item .meter, .host > :not(.host-dot), .sidebar-new .btn :is(span, kbd) { display: none; }
-  .sidebar-head { justify-content: center; padding: 0; }
-  .sidebar-new { display: grid; justify-content: center; }
-  .sidebar-new .btn { justify-content: center; width: 32px; padding: 0; }
-  .run-item { grid-template-columns: 8px; place-content: center; align-items: center; min-height: 32px; padding: 0; }
-  .run-dot { width: 8px; height: 8px; transform: none; }
-  .status-strip { flex-direction: column; }
-  .host { flex: none; justify-content: center; align-items: center; width: var(--h-control); padding: 0; }
-  .host-dot { width: 8px; height: 8px; transform: none; }
-  .status-actions { flex-direction: column; }
-}
-
 /*
  * The page draws under the macOS title bar (`?inset=1` from desktop.py). The window buttons take the first 78px of a
- * 38px strip, and their middle is 19px from the top. The top bar has the same height, so one line goes through all. The rail is as wide as they are, so its border does not cut through them.
+ * 38px strip, and their middle is 19px from the top. The top bar has the same height, so one line goes through all.
  */
-:root[data-inset="1"] { --w-rail: 78px; --h-topbar: 38px; }
-:root[data-inset="1"] .sidebar-head { padding: 0 var(--s2) 0 78px; }
-@container sidebar (max-width: 80px) {
-  :root[data-inset="1"] .sidebar-head { height: auto; padding: 38px 0 var(--s1); }
-}
+:root { --x-tools: 10px; }
+:root[data-inset="1"] { --x-tools: 76px; --h-topbar: 38px; }
 
 /* ---- top bar */
 
-.topbar { container: topbar / inline-size; display: flex; align-items: center; gap: var(--s3); min-width: 0; height: var(--h-topbar); padding: 0 var(--s4); background: var(--bg-window); border-bottom: 1px solid var(--line); }
+.topbar { container: topbar / inline-size; display: flex; align-items: center; gap: var(--s3); min-width: 0; height: var(--h-topbar); padding: 0 var(--s4) 0 var(--topbar-start); background: var(--bg-window); border-bottom: 1px solid var(--line); }
 .topbar-title { flex: none; font-weight: 600; letter-spacing: -0.008em; }
 .topbar .spacer { min-width: 0; height: 100%; }
 .pair { display: flex; align-items: center; gap: var(--s2); flex: 0 1 auto; min-width: 0; }
@@ -134,14 +123,19 @@ html, body, .app { height: 100%; overflow: hidden; }
 .pair-model { display: flex; align-items: center; gap: 6px; min-width: 0; font-weight: 500; }
 .pair-arrow { flex: none; color: var(--ink-3); }
 .topbar-meta { flex: none; font-size: var(--fs-small); color: var(--ink-3); white-space: nowrap; }
-.search { display: flex; align-items: center; gap: 6px; flex: none; height: var(--h-control); padding: 0 6px 0 10px; color: var(--ink-3); background: var(--bg-well); border: 1px solid var(--line); border-radius: var(--r-control); transition: background-color var(--fast), border-color var(--fast), color var(--fast); }
-.search:hover { color: var(--ink); background: var(--bg-hover); border-color: var(--line-strong); }
+.search { display: flex; align-items: center; gap: 6px; flex: none; height: var(--h-control); padding: 0 6px 0 var(--s2); color: var(--ink-2); border-radius: var(--r-control); transition: background-color var(--fast), color var(--fast); }
+.search:hover { color: var(--ink); background: var(--bg-hover); }
 .search:active { background: var(--bg-active); }
-.search kbd { margin-left: 4px; color: inherit; }
+.search .icon { opacity: 0.8; }
+.search kbd { margin-left: var(--s1); }
+.export { padding: 0 var(--s2); }
+.topbar > :last-child { margin-right: calc(-1 * var(--s2)); } /* its text ends at the edge of the page */
+.topbar > .search + .export { margin-left: calc(-1 * var(--s2)); }
 @container topbar (max-width: 760px) { .topbar-meta { display: none; } }
 @container topbar (max-width: 600px) {
-  .topbar-title, .search > :is(span, kbd) { display: none; }
-  .search { justify-content: center; width: var(--h-control); padding: 0; background: none; border-color: transparent; }
+  .topbar-title, .search > :is(span, kbd), .export > span { display: none; }
+  .export { width: var(--h-control); padding: 0; }
+  .search { justify-content: center; width: var(--h-control); padding: 0; }
 }
 
 /* ---- dialogs */
