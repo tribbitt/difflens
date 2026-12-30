@@ -133,6 +133,30 @@ def _read_adapter_config(ref: ModelRef) -> dict[str, Any] | None:
         return None
 
     if ref.kind == "hf_hub":
+        # Check the local HF cache before importing peft (~0.7s, ~100MB RSS) for non-LoRA Hub repos.
+        try:
+            from huggingface_hub import try_to_load_from_cache
+
+            cached_adapter = try_to_load_from_cache(
+                repo_id=ref.path,
+                filename="adapter_config.json",
+                revision=ref.revision,
+            )
+            if isinstance(cached_adapter, str):
+                data = json.loads(Path(cached_adapter).read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else None
+            if cached_adapter is not None:
+                return None  # Cache recorded that this repo has no adapter_config.json
+            cached_cfg = try_to_load_from_cache(
+                repo_id=ref.path,
+                filename="config.json",
+                revision=ref.revision,
+            )
+            if isinstance(cached_cfg, str):
+                return None  # Cached full model without adapter_config.json
+        except Exception:
+            pass
+
         try:
             from peft import PeftConfig
 

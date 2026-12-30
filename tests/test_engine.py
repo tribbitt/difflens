@@ -1430,3 +1430,35 @@ def test_dla_summary_tells_blocks_that_oppose_the_shift_from_blocks_that_cause_i
         [],
         "Identical logits across all blocks (0% shift)",
     )
+
+
+def test_read_adapter_config_checks_hf_cache_without_importing_peft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cached Hub models avoid importing peft just to check for adapter_config.json."""
+    import sys
+    import huggingface_hub
+    from difflens.engine import loader as loader_mod
+    from difflens.schemas import ModelRef
+
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text('{"model_type": "llama"}', encoding="utf-8")
+    adapter_file = tmp_path / "adapter_config.json"
+    adapter_file.write_text('{"peft_type": "LORA", "r": 8}', encoding="utf-8")
+
+    # Simulate peft being unavailable to prove cache hits never import it
+    monkeypatch.setitem(sys.modules, "peft", None)
+
+    def _fake_cache_full(*, repo_id: str, filename: str, revision: str | None = None):
+        return str(cfg_file) if filename == "config.json" else None
+
+    monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", _fake_cache_full)
+    ref_full = ModelRef(raw="org/full-model", kind="hf_hub", path="org/full-model")
+    assert loader_mod._read_adapter_config(ref_full) is None
+
+    def _fake_cache_lora(*, repo_id: str, filename: str, revision: str | None = None):
+        return str(adapter_file) if filename == "adapter_config.json" else None
+
+    monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", _fake_cache_lora)
+    ref_lora = ModelRef(raw="org/lora-model", kind="hf_hub", path="org/lora-model")
+    assert loader_mod._read_adapter_config(ref_lora) == {"peft_type": "LORA", "r": 8}
