@@ -1013,6 +1013,10 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
         return _find_prompt(bundle, prompt_id).model_dump()
 
     def _raise_structured_engine_error(exc: Exception) -> None:
+        from difflens.specs import classify_model_load_error, exception_load_side
+
+        load_side = exception_load_side(exc)
+        side_details: dict[str, Any] = {"side": load_side} if load_side is not None else {}
         is_oom = isinstance(exc, MemoryError) or "out of memory" in str(exc).lower()
         if not is_oom:
             torch = sys.modules.get("torch")
@@ -1024,7 +1028,7 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
                 error_code="OUT_OF_MEMORY",
                 message=str(exc),
                 recoverable=True,
-                details={"exception_type": type(exc).__name__},
+                details={"exception_type": type(exc).__name__, **side_details},
                 remedies=[
                     RemedyOption(
                         flag="POST /api/worker/unload",
@@ -1034,11 +1038,11 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
                 ],
             )
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=err.model_dump()) from exc
-        err = StructuredError(
+        err = classify_model_load_error(exc) or StructuredError(
             error_code="ENGINE_ERROR",
             message=str(exc),
             recoverable=True,
-            details={"exception_type": type(exc).__name__},
+            details={"exception_type": type(exc).__name__, **side_details},
         )
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=err.model_dump()) from exc
 

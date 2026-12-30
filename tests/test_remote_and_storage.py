@@ -2503,3 +2503,118 @@ def test_bundle_summary_includes_error_code_and_preserves_legacy_index(
     legacy_summaries = {s["run_id"]: s for s in store.list_run_summaries()}
     assert "error_code" not in legacy_summaries["run_fail_ec"]
     assert "error_code" not in store._read_index()["runs"]["run_fail_ec"]
+
+
+def test_model_load_failure_records_side_in_error_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Model/tokenizer load failures tag side 'a' or 'b' and surface it in error.details['side']."""
+    import difflens.engine.loader as loader_mod
+    from difflens.cli import _classify_exception
+    from difflens.engine.loader import ModelHandle, load_model_pair
+    from difflens.jobs import execute_job
+    from difflens.specs import classify_model_load_error, exception_load_side
+
+    ref_a = ModelRef(raw="org/model-a", kind="hf_hub", path="org/model-a")
+    ref_b = ModelRef(raw="org/model-b", kind="hf_hub", path="org/model-b")
+
+    # 1) Tokenizer failure on side B -> tagged "b" and classified with details["side"] == "b"
+    def _tok_fail_b(ref: ModelRef, **kwargs: Any) -> Any:
+        if ref.path == "org/model-b":
+            raise OSError("404 Client Error: Repository Not Found for url: org/model-b")
+        return object()
+
+    monkeypatch.setattr(loader_mod, "load_tokenizer", _tok_fail_b)
+    with pytest.raises(OSError) as exc_info:
+        load_model_pair(ref_a, ref_b, device="cpu", dtype="fp32", eager=False)
+    assert exception_load_side(exc_info.value) == "b"
+    err = classify_model_load_error(exc_info.value)
+    assert err is not None
+    assert err.error_code == "MODEL_NOT_FOUND"
+    assert err.details["side"] == "b"
+    cli_err, _ = _classify_exception(exc_info.value)
+    assert cli_err.details["side"] == "b"
+
+    # 2) Dual weight load OOM on side A -> tagged "a", surfaces in CLI and execute_job
+    monkeypatch.setattr(loader_mod, "load_tokenizer", lambda ref, **kwargs: object())
+
+    def _model_fail_a(ref: ModelRef, **kwargs: Any) -> Any:
+        if ref.path == "org/model-a":
+            raise MemoryError("CUDA out of memory while loading weights")
+        return object()
+
+    monkeypatch.setattr(loader_mod, "_load_single_model", _model_fail_a)
+    with pytest.raises(MemoryError) as oom_info:
+        load_model_pair(ref_a, ref_b, device="cpu", dtype="fp32", eager=True)
+    assert exception_load_side(oom_info.value) == "a"
+    oom_cli, _ = _classify_exception(oom_info.value)
+    assert oom_cli.error_code == "OUT_OF_MEMORY"
+    assert oom_cli.details["side"] == "a"
+
+    # 3) Sequential load failure on side B -> tagged "b"
+    def _model_fail_b_runtime(ref: ModelRef, **kwargs: Any) -> Any:
+        if ref.path == "org/model-b":
+            raise RuntimeError("corrupt weight tensor")
+        return object()
+
+    monkeypatch.setattr(loader_mod, "_load_single_model", _model_fail_b_runtime)
+    seq_handle = load_model_pair(ref_a, ref_b, device="cpu", dtype="fp32", sequential=True, eager=False)
+    with pytest.raises(RuntimeError) as seq_info:
+        seq_handle._ensure_sequential_side("b")
+    assert exception_load_side(seq_info.value) == "b"
+
+    # 4) Shared LoRA base (lora_vs_lora) leaves side unset because the base is shared by both A and B
+    monkeypatch.setattr(
+        loader_mod,
+        "_from_pretrained_causal_lm",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            OSError("401 Client Error: Gated repo for shared-base")
+        ),
+    )
+    shared_handle = ModelHandle(
+        ref_a=ref_a,
+        ref_b=ref_b,
+        strategy="lora_hot_swap",
+        device=loader_mod.resolve_device(device="cpu"),
+        dtype=loader_mod.resolve_dtype(dtype="fp32", device=loader_mod.resolve_device(device="cpu")),
+        lora_mode="lora_vs_lora",
+        shared_base_source="org/shared-base",
+    )
+    with pytest.raises(OSError) as shared_info:
+        shared_handle.load_initial()
+    assert exception_load_side(shared_info.value) is None
+    shared_err = classify_model_load_error(shared_info.value)
+    assert shared_err is not None
+    assert shared_err.error_code == "MODEL_ACCESS_DENIED"
+    assert "side" not in shared_err.details
+
+    # 5) End-to-end execute_job persists error.details["side"] in run.json when model B fails to load
+    store = RunStore(home=tmp_path / "job_store")
+    bundle = _make_sample_bundle(run_id="run_side_b_err", fingerprint="fp_side_b_err")
+    bundle.status = "queued"
+    bundle.model_a = ref_a
+    bundle.model_b = ref_b
+    store.save_run(bundle)
+    params_path = store.run_dir("run_side_b_err") / "job_params.json"
+    params_path.write_text(
+        json.dumps(
+            {
+                "model_a": ref_a.model_dump(mode="json"),
+                "model_b": ref_b.model_dump(mode="json"),
+                "prompts": [{"id": "p1", "prompt": "hi"}],
+                "sampling": {"mode": "greedy", "k": 1, "max_new_tokens": 4},
+                "dtype": "fp32",
+                "skip_preflight": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(loader_mod, "load_tokenizer", _tok_fail_b)
+    monkeypatch.setattr("difflens.jobs.acquire_lease", lambda **kwargs: None)
+    monkeypatch.setattr("difflens.jobs.release_lease", lambda lease: None)
+    failed_bundle = execute_job("run_side_b_err", home=store.home)
+    assert failed_bundle.status == "failed"
+    assert failed_bundle.error is not None
+    assert failed_bundle.error.error_code == "MODEL_NOT_FOUND"
+    assert failed_bundle.error.details["side"] == "b"
+    assert store.list_run_summaries()[0]["error_code"] == "MODEL_NOT_FOUND"

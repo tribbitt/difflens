@@ -30,7 +30,7 @@ from difflens.schemas import (
     StructuredError,
     ThresholdConfig,
 )
-from difflens.specs import classify_model_load_error, parse_model_ref
+from difflens.specs import classify_model_load_error, exception_load_side, parse_model_ref
 
 
 def emit_event(event: dict[str, Any], stream: TextIO | None = None) -> None:
@@ -313,12 +313,14 @@ def run_worker_payload(
                     is_oom = True
             except Exception:
                 pass
+        load_side = exception_load_side(exc)
+        side_details: dict[str, Any] = {"side": load_side} if load_side is not None else {}
         if is_oom:
             err = StructuredError(
                 error_code="OUT_OF_MEMORY",
                 message=str(exc),
                 recoverable=True,
-                details={"exception_type": type(exc).__name__, "run_id": run_id},
+                details={"exception_type": type(exc).__name__, "run_id": run_id, **side_details},
                 remedies=[
                     RemedyOption(
                         flag="--sequential",
@@ -337,7 +339,7 @@ def run_worker_payload(
                 error_code="WORKER_EXECUTION_ERROR",
                 message=str(exc),
                 recoverable=False,
-                details={"exception_type": type(exc).__name__, "run_id": run_id},
+                details={"exception_type": type(exc).__name__, "run_id": run_id, **side_details},
             )
         emit({"event": "error", "message": str(exc), "error": err.model_dump(mode="json")})
         return 1

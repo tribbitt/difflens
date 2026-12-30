@@ -45,6 +45,7 @@ from difflens.specs import (
     absolute_if_local_dir,
     classify_model_load_error,
     compute_run_fingerprint,
+    exception_load_side,
     fingerprint_model_ref,
     parse_model_ref,
     validate_same_host,
@@ -907,12 +908,14 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
                     is_oom = True
             except Exception:
                 pass
+        load_side = exception_load_side(exc)
+        side_details: dict[str, Any] = {"side": load_side} if load_side is not None else {}
         if is_oom:
             err = StructuredError(
                 error_code="OUT_OF_MEMORY",
                 message=str(exc),
                 recoverable=True,
-                details={"exception_type": type(exc).__name__},
+                details={"exception_type": type(exc).__name__, **side_details},
                 remedies=[
                     RemedyOption(
                         flag="--sequential",
@@ -931,7 +934,7 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
                 error_code="JOB_EXECUTION_ERROR",
                 message=str(exc),
                 recoverable=False,
-                details={"exception_type": type(exc).__name__},
+                details={"exception_type": type(exc).__name__, **side_details},
             )
         return _mark_failed(
             store,

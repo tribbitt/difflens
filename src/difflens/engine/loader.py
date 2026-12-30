@@ -650,6 +650,20 @@ def _detect_lora_hot_swap(ref_a: ModelRef, ref_b: ModelRef) -> tuple[str | None,
     return None, None, None
 
 
+@contextmanager
+def _tag_load_side(side: Literal["a", "b"] | None) -> Iterator[None]:
+    """Attach `_difflens_side` onto exceptions raised while loading a known model side."""
+    try:
+        yield
+    except BaseException as exc:
+        if side in ("a", "b") and getattr(exc, "_difflens_side", None) is None:
+            try:
+                setattr(exc, "_difflens_side", side)
+            except Exception:
+                pass
+        raise
+
+
 class ModelHandle:
     """Lifecycle manager for Model A and Model B across lora_hot_swap, dual, and sequential modes."""
 
@@ -677,12 +691,14 @@ class ModelHandle:
         self._shared_base_revision = shared_base_revision
         self._lock = threading.RLock()
 
-        self.tokenizer_a: PreTrainedTokenizerBase = load_tokenizer(
-            ref_a, trust_remote_code=trust_remote_code
-        )
-        self.tokenizer_b: PreTrainedTokenizerBase = load_tokenizer(
-            ref_b, trust_remote_code=trust_remote_code
-        )
+        with _tag_load_side("a"):
+            self.tokenizer_a: PreTrainedTokenizerBase = load_tokenizer(
+                ref_a, trust_remote_code=trust_remote_code
+            )
+        with _tag_load_side("b"):
+            self.tokenizer_b: PreTrainedTokenizerBase = load_tokenizer(
+                ref_b, trust_remote_code=trust_remote_code
+            )
 
         self._model_a: nn.Module | None = None
         self._model_b: nn.Module | None = None
@@ -697,19 +713,21 @@ class ModelHandle:
                 self._ensure_peft_loaded()
             elif self.strategy == "dual":
                 if self._model_a is None:
-                    self._model_a = _load_single_model(
-                        self.ref_a,
-                        device=self.device,
-                        dtype=self.dtype,
-                        trust_remote_code=self.trust_remote_code,
-                    )
+                    with _tag_load_side("a"):
+                        self._model_a = _load_single_model(
+                            self.ref_a,
+                            device=self.device,
+                            dtype=self.dtype,
+                            trust_remote_code=self.trust_remote_code,
+                        )
                 if self._model_b is None:
-                    self._model_b = _load_single_model(
-                        self.ref_b,
-                        device=self.device,
-                        dtype=self.dtype,
-                        trust_remote_code=self.trust_remote_code,
-                    )
+                    with _tag_load_side("b"):
+                        self._model_b = _load_single_model(
+                            self.ref_b,
+                            device=self.device,
+                            dtype=self.dtype,
+                            trust_remote_code=self.trust_remote_code,
+                        )
 
     @contextmanager
     def _unload_on_failure(self) -> Iterator[None]:
@@ -726,40 +744,50 @@ class ModelHandle:
             return self._peft_model
 
         assert self._shared_base_source is not None
-        base_model = _from_pretrained_causal_lm(
-            self._shared_base_source,
-            dtype=self.dtype,
-            revision=self._shared_base_revision,
-            trust_remote_code=self.trust_remote_code,
+        base_side: Literal["a", "b"] | None = (
+            "a"
+            if self._lora_mode == "base_vs_lora"
+            else ("b" if self._lora_mode == "lora_vs_base" else None)
         )
+        with _tag_load_side(base_side):
+            base_model = _from_pretrained_causal_lm(
+                self._shared_base_source,
+                dtype=self.dtype,
+                revision=self._shared_base_revision,
+                trust_remote_code=self.trust_remote_code,
+            )
 
         if self._lora_mode == "base_vs_lora":
-            peft_model = _peft_from_pretrained_verified(
-                base_model,
-                self.ref_b.path,
-                adapter_name=_ADAPTER_B,
-                revision=self.ref_b.revision,
-            )
+            with _tag_load_side("b"):
+                peft_model = _peft_from_pretrained_verified(
+                    base_model,
+                    self.ref_b.path,
+                    adapter_name=_ADAPTER_B,
+                    revision=self.ref_b.revision,
+                )
         elif self._lora_mode == "lora_vs_base":
-            peft_model = _peft_from_pretrained_verified(
-                base_model,
-                self.ref_a.path,
-                adapter_name=_ADAPTER_A,
-                revision=self.ref_a.revision,
-            )
+            with _tag_load_side("a"):
+                peft_model = _peft_from_pretrained_verified(
+                    base_model,
+                    self.ref_a.path,
+                    adapter_name=_ADAPTER_A,
+                    revision=self.ref_a.revision,
+                )
         elif self._lora_mode == "lora_vs_lora":
-            peft_model = _peft_from_pretrained_verified(
-                base_model,
-                self.ref_a.path,
-                adapter_name=_ADAPTER_A,
-                revision=self.ref_a.revision,
-            )
-            _peft_load_adapter_verified(
-                peft_model,
-                self.ref_b.path,
-                adapter_name=_ADAPTER_B,
-                revision=self.ref_b.revision,
-            )
+            with _tag_load_side("a"):
+                peft_model = _peft_from_pretrained_verified(
+                    base_model,
+                    self.ref_a.path,
+                    adapter_name=_ADAPTER_A,
+                    revision=self.ref_a.revision,
+                )
+            with _tag_load_side("b"):
+                _peft_load_adapter_verified(
+                    peft_model,
+                    self.ref_b.path,
+                    adapter_name=_ADAPTER_B,
+                    revision=self.ref_b.revision,
+                )
         else:
             raise RuntimeError(f"Unexpected lora_mode: {self._lora_mode}")
 
@@ -776,7 +804,7 @@ class ModelHandle:
             empty_device_cache(self.device)
 
         ref = self.ref_a if side == "a" else self.ref_b
-        with self._unload_on_failure():
+        with self._unload_on_failure(), _tag_load_side(side):
             self._sequential_model = _load_single_model(
                 ref,
                 device=self.device,

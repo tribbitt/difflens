@@ -454,6 +454,22 @@ def check_checkpoints_unchanged(bundle: RunBundle) -> None:
             raise checkpoint_changed_error(ref, side)
 
 
+def exception_load_side(exc: BaseException) -> Literal["a", "b"] | None:
+    """Return `'a'` or `'b'` if `exc` (or its cause/context chain) was tagged while loading a model side."""
+    pending: list[BaseException | None] = [exc]
+    seen: set[int] = set()
+    while pending:
+        cur = pending.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        side = getattr(cur, "_difflens_side", None)
+        if side in ("a", "b"):
+            return side
+        pending.extend((cur.__cause__, cur.__context__))
+    return None
+
+
 def classify_model_load_error(
     exc: BaseException,
     *,
@@ -462,7 +478,8 @@ def classify_model_load_error(
     """Map HuggingFace / transformers model load failures to stable error codes with short messages.
 
     Returns `None` if `exc` does not look like a model-lookup, auth, or network failure.
-    Preserves the full raw exception text in `details["raw_error"]`.
+    Preserves the full raw exception text in `details["raw_error"]` and includes
+    `details["side"]` (`"a"` or `"b"`) when the failing model side is known.
     """
     class_names: set[str] = set()
     messages: list[str] = []
@@ -480,11 +497,14 @@ def classify_model_load_error(
         pending.extend((cur.__cause__, cur.__context__))
 
     combined = "\n".join(messages)
+    load_side = exception_load_side(exc)
     base_details: dict[str, Any] = {
         **(details or {}),
         "exception_type": type(exc).__name__,
         "raw_error": str(exc),
     }
+    if load_side is not None and "side" not in base_details:
+        base_details["side"] = load_side
 
     if (
         class_names & {"GatedRepoError", "LocalTokenNotFoundError", "DisabledRepoError"}

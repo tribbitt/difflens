@@ -326,13 +326,18 @@ def _classify_exception(exc: BaseException) -> tuple[StructuredError, int]:
             oom_cls = getattr(torch, "OutOfMemoryError", None)
             cuda_oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
             is_oom = any(cls is not None and isinstance(exc, cls) for cls in (oom_cls, cuda_oom_cls))
+    from difflens.specs import classify_model_load_error, exception_load_side
+
+    load_side = exception_load_side(exc)
+    side_details: dict[str, Any] = {"side": load_side} if load_side is not None else {}
+
     if is_oom:
         return (
             StructuredError(
                 error_code="OUT_OF_MEMORY",
                 message=str(exc),
                 recoverable=True,
-                details={"exception_type": type(exc).__name__},
+                details={"exception_type": type(exc).__name__, **side_details},
                 remedies=[
                     RemedyOption(
                         flag="--sequential",
@@ -345,8 +350,6 @@ def _classify_exception(exc: BaseException) -> tuple[StructuredError, int]:
         )
 
     # Check Hub/model lookup, access-denied, and offline/network load failures
-    from difflens.specs import classify_model_load_error
-
     model_err = classify_model_load_error(exc)
     if model_err is not None:
         return model_err, EXIT_INFRA_OR_PREFLIGHT
@@ -364,7 +367,7 @@ def _classify_exception(exc: BaseException) -> tuple[StructuredError, int]:
                 error_code="INFRA_OR_SSH_ERROR",
                 message=str(exc),
                 recoverable=True,
-                details={"exception_type": type(exc).__name__},
+                details={"exception_type": type(exc).__name__, **side_details},
             ),
             EXIT_INFRA_OR_PREFLIGHT,
         )
@@ -375,6 +378,7 @@ def _classify_exception(exc: BaseException) -> tuple[StructuredError, int]:
                 error_code="FILE_NOT_FOUND",
                 message=str(exc),
                 recoverable=False,
+                details=dict(side_details),
             ),
             EXIT_RUNTIME_ERROR,
         )
@@ -385,6 +389,7 @@ def _classify_exception(exc: BaseException) -> tuple[StructuredError, int]:
                 error_code="INVALID_INPUT",
                 message=str(exc),
                 recoverable=False,
+                details=dict(side_details),
             ),
             EXIT_RUNTIME_ERROR,
         )
@@ -394,7 +399,7 @@ def _classify_exception(exc: BaseException) -> tuple[StructuredError, int]:
             error_code="RUNTIME_ERROR",
             message=str(exc),
             recoverable=False,
-            details={"exception_type": type(exc).__name__},
+            details={"exception_type": type(exc).__name__, **side_details},
         ),
         EXIT_RUNTIME_ERROR,
     )
