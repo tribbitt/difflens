@@ -83,8 +83,15 @@ FL.explain = (() => {
     const isHub = (ref) => (ref?.kind ? ref.kind === "hf_hub" : /^[\w.-]+\/[\w.-]+$/.test(ref?.raw || "") && !/^[.~]/.test(ref.raw)) || /\/snapshots\//.test(ref?.raw || "");
     const short = refs.map((ref, i) => (isHub(ref) ? full[i].split("/").pop() : full[i]));
     const usable = (pair) => pair[0] && pair[1] && pair[0] !== pair[1];
-    const [a, b] = usable(short) ? short : usable(full) ? full : ["Model A", "Model B"];
+    // The same model or file on both sides keeps its name, so two such runs can be told apart.
+    const [a, b] = usable(short) ? short : usable(full) ? full : short[0] && short[1] ? short : ["Model A", "Model B"];
     return { a, b };
+  }
+
+  /** Names for sentences: those of `names`, or "Model A" and "Model B" when both sides have the same name. */
+  function speakers(run) {
+    const n = names(run);
+    return n.a === n.b ? { a: "Model A", b: "Model B" } : n;
   }
 
   /** First words of the prompt, for lists. The ID is not a title. */
@@ -208,9 +215,21 @@ FL.explain = (() => {
     }
   }
 
+  /** Number of one-letter edits from `a` to `b`. Only for short words. */
+  function editDistance(a, b) {
+    let row = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+      const next = [i];
+      for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      row = next;
+    }
+    return row[b.length];
+  }
+
   /**
-   * The check that the pin form saves for the text a person typed, as `{ asks, isGuess }`, or null for none.
-   * The same rules as `_build_check_from_shorthand` in api.py: text without a known form becomes "contains".
+   * The check that the pin form saves for the text a person typed, as `{ asks, isGuess, suggestion }`, or null for
+   * none. The same rules as `_build_check_from_shorthand` in api.py: text without a known form becomes "contains".
+   * `suggestion` is the known form that a mistyped one is close to, such as "contains:Tokyo" for "conatins:Tokyo".
    */
   function checkShorthand(text) {
     const c = String(text ?? "").trim();
@@ -218,7 +237,12 @@ FL.explain = (() => {
     const [, kind, value] = c.match(/^(contains|not_contains|regex):([\s\S]*)$/) || [];
     const spec = c === "json" ? { type: "json" } : c === "no_loop" ? { type: "stop_reason" }
       : kind ? { type: kind, value, pattern: value } : { type: "contains", value: c };
-    return { asks: explainCheck(spec, null).asks, isGuess: !kind && c !== "json" && c !== "no_loop" };
+    const isGuess = !kind && c !== "json" && c !== "no_loop";
+    const near = (word, list) => list.find((known) => word.toLowerCase() === known || (word.length > 2 && editDistance(word.toLowerCase(), known) <= 2));
+    const [, word, rest] = c.match(/^([A-Za-z_]+):([\s\S]*)$/) || [];
+    const form = word && near(word, ["contains", "not_contains", "regex"]);
+    const alone = !word && near(c, ["json", "no_loop"]);
+    return { asks: explainCheck(spec, null).asks, isGuess, suggestion: isGuess ? (form ? `${form}:${rest}` : alone || null) : null };
   }
 
   /** Every check of a prompt with its result for both models. `a` and `b` are null where a check did not run. */
@@ -351,7 +375,7 @@ FL.explain = (() => {
   function lockstepFormatNote(p, run, { isShort = false } = {}) {
     if (p.lockstep_source === "none" || !p.lockstep_tokens?.length || p.rendered_prompt_match !== false) return null;
     if (isShort) return `Both models read ${p.lockstep_source === "a" ? "A" : "B"}'s chat format here.`;
-    const n = names(run);
+    const n = speakers(run);
     const [writer, reader] = p.lockstep_source === "a" ? [n.a, n.b] : [n.b, n.a];
     return `Both models read ${writer}'s chat format here. ${reader} wrote its own answer in its own format.`;
   }
@@ -359,7 +383,7 @@ FL.explain = (() => {
   /** How the chat format differs between the models, or null if both read the same text. */
   function formatNote(p, run) {
     if (p.rendered_prompt_match !== false) return null;
-    const n = names(run);
+    const n = speakers(run);
     // Tags that the user wrote are part of the prompt and not of the format.
     const written = [p.prompt_text, ...(p.original_prompt?.messages || []).map((m) => m.content)].join("\n");
     const tags = (text) => [...new Set(String(text ?? "").match(/<\|[^|>\n]*\|>|<\/?[a-z_]+>|\[\/?INST\]/g) || [])].filter((tag) => !written.includes(tag));
@@ -418,7 +442,7 @@ FL.explain = (() => {
 
   /** What changed on one prompt, in one sentence. The token section and the X-ray say where. */
   function summarizePrompt(p, run) {
-    const n = names(run);
+    const n = speakers(run);
     const status = promptStatus(p);
     const rows = checkRows(p);
     const sampled = p.k_samples > 1 && isNum(p.pass_count_a) && isNum(p.pass_count_b);
@@ -611,7 +635,7 @@ FL.explain = (() => {
    */
   function summarizeRun(run) {
     const prompts = run.prompts || [];
-    const n = names(run);
+    const n = speakers(run);
     const total = prompts.length;
     const by = Object.fromEntries(Object.keys(STATUS).map((key) => [key, []]));
     for (const p of prompts) by[promptStatus(p).key].push(p);

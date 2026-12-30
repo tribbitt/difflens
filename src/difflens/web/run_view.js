@@ -899,20 +899,34 @@ FL.RunView = class RunView {
         choice("What to expect", "tag", p.tag, [["guard", "Must keep working"], ["target", "Should improve"], ["neutral", "No expectation"]]),
         field("Add a check (optional)", h("input", {
           class: "input", name: "check", placeholder: "json, no_loop, contains:…, not_contains:… or regex:…", spellcheck: "false",
-          oninput: (ev) => {
-            const read = FL.explain.checkShorthand(ev.target.value);
-            ev.target.closest("form").querySelector(".check-preview").textContent = !read ? ""
-              : read.isGuess ? `Saves as: ${read.asks}. Start with contains:, not_contains: or regex: to say what you mean.` : `Saves as: ${read.asks}`;
-          },
+          oninput: (ev) => this.showCheck(ev.target),
         }), "is-wide"),
-        h("p", { class: "hint check-preview", "aria-live": "polite" }),
+        h("div", { class: "check-preview", "aria-live": "polite" }),
       ] : [
         choice("What this change is", "label", "expected_change", [["expected_change", "Expected change"], ["regression", "Regression"], ["noise", "Noise"], ["investigate", "Needs a look"], ["other", "Other"]]),
-        field("Note", h("input", { class: "input", name: "note", placeholder: "Why this changed", autocomplete: "off" }), "is-wide"),
+        // A small text area, so line breaks stay. ⌘ or Ctrl with Return saves.
+        field("Note", h("textarea", {
+          class: "input note-input", name: "note", rows: 2, placeholder: "Why this changed",
+          onkeydown: (ev) => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); ev.target.form.requestSubmit(); } },
+        }), "is-wide"),
       ],
       h("button", { type: "submit", class: "btn btn-primary" }, isPin ? "Pin prompt" : "Save note"),
       h("button", { type: "button", class: "btn", onclick: () => this.toggleForm(this.state.form) }, "Cancel"),
       h("p", { class: "form-error is-bad", role: "alert" }));
+  }
+
+  /** Under the check field: what the typed text saves as, and a warning with a fix when it looks mistyped. */
+  showCheck(input) {
+    const { h, icon } = FL;
+    const read = FL.explain.checkShorthand(input.value);
+    const box = input.closest("form").querySelector(".check-preview");
+    if (!read) { FL.fill(box); return; }
+    const use = (text) => h("button", { type: "button", class: "link", onclick: () => { input.value = text; this.showCheck(input); input.focus(); } }, `Use ${text}`);
+    FL.fill(box, h("p", { class: `notice ${read.isGuess ? "" : "is-info"}` }, icon(read.isGuess ? "alert" : "check"),
+      h("span", null,
+        read.suggestion ? [h("b", null, `Did you mean ${read.suggestion}?`), ` As typed, it saves as: ${read.asks}. `, use(read.suggestion)]
+          : read.isGuess ? [`Saves as: ${read.asks}. Start with contains:, not_contains: or regex: to say what you mean.`]
+            : [`Saves as: ${read.asks}`])));
   }
 
   annotationList(p) {
@@ -1098,7 +1112,7 @@ FL.RunView = class RunView {
 
   // ---------------------------------------------------------------- commands and keys
 
-  /** Rows for the command palette: `{ group, text, run, note, key }`. */
+  /** Rows for the command palette: `{ group, text, run, note, key }`, and `search` where the text to search is longer than `text`. */
   searchCommands() {
     if (!this.run) return [];
     const { explain } = FL;
@@ -1110,7 +1124,11 @@ FL.RunView = class RunView {
     if (this.tokens.length) add(this.isXrayOpen ? "Close X-ray" : "Open X-ray", () => this.toggleXray(), "", "i");
     if (this.isLiveHost && !this.isRunning && this.host.onRerunRegressions && prompts.some((p) => p.check_delta === "pass->fail")) add("Re-run regressions", () => this.host.onRerunRegressions(runId));
     if (this.isLiveHost && !this.isRunning && this.host.onEditRun && this.run.mode === "gpu_diff") add("Change models or run again", () => this.host.onEditRun(runId));
-    for (const p of prompts) list.push({ group: "Prompts", text: explain.promptTitle(p), run: () => this.selectPrompt(p.prompt_id), note: `${p.prompt_id}, ${explain.promptStatus(p).label}`, key: "" });
+    // `search` has the whole prompt, because the shown text is cut.
+    for (const p of prompts) {
+      const messages = (p.original_prompt?.messages || []).map((m) => m.content);
+      list.push({ group: "Prompts", text: explain.promptTitle(p), search: [p.prompt_id, p.prompt_text, ...messages].join("\n"), run: () => this.selectPrompt(p.prompt_id), note: `${p.prompt_id}, ${explain.promptStatus(p).label}`, key: "" });
+    }
     return list;
   }
 
