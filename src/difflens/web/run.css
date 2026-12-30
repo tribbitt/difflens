@@ -160,7 +160,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 @container detail (max-width: 519px) { .answers { grid-template-columns: minmax(0, 1fr); } }
 
 /* As wide as its text needs, so a result stays near its label on a wide window. */
-.checks { width: auto; min-width: min(100%, 360px); max-width: 100%; font-variant-numeric: tabular-nums; }
+.checks { justify-self: start; width: auto; min-width: min(100%, 360px); max-width: 100%; font-variant-numeric: tabular-nums; }
 .checks td:first-child { padding-right: var(--s5); }
 .checks :is(th, td) { padding: var(--s1) 0; border-bottom: 1px solid var(--line); }
 .checks :is(th, td):not(:first-child) { width: 72px; }
