@@ -64,7 +64,11 @@ FL.RunView = class RunView {
     this.storySize.disconnect();
     this.xray.cancelRequest();
     FL.hideTip();
+    // No way out for the panel: WebKit keeps an element that is removed while its own animation runs, about 0.7 MB
+    // for each run opened with the X-ray open. The same for a fade that still runs.
+    this.isSettling = true;
     this.setXrayOpen(false);
+    for (const motion of this.root.getAnimations?.({ subtree: true }) || []) motion.cancel();
     this.root.replaceChildren();
     this.run = null;
   }
