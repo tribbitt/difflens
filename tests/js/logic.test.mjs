@@ -11,7 +11,7 @@ const facts = JSON.parse(process.env.DIFFLENS_FACTS);
 // The files only need a parser to read the SVG namespace, and a page for nothing else that is tested here.
 const DOMParser = class { parseFromString() { return { querySelector: () => ({ namespaceURI: "svg" }) }; } };
 const context = vm.createContext({ DOMParser, console, URLSearchParams });
-const source = ["core.js", "explainer.js", "insights.js", "model_picker.js"].map((name) => fs.readFileSync(new URL(name, WEB), "utf8"));
+const source = ["core.js", "explainer.js", "insights.js", "model_picker.js", "run_view.js"].map((name) => fs.readFileSync(new URL(name, WEB), "utf8"));
 const FL = vm.runInContext(`${source.join("\n")}\nFL;`, context);
 const plain = (value) => JSON.parse(JSON.stringify(value)); // objects of the other context have other prototypes
 
@@ -48,7 +48,10 @@ test("two models with the same name get the part that differs", () => {
     ["o/m", "o/m", "m", "m"],
     ["o/m", "o/n", "m", "n"],
   ];
-  for (const [a, b, nameA, nameB] of pairs) assert.deepEqual([FL.modelName(a, b), FL.modelName(b, a)], [nameA, nameB], `${a} and ${b}`);
+  for (const [a, b, nameA, nameB] of pairs) {
+    assert.deepEqual([FL.modelName(a, b), FL.modelName(b, a)], [nameA, nameB], `${a} and ${b}`);
+    assert.deepEqual(plain(FL.explain.names({ model_a: { raw: a }, model_b: { raw: b } })), { a: nameA, b: nameB }, `run of ${a} and ${b}`);
+  }
 });
 
 test("only a cached model has a Hugging Face name", () => {
@@ -87,4 +90,19 @@ test("diffText keeps the whole text of both sides", () => {
 test("numbers", () => {
   assert.deepEqual([0, 0.00001, 0.01234, 0.5, 12.34, null].map(FL.kl), ["0", "<0.0001", "0.012", "0.50", "12.3", "–"]);
   assert.deepEqual([0, 0.00001, 0.005, 0.5, 1, undefined].map(FL.pct), ["0%", "<0.01%", "0.50%", "50.0%", "100.0%", "–"]);
+});
+
+test("each check of the pin form is the check that the server saves", () => {
+  const values = { contains: "Tokyo", not_contains: "Tokyo", regex: "^a" };
+  const types = { json: "json", no_loop: "stop_reason", contains: "contains", not_contains: "not_contains", regex: "regex" };
+  for (const kind of Object.keys(FL.RunView.CHECKS).filter(Boolean)) {
+    const { check, error } = FL.RunView.readCheck(kind, values[kind] ?? "");
+    assert.equal(error, undefined, kind);
+    const saved = facts.checks[check];
+    assert.ok(saved, `${kind}: the server test has no case for ${check}`);
+    assert.equal(saved.type, types[kind], kind);
+    if (values[kind]) assert.equal(saved.value ?? saved.pattern, values[kind], kind);
+  }
+  assert.equal(FL.RunView.readCheck("", "").check, null);
+  for (const kind of ["contains", "not_contains", "regex"]) assert.ok(FL.RunView.readCheck(kind, "  ").error, `${kind} refuses an empty value`);
 });

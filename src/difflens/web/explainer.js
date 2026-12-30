@@ -80,7 +80,9 @@ FL.explain = (() => {
    * Falls back to the role when a model has no name.
    */
   function names(run) {
-    const [a, b] = [run?.model_a, run?.model_b].map((ref) => modelName(ref?.raw));
+    // Each name with the other at hand, so two models with the same short name each get the part that differs.
+    const [rawA, rawB] = [run?.model_a?.raw, run?.model_b?.raw];
+    const [a, b] = [modelName(rawA, rawB), modelName(rawB, rawA)];
     return a && b ? { a, b } : { a: "Model A", b: "Model B" };
   }
 
