@@ -396,8 +396,8 @@ FL.RunView = class RunView {
       .map(([key, text]) => [key, text, counts[key] || 0]).filter(([key, , n]) => n > 0 || key === filter)];
     if (!this.listEls) {
       const els = this.listEls = {
-        filter: controls.select({ label: "Show", options: filters, value: filter, onChange: (value) => this.setView({ filter: value }) }),
-        sort: controls.select({ label: "Sort by", options: [["impact", "Impact"], ["difference", "Difference"], ["id", "Prompt ID"]], value: sort, onChange: (value) => this.setView({ sort: value }) }),
+        filter: controls.select({ label: "Show", cls: "is-quiet", options: filters, value: filter, onChange: (value) => this.setView({ filter: value }) }),
+        sort: controls.select({ label: "Sort by", cls: "is-quiet", options: [["impact", "Impact"], ["difference", "Difference"], ["id", "Prompt ID"]], value: sort, onChange: (value) => this.setView({ sort: value }) }),
         list: h("div", { class: "prompt-list" }),
       };
       els.head = h("div", { class: "prompts-head" }, els.filter, els.sort);

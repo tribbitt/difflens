@@ -15,7 +15,11 @@
 
 /* One row, so the prompts and the answers get the height. More opens under it, and scrolls inside when it is long. */
 .story { container: story / inline-size; min-width: 0; background: var(--bg-panel); border-bottom: 1px solid var(--line); }
-.story-strip { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto auto; align-items: center; gap: var(--s1) var(--s3); min-height: 48px; padding: 8px var(--s5); }
+/*
+ * Left edges: the top bar, the story mark, the menus and the prompt titles all start 16px into the work area, so
+ * the eye follows one line down. The prompt list pads 8px, and a row or a menu pads 8px more.
+ */
+.story-strip { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto auto; align-items: center; gap: var(--s1) var(--s3); min-height: 48px; padding: 8px var(--s5) 8px var(--s4); }
 .story-mark { display: grid; place-items: center; width: 26px; height: 26px; color: var(--ink-2); background: var(--bg-active); border-radius: var(--r-control); }
 .story-mark.is-bad { color: var(--bad); background: var(--bad-soft); }
 .story-mark:is(.is-warn, .is-change) { color: var(--warn); background: var(--warn-soft); }
@@ -50,7 +54,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .story-tab .badge { padding: 0 5px; line-height: 16px; }
 .caret { transform: rotate(90deg); transition: transform var(--fast); }
 [aria-expanded="true"] > .caret { transform: rotate(-90deg); }
-.story-panel { display: grid; gap: var(--s3); max-height: 38vh; padding: var(--s1) var(--s4) var(--s3) 52px; overflow: auto; }
+.story-panel { display: grid; gap: var(--s3); max-height: 38vh; padding: var(--s1) var(--s4) var(--s3) 54px; overflow: auto; }
 .story-panel { --rise: -4px; transition: opacity var(--enter), translate var(--enter); }
 @starting-style { .story-panel { opacity: 0; translate: 0 var(--rise); } }
 .takeaways { display: grid; gap: 2px; }
@@ -87,10 +91,12 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 
 /* In light mode the gray fades from the sidebar to the white page. In dark mode the list stays subtly recessed. */
 .prompts { display: flex; flex-direction: column; background: var(--bg-well); border-right: 1px solid var(--line); }
+/* Quiet menus: they are used less than the rows under them. */
 .prompts-head { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 6px; flex: none; padding: var(--s2) var(--s2) var(--s1); }
+.prompts-head .select-button { padding: 0 6px 0 7px; color: var(--ink-2); } /* 7px and the 1px border */
 .prompt-list { position: relative; flex: 1; min-height: 0; padding: var(--s1) var(--s2) var(--s3); overflow: auto; }
 .prompt-list:first-child { padding-top: var(--s2); }
-.prompt-row { content-visibility: auto; contain-intrinsic-size: auto 62px; display: grid; gap: 6px; width: 100%; padding: 8px 10px; border-radius: var(--r-control); transition: background-color var(--fast); }
+.prompt-row { content-visibility: auto; contain-intrinsic-size: auto 62px; display: grid; gap: 6px; width: 100%; padding: 8px; border-radius: var(--r-control); transition: background-color var(--fast); }
 .prompt-row + .prompt-row { margin-top: 2px; }
 .prompt-row:hover { background: var(--bg-hover); }
 .prompt-row[aria-current="true"] { background: var(--bg-active); }
