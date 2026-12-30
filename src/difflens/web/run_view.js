@@ -25,6 +25,7 @@ FL.RunView = class RunView {
     this.state = { filter: "all", sort: "impact", skipThink: false, promptId: null, pos: null, form: null, panel: undefined }; // `panel` is undefined until the user picks one
     this.openBlocks = new Set(); // keys of the open <think> blocks
     this.markChoices = new Map(); // prompt ID to the user's choice for "Highlight changes"
+    this.rows = new Map(); // prompt ID to `{ key, el }` of its row in the list
     this.isRunDetailsOpen = false;
     this.isPromptOpen = false;
     this.isXrayOpen = false;
@@ -76,6 +77,7 @@ FL.RunView = class RunView {
       Object.assign(this.state, { filter: "all", sort: "impact", skipThink: false, promptId: null, pos: null, form: null, panel: undefined });
       this.openBlocks.clear();
       this.markChoices.clear();
+      this.rows.clear();
       this.detailKey = null;
     }
     const isNewPrompt = !this.promptById(this.state.promptId);
@@ -90,8 +92,10 @@ FL.RunView = class RunView {
 
   /** Layers that the user loaded can be missing from a copy of the run that the server read before. */
   keepInternals(before) {
+    const byId = new Map(before.prompts.map((o) => [o.prompt_id, o]));
     for (const p of this.run.prompts) {
-      const old = before.prompts.find((o) => o.prompt_id === p.prompt_id);
+      const old = byId.get(p.prompt_id);
+      if (old) FL.explain.adoptMemos(old, p);
       if (old && old !== p) p.internals = { ...old.internals, ...p.internals };
     }
   }
@@ -285,7 +289,7 @@ FL.RunView = class RunView {
   matches(p) { return this.state.filter === "all" || FL.explain.promptStatus(p).key === this.state.filter || (this.state.filter === "broke" && p.check_delta === "pass->fail"); }
 
   visiblePrompts() {
-    const byId = (a, b) => a.prompt_id.localeCompare(b.prompt_id, undefined, { numeric: true });
+    const byId = (a, b) => RunView.ID_ORDER.compare(a.prompt_id, b.prompt_id);
     const kl = (p) => FL.insights.promptKl(p, this.state) ?? -1;
     const order = {
       impact: (a, b) => (b.triage_score || 0) - (a.triage_score || 0),
@@ -309,33 +313,60 @@ FL.RunView = class RunView {
     if (first && !(this.prompt && this.matches(this.prompt))) this.selectPrompt(first.prompt_id);
   }
 
+  /** The controls and the list stay, so a pick in a menu keeps the focus, and a row that did not change is not drawn again. */
   renderPrompts() {
     const { h, explain, controls } = FL;
     const { prompts } = this.run;
     const { filter, sort } = this.state;
-    const count = (key) => prompts.filter((p) => (key === "broke" ? p.check_delta === "pass->fail" : explain.promptStatus(p).key === key)).length;
+    const counts = { broke: 0 };
+    for (const p of prompts) {
+      const { key } = explain.promptStatus(p);
+      counts[key] = (counts[key] || 0) + 1;
+      if (p.check_delta === "pass->fail" && key !== "broke") counts.broke++;
+    }
     const filters = [["all", "All prompts", prompts.length], ...[["broke", "Regressed"], ["changed", "Changed"], ["both_failed", "Both failed"], ["fixed", "Fixed"], ["same", "Same"], ["unreliable", "Invalid numbers"]]
-      .map(([key, text]) => [key, text, count(key)]).filter(([key, , n]) => n > 0 || key === filter)];
+      .map(([key, text]) => [key, text, counts[key] || 0]).filter(([key, , n]) => n > 0 || key === filter)];
+    if (!this.listEls) {
+      const els = this.listEls = {
+        filter: controls.select({ label: "Show", options: filters, value: filter, onChange: (value) => this.setView({ filter: value }) }),
+        sort: controls.select({ label: "Sort by", options: [["impact", "Impact"], ["difference", "Difference"], ["id", "Prompt ID"]], value: sort, onChange: (value) => this.setView({ sort: value }) }),
+        note: FL.charts.guideNote("prompts"),
+        list: h("div", { class: "prompt-list" }),
+      };
+      els.head = h("div", { class: "prompts-head" }, els.filter, els.sort);
+      FL.fill(this.els.prompts, els.head, els.note, els.list);
+    }
+    const { head, note, list } = this.listEls;
+    head.hidden = prompts.length < 2;
+    note.hidden = prompts.length < 2 || sort !== "impact";
+    this.listEls.filter.setOptions(filters, filter);
+    this.listEls.sort.value = sort;
     const rows = this.visiblePrompts();
-    const scroll = this.els.prompts.querySelector(".prompt-list")?.scrollTop || 0;
+    const scroll = list.scrollTop;
     const empty = this.isRunning ? "Prompts show here when they finish." : prompts.length ? "No matches." : "No results.";
-    const list = h("div", { class: "prompt-list" }, rows.length ? rows.map((p) => this.promptRow(p)) : h("p", { class: "empty" }, empty));
-    FL.fill(this.els.prompts,
-      prompts.length > 1 && h("div", { class: "prompts-head" },
-        controls.select({ label: "Show", options: filters, value: filter, onChange: (value) => this.setView({ filter: value }) }),
-        controls.select({ label: "Sort by", options: [["impact", "Impact"], ["difference", "Difference"], ["id", "Prompt ID"]], value: sort, onChange: (value) => this.setView({ sort: value }) })),
-      prompts.length > 1 && sort === "impact" && FL.charts.guideNote("prompts"), list);
+    if (rows.length) list.replaceChildren(...rows.map((p) => this.promptRow(p)));
+    else FL.fill(list, h("p", { class: "empty" }, empty));
     list.scrollTop = scroll;
   }
 
+  /** A row from the cache if its prompt shows the same, else a new one. */
   promptRow(p) {
     const { h, explain } = FL;
     const level = explain.promptLevel(p, this.run, this.state);
-    return h("button", {
-      type: "button", class: "prompt-row", "aria-current": String(p.prompt_id === this.state.promptId), "data-id": p.prompt_id,
-      title: `${p.prompt_id}: ${explain.promptTitle(p, 400)}`, onclick: () => this.selectPrompt(p.prompt_id),
-    }, h("span", { class: "prompt-title" }, explain.promptTitle(p, 90)),
-      h("span", { class: "prompt-facts" }, this.statusBadge(p), p.lockstep_source !== "none" && FL.charts.klMeter(level)));
+    const status = explain.promptStatus(p);
+    const key = [status.key, level.key, level.klText, p.lockstep_source].join("|");
+    let row = this.rows.get(p.prompt_id);
+    if (row?.key !== key) {
+      row = {
+        key, el: h("button", {
+          type: "button", class: "prompt-row", "data-id": p.prompt_id, title: `${p.prompt_id}: ${explain.promptTitle(p, 400)}`, onclick: () => this.selectPrompt(p.prompt_id),
+        }, h("span", { class: "prompt-title" }, explain.promptTitle(p, 90)),
+          h("span", { class: "prompt-facts" }, this.statusBadge(p), p.lockstep_source !== "none" && FL.charts.klMeter(level))),
+      };
+      this.rows.set(p.prompt_id, row);
+    }
+    row.el.setAttribute("aria-current", String(p.prompt_id === this.state.promptId));
+    return row.el;
   }
 
   statusBadge(p) {
@@ -349,18 +380,19 @@ FL.RunView = class RunView {
       if (!this.matches(this.promptById(id))) this.setView({ filter: "all" });
       this.xray.cancelRequest();
       FL.hideTip();
+      this.rows.get(this.state.promptId)?.el.setAttribute("aria-current", "false");
+      this.rows.get(id)?.el.setAttribute("aria-current", "true");
       Object.assign(this.state, { promptId: id, pos: null, form: null });
       this.openBlocks.clear();
       this.isPromptOpen = false;
-      for (const row of this.els.prompts.querySelectorAll("[data-id]")) row.setAttribute("aria-current", String(row.dataset.id === id));
       this.renderDetail();
       this.els.detail.scrollTop = 0;
       RunView.fadeIn(this.els.detail);
       this.autoOpenXray();
       if (matchMedia("(max-width: 760px)").matches) this.els.detail.scrollIntoView();
     }
-    const row = [...this.els.prompts.querySelectorAll("[data-id]")].find((el) => el.dataset.id === id);
-    if (row) this.reveal(row, this.els.prompts.querySelector(".prompt-list"));
+    const row = this.rows.get(id)?.el;
+    if (row?.isConnected) this.reveal(row, this.listEls.list);
     this.host.onSelect?.(id, this.isXrayOpen && this.token ? this.refOf(this.token) : null);
   }
 
@@ -969,6 +1001,9 @@ FL.RunView = class RunView {
     if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     el.animate({ opacity: [0.55, 1] }, { duration: 140, easing: "cubic-bezier(0.2, 0, 0, 1)" });
   }
+
+  /** Order of prompt IDs, with numbers by value: "p2" before "p10". */
+  static ID_ORDER = new Intl.Collator(undefined, { numeric: true });
 
   /** Icon for each tone of an outcome. */
   static MARKS = { bad: "alert", warn: "alert", good: "check", change: "changed", neutral: "equal" };

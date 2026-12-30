@@ -96,21 +96,37 @@ FL.explain = (() => {
 
   // ---------------------------------------------------------------- answers
 
-  const sameText = (p) => clean(p.text_a) === clean(p.text_b);
+  /**
+   * Results about the answers of one prompt, kept per prompt object. Lists ask for them often, and they read every
+   * character of long answers. A refreshed run has new objects, and `inputs` catches text that changed in place.
+   */
+  const memos = new WeakMap();
+  function memo(p, key, inputs, compute) {
+    let box = memos.get(p);
+    if (!box) memos.set(p, (box = {}));
+    const known = box[key];
+    if (known && known.inputs.every((v, i) => v === inputs[i])) return known.value;
+    const value = compute();
+    box[key] = { inputs, value };
+    return value;
+  }
 
-  const overlaps = new WeakMap(); // the word diff is slow for long answers, and lists ask for it often
+  /** Let `to`, a newer copy of the prompt `from`, use the results kept for `from`. `memo` checks them against its text. */
+  function adoptMemos(from, to) {
+    if (from !== to && memos.has(from) && !memos.has(to)) memos.set(to, memos.get(from));
+  }
+
+  const sameText = (p) => memo(p, "same", [p.text_a, p.text_b], () => p.text_a === p.text_b || clean(p.text_a) === clean(p.text_b));
 
   /** Share of words that both answers have in the same order, from 0 to 1. */
   function overlap(p) {
     const [a, b] = [p.text_a ?? "", p.text_b ?? ""];
-    const known = overlaps.get(p);
-    if (known && known.a === a && known.b === b) return known.value;
-    const words = (text) => (text.match(/[\p{L}\p{N}_]+/gu) || []).length;
-    const total = words(a) + words(b);
-    const shared = total && diffText(a, b).reduce((n, [op, text]) => n + (op === "=" ? words(text) : 0), 0);
-    const value = total ? (2 * shared) / total : Number(sameText(p));
-    overlaps.set(p, { a, b, value });
-    return value;
+    return memo(p, "overlap", [a, b], () => {
+      const words = (text) => (text.match(/[\p{L}\p{N}_]+/gu) || []).length;
+      const total = words(a) + words(b);
+      const shared = total && diffText(a, b).reduce((n, [op, text]) => n + (op === "=" ? words(text) : 0), 0);
+      return total ? (2 * shared) / total : Number(sameText(p));
+    });
   }
 
   /**
@@ -134,7 +150,7 @@ FL.explain = (() => {
   function ending(p, side) {
     const reason = p[`stop_reason_${side}`];
     const tokens = p[`token_count_${side}`];
-    const phrase = repeatedPhrase(p[`text_${side}`]);
+    const phrase = memo(p, `loop_${side}`, [p[`text_${side}`]], () => repeatedPhrase(p[`text_${side}`]));
     if (phrase) return { kind: "loop", text: `got stuck repeating "${clip(phrase, 48)}"`, phrase };
     if (reason === "loop") return { kind: "loop", text: "got stuck in a loop" };
     const exact = p.lockstep_source !== "none" && tokens > 0; // results files only have estimated token counts
@@ -657,7 +673,7 @@ FL.explain = (() => {
 
   return {
     GLOSSARY, GUIDE_NOTES,
-    names, promptTitle, percent, tokenName, plainText,
+    names, promptTitle, percent, tokenName, plainText, adoptMemos,
     overlap, repeatedPhrase, ending, checkRows,
     tokenKl, promptKl, explainDivergenceLevel, promptLevel,
     change, summarizeTokenFlip, rankedTokens, agreement, lockstepContext, formatNote, mixerKind, mixerName,

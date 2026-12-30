@@ -107,7 +107,6 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .detail > .empty { flex: 1; }
 .detail-head { display: flex; align-items: flex-start; gap: var(--s2); min-height: 28px; }
 .detail-title { min-width: 0; padding: 3px 0; font-size: var(--fs-title); line-height: 22px; overflow-wrap: anywhere; }
-.detail-head .badge { flex: none; margin-top: 5px; }
 .detail-head .btn { padding: 0 var(--s2); }
 .detail-head > .btn:last-child, .stepper { margin-right: calc(-1 * var(--s2)); } /* the icon ends at the edge of the text */
 .detail-tags { margin-top: -10px; }
@@ -199,8 +198,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .trace { display: grid; gap: 6px; margin-top: var(--s1); }
 .trace-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s4); }
 .trace-title { font-size: var(--fs-small); line-height: 16px; font-weight: 500; color: var(--ink-2); cursor: help; }
-.trace-head .legend { margin-left: auto; color: var(--ink-3); }
-.trace-head .trace-title + .legend, .trace-head .legend:only-child { margin-left: 0; }
+.trace-head .legend { color: var(--ink-3); }
 /* 35px is the least that keeps the small text off the fill and the ring of the line above it. */
 .stream { padding: 18px 16px 14px; font: var(--fs-body)/36px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-panel); border: 1px solid var(--line); border-radius: var(--r-panel); }
 .stream:focus-visible { outline-offset: -2px; }
