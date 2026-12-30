@@ -233,6 +233,7 @@
   }
 
   async function unload(button) {
+    const hadFocus = button && document.activeElement === button;
     if (button) button.disabled = true;
     try {
       const { unloaded } = await api("/api/worker/unload", { method: "POST" });
@@ -246,6 +247,8 @@
       notifyError(err);
     } finally {
       if (button) button.disabled = false;
+      // A disabled button drops the focus, and the panel has a new button by now.
+      if (hadFocus && document.activeElement === document.body) (button.isConnected ? button : byId("host-panel").querySelector("button"))?.focus();
     }
   }
 
@@ -933,9 +936,24 @@
   byId("run-list").addEventListener("pointerdown", askEarly);
   byId("skip").addEventListener("click", () => byId("main").focus());
   FL.controls.popover(byId("host"), byId("host-panel"), { beforeOpen: openHostPanel });
+  // Safari does not focus a button on a click, so a dialog has nothing to give the focus back to. Remember the button for it.
+  let pressed = null;
+  document.addEventListener("pointerdown", (ev) => { pressed = ev.target.closest("a, button"); }, { capture: true });
+  document.addEventListener("keydown", () => { pressed = null; }, { capture: true });
   for (const dialog of document.querySelectorAll("dialog")) {
     let openedAt = 0;
-    dialog.addEventListener("beforetoggle", (ev) => { openedAt = ev.timeStamp; });
+    let opener = null;
+    dialog.addEventListener("beforetoggle", (ev) => {
+      openedAt = ev.timeStamp;
+      if (ev.newState === "open") opener = document.activeElement === document.body ? pressed : document.activeElement;
+    });
+    // The focus stays in the dialog while it fades out, and is lost with it.
+    dialog.addEventListener("close", () => {
+      const at = document.activeElement;
+      if (dialog.open || (at !== document.body && !dialog.contains(at))) return;
+      const canTake = opener?.isConnected && !opener.closest("dialog") && opener.checkVisibility({ visibilityProperty: true });
+      (canTake ? opener : byId("main")).focus({ preventScroll: true });
+    });
     // The second half of a double click on the button that opened it must not close it, or hit a button in it.
     dialog.addEventListener("click", (ev) => { if (ev.detail > 1 && ev.timeStamp - openedAt < 500) { ev.preventDefault(); ev.stopPropagation(); } }, { capture: true });
     dialog.addEventListener("click", (ev) => { if (ev.target === dialog) dialog.close(); });
