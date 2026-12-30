@@ -459,8 +459,8 @@ FL.Launcher = class Launcher {
       model_type: info.model_type || info.architecture, params_b: info.estimated_params_b,
     }) };
     return {
-      facts: [...models.facts(model), this.isUnchecked(ref) && "Checked when the run starts"].filter(Boolean),
-      more: [models.size(model.size_bytes), info?.num_hidden_layers && `${info.num_hidden_layers} layers`, models.params(model.params_b)].filter(Boolean),
+      facts: models.facts(model),
+      more: [this.isUnchecked(ref) && "Checked when the run starts", models.size(model.size_bytes), info?.num_hidden_layers && `${info.num_hidden_layers} layers`, models.params(model.params_b)].filter(Boolean),
     };
   }
 
@@ -742,7 +742,8 @@ FL.Launcher = class Launcher {
     return h("li", null, h("details", { class: "finding", open: isOpen },
       h("summary", null, icon(mark, tone), h("span", null, f.title), icon("chevron", "twist")),
       h("div", { class: "finding-body" },
-        h("p", { class: "finding-text" }, f.meaning || f.fix),
+        // This code has several causes, such as a config.json that cannot be read. Only the fix knows which one it is.
+        h("p", { class: "finding-text" }, (f.code === "CHECKPOINT_INVALID_FORMAT" && f.fix) || f.meaning || f.fix),
         h("details", { class: "finding-raw" }, h("summary", null, icon("chevron", "twist"), "Details"),
           h("p", { class: "finding-text is-raw" }, h("code", null, f.code), " ", FL.arrows(f.raw))))));
   }
@@ -750,8 +751,8 @@ FL.Launcher = class Launcher {
   memory(report, speed) {
     const { h, num } = FL;
     // Without both models the estimate is too low, so show it only for a run that can start or that needs too much memory.
-    const isKnown = !report.execution_plan?.estimate_partial && !report.findings.some((f) => f.code === "VRAM_ESTIMATE_UNKNOWN");
-    const isUseful = isKnown && report.execution_plan?.estimated_peak_vram_gb > 0 && (!this.isBlocked(report) || report.vram_error);
+    const isPartial = report.execution_plan?.estimate_partial || report.findings.some((f) => f.code === "VRAM_ESTIMATE_UNKNOWN");
+    const isUseful = (!isPartial || report.vram_error) && report.execution_plan?.estimated_peak_vram_gb > 0 && (!this.isBlocked(report) || report.vram_error);
     const plan = isUseful ? report.execution_plan : null;
     if (!plan && !speed) return null;
     const strategies = { dual: "Loads both models at once.", lora_hot_swap: "Loads the base once and switches the adapter.", sequential: "Loads one model at a time.", cpu: "Runs on the CPU, which is slow." };
@@ -760,7 +761,7 @@ FL.Launcher = class Launcher {
     return h("section", { class: "setup-group memory", "aria-label": "Memory" },
       h("h3", null, "Memory"),
       plan && [
-        h("div", { class: "memory-line", title: plan.note }, h("span", null, `Needs about ${num(plan.estimated_peak_vram_gb, 1)} GB`), FL.isNum(plan.free_vram_gb) && h("span", { class: "tag" }, `${num(plan.free_vram_gb, 1)} GB free`)),
+        h("div", { class: "memory-line", title: plan.note }, h("span", null, `Needs ${isPartial ? "at least" : "about"} ${num(plan.estimated_peak_vram_gb, 1)} GB`), FL.isNum(plan.free_vram_gb) && h("span", { class: "tag" }, `${num(plan.free_vram_gb, 1)} GB free`)),
         share !== null && h("div", { class: `meter ${plan.safe === false ? "is-over" : ""}`, role: "img", "aria-label": `${Math.round(share * 100)}% of the free memory` }, h("i", { style: { width: `${share * 100}%` } })),
         h("p", { class: "hint", title: [plan.host || this.localName, plan.device, plan.dtype].filter(Boolean).join(", ") }, strategies[plan.strategy]),
       ],

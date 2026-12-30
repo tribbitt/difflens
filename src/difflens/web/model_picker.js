@@ -76,7 +76,7 @@ FL.models = (() => {
 
   const PROBLEMS = {
     missing: "No folder at this path", file: "This is a file. Choose its folder", not_a_model: "No model in this folder",
-    no_weights: "No weights in this folder", partial: "Some weight files are missing",
+    bad_config: "The config file can’t be read", no_weights: "No weights in this folder", partial: "Some weight files are missing",
   };
   /** What stops a model from loading, or null. A cached model with missing files downloads them. */
   const problem = (model) => (model?.kind === "hf_hub" ? null : PROBLEMS[model?.state] || null);

@@ -94,7 +94,7 @@ def _inspect_weights(folder: Path) -> dict[str, Any]:
 
 
 def _inspect_folder(folder: Path) -> dict[str, Any]:
-    """Facts about one folder. `state` is "ready", "partial", "no_weights", "not_a_model", "file", "missing" or "unknown"."""
+    """Facts about one folder. `state` is "ready", "partial", "no_weights", "bad_config", "not_a_model", "file", "missing" or "unknown"."""
     facts = dict(_NO_FACTS)
     try:
         if not folder.exists():
@@ -112,8 +112,10 @@ def _inspect_folder(folder: Path) -> dict[str, Any]:
         return facts
     except ValueError:
         return {**facts, "state": "missing"}
+    config = _read_json(folder / ("adapter_config.json" if is_lora else "config.json"))
+    if config is None:
+        return {**facts, "state": "bad_config", "is_lora": is_lora}
     if is_lora:
-        config = _read_json(folder / "adapter_config.json") or {}
         base = config.get("base_model_name_or_path")
         rank = config.get("r")
         facts.update(
@@ -121,7 +123,6 @@ def _inspect_folder(folder: Path) -> dict[str, Any]:
             rank=rank if isinstance(rank, int) else None,
         )  # fmt: skip
     else:
-        config = _read_json(folder / "config.json") or {}
         architectures = config.get("architectures")
         facts.update(
             model_type=str(config["model_type"]) if config.get("model_type") else None,
@@ -320,6 +321,10 @@ def browse_folder(host: str, path: str) -> dict[str, Any]:
     os.scandir(folder).close()  # raises if this user cannot read it
     entries = browse_remote_dir(None, path=path)
     for entry in entries:
+        # A half-written config.json is still the sign of a model, and the page then says what is wrong with it.
+        config = Path(entry["path"]) / "config.json"
+        if not entry["is_checkpoint"] and config.is_file() and _read_json(config) is None:
+            entry["is_checkpoint"] = True
         if entry["is_checkpoint"]:
             entry.update(_inspect_folder(Path(entry["path"])))
     return {"host": host, "path": path, "exists": True, "entries": entries, "folder": _inspect_folder(folder)}

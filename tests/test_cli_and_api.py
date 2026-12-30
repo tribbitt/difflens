@@ -1661,6 +1661,14 @@ def test_browse_tells_an_empty_folder_from_a_missing_one(
     assert not entries["empty"]["is_checkpoint"]
     assert browse(tmp_path / "runs" / "ckpt")["folder"]["state"] == "ready"
     assert browse(tmp_path / "runs" / "empty")["exists"] is True
+
+    _write_fake_checkpoint(tmp_path / "broken" / "half-written")
+    (tmp_path / "broken" / "half-written" / "config.json").write_text('{"model_type": ', encoding="utf-8")
+    (tmp_path / "broken" / "app").mkdir()
+    (tmp_path / "broken" / "app" / "config.json").write_text('{"port": 80}', encoding="utf-8")
+    entries = {e["name"]: e for e in browse(tmp_path / "broken")["entries"]}
+    assert (entries["half-written"]["is_checkpoint"], entries["half-written"]["state"]) == (True, "bad_config")
+    assert not entries["app"]["is_checkpoint"]
     missing = browse(tmp_path / "nope" / "deeper")
     assert (missing["exists"], missing["nearest"]) == (False, str(tmp_path))
     assert browse(tmp_path / ("x" * 500) / "deeper")["nearest"] == str(tmp_path)

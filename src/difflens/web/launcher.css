@@ -168,7 +168,7 @@
 .file-table .is-changed td { font-weight: 600; color: var(--ink); }
 .file-fields { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--s2) var(--s3); font-size: var(--fs-small); line-height: 16px; color: var(--ink-2); }
 .setup-foot { display: grid; gap: var(--s2); padding: var(--s3) var(--s4) var(--s4); border-top: 1px solid var(--line); }
-.setup-foot .btn[aria-disabled="true"]:focus-visible { outline-color: var(--focus-soft); }
+.setup-foot .btn[aria-disabled="true"]:focus-visible { outline-color: var(--ink-3); } /* less than the ring of a button that works, and still 3:1 */
 .setup-foot .btn[aria-disabled="true"] { cursor: not-allowed; background: var(--bg-active); color: var(--ink-3); box-shadow: none; }
 .launch-note { font-size: var(--fs-small); line-height: 16px; color: var(--ink-2); overflow-wrap: anywhere; }
 .launch-note.is-bad { color: var(--bad); }
