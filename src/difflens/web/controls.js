@@ -46,6 +46,7 @@
       if (!isOpen) return;
       place(panel, button);
       panel.style.visibility = "";
+      panel.querySelector("input")?.focus(); // a form takes the focus, and it cannot before it is visible
       onOpen?.();
       // The part does not move with its button, so close it when the button can move.
       whileOpen = new AbortController();

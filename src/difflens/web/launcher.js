@@ -415,6 +415,7 @@ FL.Launcher = class Launcher {
 
   /** Put the focus in Model A of an empty page, unless the user is somewhere else. */
   focusFirst() {
+    if (document.querySelector(":popover-open")) return; // such as the form for the session token
     const { modelA, modelB } = this.el;
     const isFree = document.activeElement === document.body || document.activeElement?.closest("#main, #new-comparison") === document.activeElement;
     if (!this.root.hidden && this.mode === "checkpoints" && !modelA.value && !modelB.value && isFree) modelA.focus();
@@ -578,6 +579,7 @@ FL.Launcher = class Launcher {
   load() {
     if (!this.packPrompts) this.loadPack();
     this.loadModels();
+    this.focusFirst();
   }
 
   renderPack(prompts) {
