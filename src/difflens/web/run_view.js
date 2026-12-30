@@ -646,7 +646,7 @@ FL.RunView = class RunView {
       steps > 0 && [
         !isFlat && h("span", { class: "legend-item", title: "The models put different tokens first" }, h("i", { class: "swatch is-flip-tick" }), "Flip"),
         h("span", { class: "legend-item" }, h("span", { class: "legend-rt" }, "Small text"), ` above: ${other}'s first choice`)]);
-    const scale = `Each bar is one token${tokens.length > 250 ? ", or the largest of a few next to each other" : ""}. The height is the KL on a square-root scale, full at KL ${insights.KL_FULL}.`;
+    const scale = `Each bar is one token. In a narrow chart, one bar can stand for a few tokens next to each other and shows the largest. The height is the KL on a square-root scale, full at KL ${insights.KL_FULL}.`;
 
     const node = h("section", { class: `block tokens-block is-from-${this.side}` },
       this.sectionHead(["Token agreement ", h("span", { class: "agreement" }, explain.agreement(p).text, mean.kl !== null && h("span", { class: "muted", title: `${mean.label}. ${mean.detail}` }, ` · KL ${kl(mean.kl)}`))], "lockstep",
