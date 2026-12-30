@@ -1559,3 +1559,74 @@ def test_project_trace_keeps_fp32_layer_logits_for_large_vocab() -> None:
     data = _project_trace_data(acc, trace, 0, 1)
     assert data.layer_logits[0].dtype == torch.float32
     assert abs(float(data.layer_logits[0][1] - data.layer_logits[0][0]) - 0.01) < 1e-5
+
+
+def test_sequential_mode_minimizes_model_reloads_and_matches_dual(
+    tiny_checkpoints: dict[str, Path | int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sequential run_diff uses 2/3 loads, and each X-ray click (either side) or rebranch uses <=1 load."""
+    from difflens.engine import loader as loader_mod
+
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
+    prompts = [PromptItem(id="p_seq_opt", prompt="hello world test", tag="guard")]
+    sampling = SamplingConfig(mode="greedy", k=1, max_new_tokens=4)
+
+    # Dual reference
+    eng_dual = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=False)
+    try:
+        dual_bundle = eng_dual.run_diff(prompts, sampling=sampling, top_n_internals=1)
+        dual_pr = dual_bundle.prompts[0]
+        dual_int_b = eng_dual.compute_internals_for_prompt(dual_pr, 1, side="b")
+        dual_int_a = eng_dual.compute_internals_for_prompt(dual_pr, 1, side="a")
+        dual_reb = eng_dual.rebranch(dual_pr, 1, int(tiny_checkpoints["alpha_id"]), max_new_tokens=3, side="b")
+    finally:
+        eng_dual.unload()
+
+    loads: list[str] = []
+    orig_load = loader_mod._load_single_model
+
+    def _spy_load(ref, **kwargs):
+        loads.append(ref.path)
+        return orig_load(ref, **kwargs)
+
+    monkeypatch.setattr(loader_mod, "_load_single_model", _spy_load)
+
+    eng_seq = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=True)
+    try:
+        # 1. top_n_internals=0: 2 loads (B, then A)
+        loads.clear()
+        b0 = eng_seq.run_diff(prompts, sampling=sampling, top_n_internals=0)
+        assert len(loads) == 2
+
+        # 2. top_n_internals=1: 3 loads (B, A, B) — or 2 if B already loaded (here A was loaded -> B, A, B = 3)
+        loads.clear()
+        seq_bundle = eng_seq.run_diff(prompts, sampling=sampling, top_n_internals=1)
+        assert len(loads) == 3
+        seq_pr = seq_bundle.prompts[0]
+        assert seq_pr.text_a == dual_pr.text_a and seq_pr.text_b == dual_pr.text_b
+        assert seq_pr.mean_kl == dual_pr.mean_kl
+
+        # 3. Lockstep-side X-ray click: <=1 load, matches dual
+        loads.clear()
+        seq_int_b = eng_seq.compute_internals_for_prompt(seq_pr, 1, side="b")
+        assert len(loads) == 1
+        assert seq_int_b.delta_logit_lens == dual_int_b.delta_logit_lens
+        assert seq_int_b.block_dla == dual_int_b.block_dla
+
+        # 4. Non-lockstep-side X-ray click (unknown tokens): <=1 load, matches dual
+        loads.clear()
+        seq_int_a = eng_seq.compute_internals_for_prompt(seq_pr, 1, side="a")
+        assert len(loads) == 1
+        assert (seq_int_a.token_a_id, seq_int_a.token_b_id) == (dual_int_a.token_a_id, dual_int_a.token_b_id)
+        assert seq_int_a.delta_logit_lens == dual_int_a.delta_logit_lens
+        assert seq_int_a.block_dla == dual_int_a.block_dla
+
+        # 5. Rebranch: <=1 load, matches dual
+        loads.clear()
+        seq_reb = eng_seq.rebranch(seq_pr, 1, int(tiny_checkpoints["alpha_id"]), max_new_tokens=3, side="b")
+        assert len(loads) == 1
+        assert seq_reb.continuation_a == dual_reb.continuation_a
+        assert seq_reb.continuation_b == dual_reb.continuation_b
+    finally:
+        eng_seq.unload()

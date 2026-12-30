@@ -121,6 +121,66 @@ class _LockstepPlan:
 
 
 @dataclass
+class _FullVocabSideInternals:
+    """One side's trace with full-vocab DLA projections, sliceable once comparison tokens are chosen."""
+
+    final_logits: torch.Tensor
+    layer_residuals: list[torch.Tensor]
+    layer_logits: list[torch.Tensor]
+    attn_dla_full: list[torch.Tensor | None]
+    mlp_dla_full: list[torch.Tensor | None]
+    dla_residual_rel_error: float
+    lens_available: bool
+    lens_unavailable_reason: str | None
+    lens_last_layer_error: float
+    component_kinds: list[str | None]
+
+    def select_tokens(self, token_a_id: int, token_b_id: int) -> _SideInternalsData:
+        def _slice(full_list: list[torch.Tensor | None]) -> list[torch.Tensor | None]:
+            out: list[torch.Tensor | None] = []
+            for vec in full_list:
+                if vec is None:
+                    out.append(None)
+                else:
+                    v = int(vec.shape[0])
+                    va = float(vec[token_a_id].item()) if 0 <= token_a_id < v else 0.0
+                    vb = float(vec[token_b_id].item()) if 0 <= token_b_id < v else 0.0
+                    out.append(
+                        torch.tensor(
+                            [va if math.isfinite(va) else 0.0, vb if math.isfinite(vb) else 0.0],
+                            dtype=torch.float32,
+                        )
+                    )
+            return out
+
+        return _SideInternalsData(
+            final_logits=self.final_logits,
+            layer_residuals=self.layer_residuals,
+            layer_logits=self.layer_logits,
+            attn_dla_logits=_slice(self.attn_dla_full),
+            mlp_dla_logits=_slice(self.mlp_dla_full),
+            dla_residual_rel_error=self.dla_residual_rel_error,
+            lens_available=self.lens_available,
+            lens_unavailable_reason=self.lens_unavailable_reason,
+            lens_last_layer_error=self.lens_last_layer_error,
+            component_kinds=list(self.component_kinds),
+        )
+
+
+@dataclass
+class _DeferredSideAPrompt:
+    """Fallback prompt where Model B generated 0 tokens and Model A generated >= 1 token (sequential mode)."""
+
+    idx: int
+    item: PromptItem
+    rendered: tuple[str, list[int], str, list[int]]
+    gen_a: _PromptSideGen
+    gen_b: _PromptSideGen
+    plan: _LockstepPlan
+    oov_a: int
+
+
+@dataclass
 class _SideACapture:
     """Model A half of one token's internals, kept until Model B is loaded (sequential mode)."""
 
@@ -455,8 +515,12 @@ def _estimate_noise_floor(
     inp = torch.tensor([short_ids], dtype=torch.long, device=device)
     try:
         with torch.no_grad():
-            o1 = model(input_ids=inp)
-            o2 = model(input_ids=inp)
+            try:
+                o1 = model(input_ids=inp, use_cache=False)
+                o2 = model(input_ids=inp, use_cache=False)
+            except TypeError:
+                o1 = model(input_ids=inp)
+                o2 = model(input_ids=inp)
             l1 = (o1.logits if hasattr(o1, "logits") else o1[0])[0].detach().float().cpu()
             l2 = (o2.logits if hasattr(o2, "logits") else o2[0])[0].detach().float().cpu()
             log_p1 = F.log_softmax(l1, dim=-1)
@@ -941,6 +1005,60 @@ def _project_trace_data(
         layer_logits=layer_logits,
         attn_dla_logits=attn_dla_logits,
         mlp_dla_logits=mlp_dla_logits,
+        dla_residual_rel_error=trace.dla_residual_rel_error,
+        lens_available=trace.lens_available,
+        lens_unavailable_reason=trace.lens_unavailable_reason,
+        lens_last_layer_error=trace.lens_last_layer_error,
+        component_kinds=list(trace.component_kinds),
+    )
+
+
+def _project_trace_full_vocab_dla(
+    accessor: ModelAccessor,
+    trace: PositionTrace,
+) -> _FullVocabSideInternals:
+    """Project layer residuals and all sublayer DLA deltas across the full vocab without knowing token IDs."""
+    num_layers = len(trace.layer_residuals)
+    layer_logits: list[torch.Tensor] = []
+    attn_dla_full: list[torch.Tensor | None] = [None] * num_layers
+    mlp_dla_full: list[torch.Tensor | None] = [None] * num_layers
+
+    if trace.lens_available and num_layers > 0:
+        if trace.last_layer_logits is not None:
+            if num_layers > 1:
+                prev_proj = project_to_vocab(accessor, torch.stack(trace.layer_residuals[:-1], dim=0))
+                layer_logits = [prev_proj[i] for i in range(num_layers - 1)]
+            layer_logits.append(trace.last_layer_logits)
+        else:
+            all_proj = project_to_vocab(accessor, torch.stack(trace.layer_residuals, dim=0))
+            layer_logits = [all_proj[i] for i in range(num_layers)]
+
+        dla_slots: list[tuple[str, int]] = []
+        dla_vecs: list[torch.Tensor] = []
+        for idx in range(num_layers):
+            attn_delta = trace.attn_deltas[idx]
+            if attn_delta is not None:
+                dla_slots.append(("attn", idx))
+                dla_vecs.append(trace.apply_frozen_final_norm(attn_delta))
+            mlp_delta = trace.mlp_deltas[idx]
+            if mlp_delta is not None:
+                dla_slots.append(("mlp", idx))
+                dla_vecs.append(trace.apply_frozen_final_norm(mlp_delta))
+
+        if dla_vecs:
+            projected = project_linear_delta_to_vocab(accessor, torch.stack(dla_vecs, dim=0))
+            for row_idx, (kind, layer_idx) in enumerate(dla_slots):
+                if kind == "attn":
+                    attn_dla_full[layer_idx] = projected[row_idx]
+                else:
+                    mlp_dla_full[layer_idx] = projected[row_idx]
+
+    return _FullVocabSideInternals(
+        final_logits=trace.final_logits,
+        layer_residuals=trace.layer_residuals,
+        layer_logits=layer_logits,
+        attn_dla_full=attn_dla_full,
+        mlp_dla_full=mlp_dla_full,
         dla_residual_rel_error=trace.dla_residual_rel_error,
         lens_available=trace.lens_available,
         lens_unavailable_reason=trace.lens_unavailable_reason,
@@ -1596,7 +1714,10 @@ class DiffEngine:
         with h.use_model(side) as model:
             safe_prefix, _ = clamp_token_ids(model, h.get_tokenizer(side), prefix)
             inp = torch.tensor([safe_prefix], dtype=torch.long, device=h.device)
-            out = model(input_ids=inp)
+            try:
+                out = model(input_ids=inp, use_cache=False)
+            except TypeError:
+                out = model(input_ids=inp)
             return (out.logits if hasattr(out, "logits") else out[0])[0, -1].detach().float().cpu()
 
     def _single_side_internals(
@@ -1610,6 +1731,39 @@ class DiffEngine:
         with h.use_model(side) as model:
             safe_prefix, oov = clamp_token_ids(model, h.get_tokenizer(side), prefix)
             return _extract_side_internals(model, safe_prefix, token_a_id, token_b_id), oov
+
+    def _single_side_full_vocab_internals(
+        self,
+        side: Literal["a", "b"],
+        prefix: list[int],
+    ) -> tuple[_FullVocabSideInternals, int]:
+        h = self.handle
+        with h.use_model(side) as model:
+            safe_prefix, oov = clamp_token_ids(model, h.get_tokenizer(side), prefix)
+            acc = ModelAccessor(model)
+            inp = torch.tensor([safe_prefix], dtype=torch.long)
+            trace = capture_position_trace(model, inp, target_pos=len(safe_prefix) - 1, accessor=acc)
+            return _project_trace_full_vocab_dla(acc, trace), oov
+
+    def _single_side_resolve_and_internals(
+        self,
+        second_side: Literal["a", "b"],
+        prefix: list[int],
+        first_side: Literal["a", "b"],
+        first_final_logits: torch.Tensor,
+    ) -> tuple[_SideInternalsData, int, int, int]:
+        h = self.handle
+        with h.use_model(second_side) as model:
+            safe_prefix, oov = clamp_token_ids(model, h.get_tokenizer(second_side), prefix)
+            acc = ModelAccessor(model)
+            inp = torch.tensor([safe_prefix], dtype=torch.long)
+            trace = capture_position_trace(model, inp, target_pos=len(safe_prefix) - 1, accessor=acc)
+            if first_side == "a":
+                tok_a, tok_b = _choose_comparison_tokens(first_final_logits, trace.final_logits)
+            else:
+                tok_a, tok_b = _choose_comparison_tokens(trace.final_logits, first_final_logits)
+            data_second = _project_trace_data(acc, trace, tok_a, tok_b)
+            return data_second, oov, tok_a, tok_b
 
     def _single_side_trace(self, side: Literal["a", "b"], prefix: list[int]) -> tuple[PositionTrace, int]:
         h = self.handle
@@ -1658,14 +1812,25 @@ class DiffEngine:
                 token_a_id, token_b_id = td.top1_id_a, td.top_k_b[1].token_id
 
         if h.strategy == "sequential":
-            # Each helper exits its scope before the other side loads (zero leaked model refs!)
-            if token_a_id is None or token_b_id is None:
-                logits_a = self._single_side_final_logits("a", prefix)
-                logits_b = self._single_side_final_logits("b", prefix)
-                token_a_id, token_b_id = _choose_comparison_tokens(logits_a, logits_b)
+            # Start with whichever side is already loaded so every X-ray click needs at most 1 reload.
+            # Each helper exits its scope before the other side loads (zero leaked model refs!).
+            first_side: Literal["a", "b"] = h._sequential_side or "a"
+            second_side: Literal["a", "b"] = "b" if first_side == "a" else "a"
 
-            data_a, oov_a = self._single_side_internals("a", prefix, token_a_id, token_b_id)
-            data_b, oov_b = self._single_side_internals("b", prefix, token_a_id, token_b_id)
+            if token_a_id is None or token_b_id is None:
+                full_first, oov_first = self._single_side_full_vocab_internals(first_side, prefix)
+                data_second, oov_second, token_a_id, token_b_id = self._single_side_resolve_and_internals(
+                    second_side, prefix, first_side, full_first.final_logits
+                )
+                data_first = full_first.select_tokens(token_a_id, token_b_id)
+            else:
+                data_first, oov_first = self._single_side_internals(first_side, prefix, token_a_id, token_b_id)
+                data_second, oov_second = self._single_side_internals(second_side, prefix, token_a_id, token_b_id)
+
+            if first_side == "a":
+                data_a, oov_a, data_b, oov_b = data_first, oov_first, data_second, oov_second
+            else:
+                data_a, oov_a, data_b, oov_b = data_second, oov_second, data_first, oov_first
         else:
             # dual or lora_hot_swap: capture traces directly
             trace_a, oov_a = self._single_side_trace("a", prefix)
@@ -1698,84 +1863,79 @@ class DiffEngine:
     # never co-resident in local variables across phase boundaries)
     # ------------------------------------------------------------------
 
-    def _seq_phase_a_generate(
-        self,
-        rendered_list: list[tuple[str, list[int], str, list[int]]],
-        sample_noise_ids: list[int],
-        sampling: SamplingConfig,
-        prompt_errors: dict[int, str],
-    ) -> tuple[float, list[_PromptSideGen | None]]:
-        h = self.handle
-        gens_a: list[_PromptSideGen | None] = []
-        with h.use_model("a") as model_a:
-            noise_floor_kl = _estimate_noise_floor(model_a, sample_noise_ids, h.device)
-            for idx, (_, ids_a, _, _) in enumerate(rendered_list):
-                gens_a.append(None)
-                if idx in prompt_errors:
-                    continue
-                with self._isolate_prompt_errors(idx, prompt_errors):
-                    gens_a[idx] = _generate_for_prompt(model_a, h.tokenizer_a, ids_a, sampling, h.device)
-        return noise_floor_kl, gens_a
-
     def _seq_phase_b_generate_and_score(
         self,
         rendered_list: list[tuple[str, list[int], str, list[int]]],
-        gens_a: list[_PromptSideGen | None],
         sampling: SamplingConfig,
         logits_b_store: _SequentialLogitsStore,
         prompt_errors: dict[int, str],
-    ) -> tuple[list[_PromptSideGen | None], list[_LockstepPlan]]:
+    ) -> tuple[list[_PromptSideGen | None], list[int]]:
         h = self.handle
         gens_b: list[_PromptSideGen | None] = []
-        plans: list[_LockstepPlan] = []
+        oovs_b: list[int] = []
         with h.use_model("b") as model_b:
-            for idx, (_, ids_a, _, ids_b) in enumerate(rendered_list):
+            for idx, (_, _, _, ids_b) in enumerate(rendered_list):
                 gens_b.append(None)
-                plans.append(_LockstepPlan("none", [], []))
+                oovs_b.append(0)
                 # Every prompt gets an entry in the store, because entries are found by position
                 logits_b = torch.empty((0, 0), dtype=torch.float32)
-                gen_a = gens_a[idx]
-                if gen_a is not None:
+                if idx not in prompt_errors:
                     with self._isolate_prompt_errors(idx, prompt_errors):
                         gen_b = _generate_for_prompt(model_b, h.tokenizer_b, ids_b, sampling, h.device)
-                        plan = _plan_lockstep(ids_a, ids_b, gen_a, gen_b)
-                        logits_b, plan.oov_b = self._score_completion(
-                            model_b, "b", plan.prompt_ids, plan.completion_ids
-                        )
-                        gens_b[idx], plans[idx] = gen_b, plan
+                        if gen_b.primary.token_ids:
+                            logits_b, oovs_b[idx] = self._score_completion(
+                                model_b, "b", ids_b, gen_b.primary.token_ids
+                            )
+                        gens_b[idx] = gen_b
                 logits_b_store.append(logits_b)
-        return gens_b, plans
+        return gens_b, oovs_b
 
-    def _seq_phase_a_score_and_internals(
+    def _seq_phase_a_generate_score_and_internals(
         self,
         prompts: list[PromptItem],
         rendered_list: list[tuple[str, list[int], str, list[int]]],
-        gens_a: list[_PromptSideGen | None],
+        sample_noise_ids: list[int],
         gens_b: list[_PromptSideGen | None],
-        plans: list[_LockstepPlan],
+        oovs_b: list[int],
         logits_b_store: _SequentialLogitsStore,
+        deferred_a_logits_store: _SequentialLogitsStore,
         sampling: SamplingConfig,
         thresholds: ThresholdConfig,
-        noise_floor_kl: float,
         top_n_internals: int,
         t_start: float,
         on_progress: ProgressCallback | None,
         prompt_errors: dict[int, str],
-    ) -> tuple[list[PromptDiffResult], list[_SideACapture]]:
+    ) -> tuple[float, list[PromptDiffResult], list[_SideACapture], list[_DeferredSideAPrompt]]:
         h = self.handle
         total = len(prompts)
         prompt_results: list[PromptDiffResult] = []
         side_a_cache: list[_SideACapture] = []
+        deferred_a: list[_DeferredSideAPrompt] = []
 
         with h.use_model("a") as model_a:
+            noise_floor_kl = _estimate_noise_floor(model_a, sample_noise_ids, h.device)
             for idx, item in enumerate(prompts):
                 ra, ids_a, rb, ids_b = rendered_list[idx]
-                plan = plans[idx]
                 logits_b, nf_mask_b = logits_b_store.pop(idx)
                 pr: PromptDiffResult | None = None
-                gen_a, gen_b = gens_a[idx], gens_b[idx]
-                if gen_a is not None and gen_b is not None:
+                gen_b = gens_b[idx]
+                if gen_b is not None and idx not in prompt_errors:
                     with self._isolate_prompt_errors(idx, prompt_errors):
+                        gen_a = _generate_for_prompt(model_a, h.tokenizer_a, ids_a, sampling, h.device)
+                        plan = _plan_lockstep(ids_a, ids_b, gen_a, gen_b)
+                        if plan.source == "a":
+                            # Rare fallback: Model B produced 0 tokens while A produced >= 1.
+                            # Score A now and finish scoring B in Pass 3.
+                            logits_a, oov_a = self._score_completion(
+                                model_a, "a", plan.prompt_ids, plan.completion_ids
+                            )
+                            deferred_a_logits_store.append(logits_a)
+                            deferred_a.append(
+                                _DeferredSideAPrompt(idx, item, rendered_list[idx], gen_a, gen_b, plan, oov_a)
+                            )
+                            del logits_a, logits_b, nf_mask_b
+                            continue
+                        plan.oov_b = oovs_b[idx]
                         logits_a, oov_a = self._score_completion(
                             model_a, "a", plan.prompt_ids, plan.completion_ids
                         )
@@ -1805,37 +1965,86 @@ class DiffEngine:
                 prompt_results.append(pr)
                 self._emit_prompt_done(on_progress, pr, idx, total, t_start)
 
-            prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
-            candidates = _select_top_n_candidates(prompt_results, top_n_internals)
-            if candidates:
-                self._emit_progress(
-                    on_progress,
-                    RunProgress(
-                        stage="internals",
-                        message=f"Capturing X-ray internals (Model A) for {len(candidates)} token(s)...",
-                        completed_prompts=total,
-                        total_prompts=total,
-                    ),
-                )
-                acc_a = ModelAccessor(model_a)
-                for pr, tok_pos, side in candidates:
-                    ref_key = f"{pr.prompt_id}.{side}.t{tok_pos}"
-                    try:
-                        prefix = self._build_prefix_for_internals(pr, tok_pos, side)
-                        td = pr.lockstep_tokens[tok_pos]
-                        tok_a_id = td.top1_id_a
-                        tok_b_id = (
-                            td.top1_id_b
-                            if td.top1_id_b != td.top1_id_a
-                            else (td.top_k_b[1].token_id if len(td.top_k_b) >= 2 else td.top1_id_b)
-                        )
-                        safe_prefix, oov_a = clamp_token_ids(model_a, h.tokenizer_a, prefix)
-                        data_a = _extract_side_internals(model_a, safe_prefix, tok_a_id, tok_b_id, accessor=acc_a)
-                        side_a_cache.append(_SideACapture(pr, tok_pos, side, tok_a_id, tok_b_id, data_a, oov_a))
-                    except Exception as exc:
-                        pr.internals_errors[ref_key] = f"Internals capture failed on side A: {_describe_error(exc)}"
+            if not deferred_a:
+                prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
+                candidates = _select_top_n_candidates(prompt_results, top_n_internals)
+                if candidates:
+                    self._emit_progress(
+                        on_progress,
+                        RunProgress(
+                            stage="internals",
+                            message=f"Capturing X-ray internals (Model A) for {len(candidates)} token(s)...",
+                            completed_prompts=total,
+                            total_prompts=total,
+                        ),
+                    )
+                    acc_a = ModelAccessor(model_a)
+                    for pr, tok_pos, side in candidates:
+                        ref_key = f"{pr.prompt_id}.{side}.t{tok_pos}"
+                        try:
+                            prefix = self._build_prefix_for_internals(pr, tok_pos, side)
+                            td = pr.lockstep_tokens[tok_pos]
+                            tok_a_id = td.top1_id_a
+                            tok_b_id = (
+                                td.top1_id_b
+                                if td.top1_id_b != td.top1_id_a
+                                else (td.top_k_b[1].token_id if len(td.top_k_b) >= 2 else td.top1_id_b)
+                            )
+                            safe_prefix, oov_a = clamp_token_ids(model_a, h.tokenizer_a, prefix)
+                            data_a = _extract_side_internals(model_a, safe_prefix, tok_a_id, tok_b_id, accessor=acc_a)
+                            side_a_cache.append(_SideACapture(pr, tok_pos, side, tok_a_id, tok_b_id, data_a, oov_a))
+                        except Exception as exc:
+                            pr.internals_errors[ref_key] = f"Internals capture failed on side A: {_describe_error(exc)}"
 
-        return prompt_results, side_a_cache
+        return noise_floor_kl, prompt_results, side_a_cache, deferred_a
+
+    def _seq_phase_b_deferred_and_internals(
+        self,
+        deferred_a: list[_DeferredSideAPrompt],
+        deferred_a_logits_store: _SequentialLogitsStore,
+        prompt_results: list[PromptDiffResult],
+        sampling: SamplingConfig,
+        thresholds: ThresholdConfig,
+        noise_floor_kl: float,
+        total: int,
+        t_start: float,
+        on_progress: ProgressCallback | None,
+        prompt_errors: dict[int, str],
+    ) -> None:
+        h = self.handle
+        with h.use_model("b") as model_b:
+            for d_idx, entry in enumerate(deferred_a):
+                logits_a, _ = deferred_a_logits_store.pop(d_idx)
+                ra, ids_a, rb, ids_b = entry.rendered
+                pr: PromptDiffResult | None = None
+                with self._isolate_prompt_errors(entry.idx, prompt_errors):
+                    logits_b, oov_b = self._score_completion(
+                        model_b, "b", entry.plan.prompt_ids, entry.plan.completion_ids
+                    )
+                    pr = self._build_prompt_result(
+                        item=entry.item,
+                        rendered_a=ra,
+                        rendered_b=rb,
+                        prompt_ids_a=ids_a,
+                        prompt_ids_b=ids_b,
+                        gen_a=entry.gen_a,
+                        gen_b=entry.gen_b,
+                        logits_a=logits_a,
+                        logits_b=logits_b,
+                        lockstep_source=entry.plan.source,
+                        lockstep_ids=entry.plan.completion_ids,
+                        sampling=sampling,
+                        thresholds=thresholds,
+                        noise_floor_kl=noise_floor_kl,
+                        oov_input_tokens_a=entry.oov_a,
+                        oov_input_tokens_b=oov_b,
+                    )
+                    del logits_b
+                del logits_a
+                if pr is None:
+                    pr = _failed_prompt_result(entry.item, prompt_errors[entry.idx])
+                prompt_results.append(pr)
+                self._emit_prompt_done(on_progress, pr, entry.idx, total, t_start)
 
     def _seq_phase_b_internals(
         self,
@@ -2033,69 +2242,86 @@ class DiffEngine:
 
         if h.strategy == "sequential":
             logits_b_store = _SequentialLogitsStore()
+            deferred_a_logits_store = _SequentialLogitsStore()
             try:
-                # Phase A1: load A once -> noise floor + free-run generation for all prompts
+                # Phase 1 (Model B): generate B and immediately score B's completion logits (saves a full reload!)
                 self._emit_progress(
                     on_progress,
                     RunProgress(
                         stage="running",
-                        message="Sequential pass 1/3: generating with Model A...",
+                        message="Sequential pass 1/2: generating & lockstep scoring Model B...",
                         completed_prompts=0,
                         total_prompts=total,
                         vram_used_gb=vram_used,
                         vram_total_gb=vram_total,
                     ),
                 )
-                noise_floor_kl, gens_a = self._seq_phase_a_generate(
-                    rendered_list, sample_noise_ids, sampling, prompt_errors
+                gens_b, oovs_b = self._seq_phase_b_generate_and_score(
+                    rendered_list, sampling, logits_b_store, prompt_errors
                 )
 
-                # Phase B1: unload A (weakref now dead!), load B -> generation + compact logits B
+                # Phase 2 (Model A): unload B (weakref now dead!), load A -> noise floor + generate A + score A + A internals
                 self._emit_progress(
                     on_progress,
                     RunProgress(
                         stage="running",
-                        message="Sequential pass 2/3: generating & lockstep scoring Model B...",
+                        message="Sequential pass 2/2: generating & lockstep scoring Model A...",
                         completed_prompts=0,
                         total_prompts=total,
                         vram_used_gb=vram_used,
                         vram_total_gb=vram_total,
                     ),
                 )
-                gens_b, plans = self._seq_phase_b_generate_and_score(
-                    rendered_list, gens_a, sampling, logits_b_store, prompt_errors
-                )
-
-                # Phase A2: unload B, load A -> lockstep logits A + build PromptDiffResults + A internals
-                self._emit_progress(
-                    on_progress,
-                    RunProgress(
-                        stage="running",
-                        message="Sequential pass 3/3: lockstep scoring Model A...",
-                        completed_prompts=0,
-                        total_prompts=total,
-                        vram_used_gb=vram_used,
-                        vram_total_gb=vram_total,
-                    ),
-                )
-                prompt_results, side_a_cache = self._seq_phase_a_score_and_internals(
+                noise_floor_kl, prompt_results, side_a_cache, deferred_a = self._seq_phase_a_generate_score_and_internals(
                     prompts=prompts,
                     rendered_list=rendered_list,
-                    gens_a=gens_a,
+                    sample_noise_ids=sample_noise_ids,
                     gens_b=gens_b,
-                    plans=plans,
+                    oovs_b=oovs_b,
                     logits_b_store=logits_b_store,
+                    deferred_a_logits_store=deferred_a_logits_store,
                     sampling=sampling,
                     thresholds=thresholds,
-                    noise_floor_kl=noise_floor_kl,
                     top_n_internals=top_n_internals,
                     t_start=t_start,
                     on_progress=on_progress,
                     prompt_errors=prompt_errors,
                 )
 
-                # Phase B2: unload A, load B -> finish top-N internals
-                if side_a_cache:
+                # Phase 3 (Model B): finish any empty-B fallback prompts and/or top-N internals
+                if deferred_a:
+                    self._seq_phase_b_deferred_and_internals(
+                        deferred_a=deferred_a,
+                        deferred_a_logits_store=deferred_a_logits_store,
+                        prompt_results=prompt_results,
+                        sampling=sampling,
+                        thresholds=thresholds,
+                        noise_floor_kl=noise_floor_kl,
+                        total=total,
+                        t_start=t_start,
+                        on_progress=on_progress,
+                        prompt_errors=prompt_errors,
+                    )
+                    prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
+                    candidates = _select_top_n_candidates(prompt_results, top_n_internals)
+                    if candidates:
+                        self._emit_progress(
+                            on_progress,
+                            RunProgress(
+                                stage="internals",
+                                message=f"Precomputing X-ray internals for top {len(candidates)} diverged token(s)...",
+                                completed_prompts=total,
+                                total_prompts=total,
+                            ),
+                        )
+                        for pr, tok_pos, side in candidates:
+                            ref_key = f"{pr.prompt_id}.{side}.t{tok_pos}"
+                            try:
+                                internals = self._compute_internals(pr, tok_pos, side)
+                                pr.internals[internals.token_ref] = internals
+                            except Exception as exc:
+                                pr.internals_errors[ref_key] = f"Internals capture failed: {_describe_error(exc)}"
+                elif side_a_cache:
                     self._emit_progress(
                         on_progress,
                         RunProgress(
@@ -2108,6 +2334,7 @@ class DiffEngine:
                     self._seq_phase_b_internals(side_a_cache)
             finally:
                 logits_b_store.close()
+                deferred_a_logits_store.close()
             # Each pass read the weights from disk again, so make sure that all passes used the same ones
             self._check_fingerprints(self._loaded_fingerprints["a"], self._loaded_fingerprints["b"])
 
@@ -2280,8 +2507,12 @@ class DiffEngine:
         prefix = self._prompt_ids_for_side(prompt_result, side) + comp_ids[:token_pos] + [forced_id]
         greedy_cfg = SamplingConfig(mode="greedy", k=1, max_new_tokens=int(max_new_tokens))
 
-        out_a, oov_a = self._rebranch_side("a", prefix, forced_id, greedy_cfg)
-        out_b, oov_b = self._rebranch_side("b", prefix, forced_id, greedy_cfg)
+        if h.strategy == "sequential" and h._sequential_side == "b":
+            out_b, oov_b = self._rebranch_side("b", prefix, forced_id, greedy_cfg)
+            out_a, oov_a = self._rebranch_side("a", prefix, forced_id, greedy_cfg)
+        else:
+            out_a, oov_a = self._rebranch_side("a", prefix, forced_id, greedy_cfg)
+            out_b, oov_b = self._rebranch_side("b", prefix, forced_id, greedy_cfg)
 
         forced_text = _decode_single_token(h.get_tokenizer(side), forced_id)
         return RebranchResult(
