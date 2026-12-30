@@ -142,8 +142,8 @@ The second one saves it as `SKILL.md`. Most commands take `--json`, and their ou
 - **Regressed**: Model A passed the checks of a prompt, and Model B failed them.
 - **Disagreement**: both models read the same text, and put a different token first as the next one. The table in the terminal
   counts only the clear ones, as "Flips".
-- **KL**: how far apart the odds of the two models are for the next token. 0 is the same, and DiffLens treats 0.001 or less as no
-  difference. It can be high when both still choose the same token, if one of them is much less sure.
+- **KL**: how far apart the odds of the two models are for the next token. 0 is the same, and DiffLens calls 0.001 or less near zero,
+  because noise alone can cause it. It can be high when both still choose the same token, if one of them is much less sure.
 - **Split layer**: for one token, the first layer from which the two models lean apart and stay apart until the last layer. A gap
   that opens earlier and closes again does not count.
 - **Score**: only sets the order of the prompts. It has no meaning of its own.
