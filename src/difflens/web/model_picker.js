@@ -278,8 +278,7 @@ FL.ModelPicker = class ModelPicker {
     input.placeholder = this.ref ? FL.models.shortName(this.ref) : this.placeholder;
     input.setAttribute("aria-expanded", "true");
     el.classList.add("is-open");
-    panel.classList.remove("is-leaving");
-    panel.hidden = false;
+    if (panel.classList.contains("is-leaving")) FL.comeBack(panel); else panel.hidden = false;
     this.draw();
     this.source.reload();
     this.whileOpen = new AbortController();
@@ -302,7 +301,11 @@ FL.ModelPicker = class ModelPicker {
     this.turn = null; // drop late answers
     clearTimeout(this.timer);
     // It is closed at once. Only the panel stays for its way out.
-    FL.leave(this.panel).then(() => { if (!this.isOpen) this.panel.hidden = true; });
+    FL.leave(this.panel).then((isOut) => {
+      if (!isOut) return; // it is open again
+      this.panel.hidden = true;
+      this.panel.classList.remove("is-leaving");
+    });
     this.el.classList.remove("is-open");
     this.input.setAttribute("aria-expanded", "false");
     this.input.removeAttribute("aria-activedescendant");

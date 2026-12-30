@@ -432,9 +432,9 @@ FL.Launcher = class Launcher {
     const nameIn = (ref, other) => (shortName(ref) === shortName(other) && ref !== other ? `${FL.models.ownPlace(FL.models.place(ref), [FL.models.place(other)])}/${shortName(ref).split("/").pop()}` : shortName(ref));
     const side = (letter) => h("span", { class: `side is-${letter}`, "aria-hidden": "true" }, letter.toUpperCase());
     el.pairs.hidden = pairs.size === 0;
-    FL.fill(el.pairs, h("span", { class: "hint" }, "Recent"), [...pairs.values()].slice(0, FL.Launcher.MAX_PAIRS).map(([a, b]) =>
+    FL.fill(el.pairs, h("span", { class: "hint" }, "Recent"), h("div", { class: "pair-list" }, [...pairs.values()].slice(0, FL.Launcher.MAX_PAIRS).map(([a, b]) =>
       h("button", { type: "button", class: "pick pair-pick", title: `${FL.modelName(a)} → ${FL.modelName(b)}`, onclick: () => pick(a, b) },
-        side("a"), h("span", { class: "truncate" }, nameIn(a, b)), side("b"), h("span", { class: "truncate" }, nameIn(b, a)))));
+        side("a"), h("span", { class: "truncate" }, nameIn(a, b)), side("b"), h("span", { class: "truncate" }, nameIn(b, a))))));
   }
 
   /** True for a Hugging Face model whose files are not all here, so the setup check could not read them. */
