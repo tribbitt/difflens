@@ -14,7 +14,7 @@ FL.explain = (() => {
 
   // ---------------------------------------------------------------- limits
 
-  /** KL at or below this is treated as no difference. The engine uses the same lower limit. */
+  /** KL at or below this counts as near zero. The engine uses the same lower limit. */
   const KL_FLOOR = 0.001;
   const KL_TINY = 0.1;
   const KL_STRONG = 1;
@@ -768,22 +768,14 @@ FL.explain = (() => {
 
   /** Text of the "?" cards. `technical` is the name that experts and the CLI use. */
   const GLOSSARY = {
-    token: { title: "Token", text: "The unit a model reads and writes: a word, a piece of a word, or a symbol.", technical: "Token" },
     lockstep: { title: "Token agreement", text: "Both models read B's answer (A's when B wrote none), one token at a time. The count is how often they put the same token first. Where they did not, that is a disagreement, and the other model's first choice shows in small type above the token. The color and KL show how far apart their odds are. 0 is the same. In the chips, \"x → y\" is A's first choice, then B's. A chip with percentages has one first choice for both, with A's odds, then B's.", technical: "Teacher forcing, mean KL(A‖B)" },
     answers: { title: "Answers", text: "What each model wrote on its own. One early difference can lead to a very different answer, so small changes can look large here.", technical: "Free-run generation" },
-    kl: { title: "Difference level", text: "How different the two models' odds for the next token are. 0 is the same. It can be high when both still choose the same token, if one is much less sure.", technical: "KL divergence, KL(A‖B)" },
-    floor: { title: "Practically identical", text: "DiffLens treats a KL of 0.001 or less as no difference.", technical: "Noise floor" },
-    disagreement: { title: "Disagreement", text: "The models put different tokens first. In the text, the other model's first choice shows in small type above the token.", technical: "Rank-1 flip" },
     xray: { title: "X-ray", text: "What happens inside both models at one token. It shows where a difference is visible. It does not prove what caused it.", technical: "Internals, observational evidence" },
     layers: { title: "Layer by layer", text: "What each model would choose between the two tokens if it stopped after each layer. Early layers are a rough guide, because the model is not finished there. The split is the first layer from which A favors its own token and B favors its own, up to the last layer. Gaps of less than 0.25 logit count as a tie. There is no split when the models have different numbers of layers, agree at the last layer, or end close to a tie.", technical: "Logit lens, delta logit lens, split layer (inflection_layer)" },
-    blocks: { title: "Strongest layers", text: "Each layer has a part that moves information between tokens (attention or a state-space block), and usually an MLP that works on one token. This shows how much each one pushed.", technical: "Direct logit attribution (DLA)" },
-    state: { title: "Internal state", text: "The running notes that each layer reads and adds to. Far apart means that the models work differently at that point.", technical: "Residual stream" },
-    logit: { title: "Logit", text: "The raw score behind a probability. +1 makes a token about 2.7 times as likely compared with the other token.", technical: "Logit" },
+    blocks: { title: "Layer differences", text: "Each layer has a part that moves information between tokens (attention or a state-space block), and usually an MLP that works on one token. Each bar is how much more that part pushes B toward a token than the same part pushes A, in logits. It shows where the models differ, not what one model does.", technical: "Direct logit attribution (DLA), B minus A" },
     keep: { title: "Must keep working", text: "Things that must still pass after your change. A regression here is the most serious result.", technical: "tag: guard" },
     improve: { title: "Should improve", text: "Things that your change is meant to make better.", technical: "tag: target" },
     setup: { title: "Setup", text: "DiffLens reads the model files before it loads them, to find problems that would make the comparison fail or mislead.", technical: "Preflight" },
-    chat_format: { title: "Chat format", text: "Tags that a chat model wraps around your prompt. A model that was not trained on them can answer very differently.", technical: "Chat template" },
-    stop_token: { title: "Stop token", text: "The special token a model writes when it is done.", technical: "EOS token" },
     adapter: { title: "Adapter", text: "A small set of changes on top of a base model.", technical: "LoRA" },
   };
 
