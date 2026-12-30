@@ -14,7 +14,7 @@
  *   onEditRun(runId)     set up a new comparison from this run
  *   onSelect(promptId, ref)     the selected prompt or X-ray token changed
  *   onExport()           save the report. Only the command palette uses it, because the page has a button
- *   openRun(runId)       not used here
+ *   unload(button)       free the GPU memory that DiffLens holds, and show the new free memory
  */
 FL.RunView = class RunView {
   constructor(container, run, host = {}) {
@@ -219,22 +219,11 @@ FL.RunView = class RunView {
     const isSequential = (run.metadata?.strategy || run.preflight?.execution_plan?.strategy) === "sequential";
     const actions = [...new Map(remedies.map(explain.remedyAction).filter((a) => a && !(isSequential && Object.keys(a.settings).join() === "sequential"))
       .map((a) => [a.text, a])).values()];
-    const canUnload = remedies.some((r) => r.flag === "POST /api/worker/unload");
+    const canUnload = this.host.unload && remedies.some((r) => r.flag === "POST /api/worker/unload");
     return h("div", { class: "fixes" },
       actions.map((a, i) => h("button", { type: "button", class: `btn ${i ? "" : "btn-primary"}`, onclick: () => this.host.onEditRun(run.run_id, "same", a.settings) }, a.text)),
-      canUnload && h("button", { type: "button", class: "btn", title: "Free the GPU memory that DiffLens holds", onclick: (ev) => this.unload(ev.currentTarget) }, "Unload models"),
+      canUnload && h("button", { type: "button", class: "btn", title: "Free the GPU memory that DiffLens holds", onclick: (ev) => this.host.unload(ev.currentTarget) }, "Unload models"),
       h("button", { type: "button", class: `btn ${actions.length ? "" : "btn-primary"}`, onclick: () => this.host.onEditRun(run.run_id, "same") }, "Change models"));
-  }
-
-  async unload(button) {
-    button.disabled = true;
-    try {
-      const { unloaded } = await this.host.api("/api/worker/unload", { method: "POST" });
-      this.notify(unloaded ? "The models are unloaded" : "No models are loaded", unloaded ? "good" : undefined);
-    } catch (err) {
-      this.notify(err.message, "bad");
-    }
-    button.disabled = false;
   }
 
   /** The run in a few counts, such as "2 regressed, 3 changed, Strong difference". A click on a count filters the prompts. */
@@ -427,7 +416,9 @@ FL.RunView = class RunView {
     if (focused?.isConnected) focused.focus({ preventScroll: true });
     // The count in the bar over the prompt follows the filter and the order.
     const nav = this.els.detail.querySelector(".prompt-nav");
-    if (nav && this.prompt) nav.replaceWith(this.promptNav(this.prompt) || "");
+    const next = this.prompt && this.promptNav(this.prompt);
+    if (nav) nav.replaceWith(next || "");
+    else if (next) this.els.detail.prepend(next);
   }
 
   /** A row from the cache if its prompt shows the same, else a new one. */
@@ -913,7 +904,7 @@ FL.RunView = class RunView {
       const form = ev.currentTarget;
       const data = Object.fromEntries(new FormData(form));
       const button = form.querySelector("[type=submit]");
-      const { run } = this;
+      const { run_id: runId } = this.run;
       button.disabled = true;
       try {
         if (isPin) {
@@ -922,13 +913,12 @@ FL.RunView = class RunView {
         } else if (this.editing) {
           const { id } = this.editing;
           const saved = await this.call(`/annotations/${encodeURIComponent(id)}`, { method: "PUT", body: { label: data.label, note: data.note.trim() } });
-          run.annotations = (run.annotations || []).map((a) => (a.id === id ? saved : a));
-          this.host.onRunChange?.(run);
+          this.changeNotes(runId, (list) => list.map((a) => (a.id === id ? saved : a)));
         } else {
           const saved = await this.call("/annotations", { method: "POST", body: { prompt_id: p.prompt_id, label: data.label, note: data.note.trim() } });
-          (run.annotations ||= []).push(saved);
-          this.host.onRunChange?.(run);
+          this.changeNotes(runId, (list) => [...list, saved]);
         }
+        if (this.run?.run_id !== runId) return;
         this.editing = null;
         this.state.form = null;
         this.renderDetail();
@@ -990,19 +980,29 @@ FL.RunView = class RunView {
         h("button", { type: "button", class: "link note-undo", onclick: () => this.restoreNote() }, "Undo")));
   }
 
+  /**
+   * Change the notes of the run `runId` after a request, on the copy that is on screen now. A live run gets a new
+   * copy for each progress event, so the copy from before the request can be old. Returns false if another run opened.
+   */
+  changeNotes(runId, change) {
+    const { run } = this;
+    if (run?.run_id !== runId) return false;
+    run.annotations = change(run.annotations || []);
+    this.host.onRunChange?.(run);
+    return true;
+  }
+
   /** Remove a note at once. The list keeps a line with Undo until another prompt opens. */
   async removeNote(note) {
-    const { run } = this;
+    const { run_id: runId } = this.run;
     try {
       await this.call(`/annotations/${encodeURIComponent(note.id)}`, { method: "DELETE" });
     } catch (err) {
       // A 404 means that it is gone already. The API of the app does not give the status yet, so read the text too.
       if (err.status !== 404 && !/not found/i.test(err.message)) { this.notify(err.message, "bad"); return; }
     }
-    run.annotations = (run.annotations || []).filter((a) => a.id !== note.id);
+    if (!this.changeNotes(runId, (list) => list.filter((a) => a.id !== note.id))) return;
     this.removedNote = note;
-    this.host.onRunChange?.(run);
-    if (this.run !== run) return;
     this.renderDetail();
     this.els.detail.querySelector(".note-undo")?.focus({ preventScroll: true });
   }
@@ -1010,14 +1010,12 @@ FL.RunView = class RunView {
   /** Undo: add the removed note again, with its label, text and author. It gets a new ID. */
   async restoreNote() {
     const note = this.removedNote;
-    const { run } = this;
     if (!note) return;
+    const { run_id: runId } = this.run;
     try {
       const saved = await this.call("/annotations", { method: "POST", body: { prompt_id: note.prompt_id, label: note.label, note: note.note, author: note.author } });
-      (run.annotations ||= []).push(saved);
+      if (!this.changeNotes(runId, (list) => [...list, saved])) return;
       this.removedNote = null;
-      this.host.onRunChange?.(run);
-      if (this.run !== run) return;
       this.renderDetail();
       this.els.detail.querySelector(`[data-note-edit="${CSS.escape(saved.id)}"]`)?.focus({ preventScroll: true });
     } catch (err) {
@@ -1297,13 +1295,8 @@ FL.RunView = class RunView {
    */
   static fadeIn(el, view = null) {
     if (view?.isSettling) return;
-    // Read once: reading a style after the content changed would make the browser work it all out at once.
-    if (!RunView.enter) {
-      const [time, ...ease] = getComputedStyle(document.documentElement).getPropertyValue("--enter").trim().split(" ");
-      RunView.enter = { duration: parseFloat(time) * (time.endsWith("ms") ? 1 : 1000) || 0, easing: ease.join(" ") || "ease-out" };
-      matchMedia("(prefers-reduced-motion: reduce)").addEventListener("change", () => { RunView.enter = null; }, { once: true });
-    }
-    if (RunView.enter.duration > 0) el.animate({ opacity: [0.55, 1] }, RunView.enter);
+    const time = FL.timing("--enter");
+    if (time.duration > 0) el.animate({ opacity: [0.55, 1] }, time);
   }
 
   /** Order of prompt IDs, with numbers by value: "p2" before "p10". */
@@ -1334,7 +1327,8 @@ FL.RunView = class RunView {
   /** Handle a shortcut. The view listens on the page itself, so the host does not need to call this. */
   handleKey(ev) {
     if (!this.run || ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.altKey) return;
-    if (this.root.closest("[hidden]") || document.querySelector("dialog[open]")) return;
+    // A dialog, or an open card or panel, takes Escape first: the browser closes it, and nothing behind it closes.
+    if (this.root.closest("[hidden]") || document.querySelector("dialog[open], :popover-open")) return;
     const isForm = FL.isTyping(ev.target);
     const isControl = ev.target.closest?.("button, summary, a, input");
     const act = {
