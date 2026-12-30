@@ -938,7 +938,14 @@ FL.RunView = class RunView {
       button.disabled = true;
       try {
         if (isPin) {
-          const saved = await this.call("/pin", { method: "POST", body: { prompt_id: p.prompt_id, suite_path: data.suite_path.trim() || "difflens.yaml", tag: data.tag, check: data.check.trim() || null } });
+          const { check, error } = RunView.readCheck(data.check_kind, data.check_value || "");
+          if (error) {
+            form.querySelector(".check-error").textContent = error;
+            form.querySelector("[name=check_value]").focus();
+            button.disabled = false;
+            return;
+          }
+          const saved = await this.call("/pin", { method: "POST", body: { prompt_id: p.prompt_id, suite_path: data.suite_path.trim() || "difflens.yaml", tag: data.tag, check } });
           this.notify(`Pinned ${saved.prompt_id} to ${saved.suite_path}`, "good");
         } else if (this.editing) {
           const { id } = this.editing;
@@ -962,11 +969,13 @@ FL.RunView = class RunView {
       isPin ? [
         field("Suite file", h("input", { class: "input", name: "suite_path", value: "difflens.yaml", spellcheck: "false" }), "is-wide"),
         choice("What to expect", "tag", p.tag, [["guard", "Must keep working"], ["target", "Should improve"], ["neutral", "No expectation"]]),
-        field("Add a check (optional)", h("input", {
-          class: "input", name: "check", placeholder: "json, no_loop, contains:…, not_contains:… or regex:…", spellcheck: "false",
-          oninput: (ev) => this.showCheck(ev.target),
-        }), "is-wide"),
-        h("div", { class: "check-preview", "aria-live": "polite" }),
+        h("div", { class: "field" }, h("span", { class: "field-label" }, "Check"), controls.select({
+          label: "Check", name: "check_kind", value: "", options: Object.entries(RunView.CHECKS).map(([key, spec]) => [key, spec.label]),
+          onChange: () => this.showCheck(this.els.detail.querySelector(".inline-form")),
+        })),
+        h("label", { class: "field is-wide check-value", hidden: true }, h("span", { class: "field-label" }, "Value"),
+          h("input", { class: "input", name: "check_value", spellcheck: "false", autocomplete: "off", oninput: (ev) => { ev.target.form.querySelector(".check-error").textContent = ""; } }),
+          h("span", { class: "check-error is-bad", role: "alert" })),
       ] : [
         choice("What this change is", "label", this.editing?.label || "expected_change", [["expected_change", "Expected change"], ["regression", "Regression"], ["noise", "Noise"], ["investigate", "Needs a look"], ["other", "Other"]]),
         // A small text area, so line breaks stay. ⌘ or Ctrl with Return saves.
@@ -980,18 +989,34 @@ FL.RunView = class RunView {
       h("p", { class: "form-error is-bad", role: "alert" }));
   }
 
-  /** Under the check field: what the typed text saves as, and a warning with a fix when it looks mistyped. */
-  showCheck(input) {
-    const { h, icon } = FL;
-    const read = FL.explain.checkShorthand(input.value);
-    const box = input.closest("form").querySelector(".check-preview");
-    if (!read) { FL.fill(box); return; }
-    const use = (text) => h("button", { type: "button", class: "link", onclick: () => { input.value = text; this.showCheck(input); input.focus(); } }, `Use ${text}`);
-    FL.fill(box, h("p", { class: `notice ${read.isGuess ? "" : "is-info"}` }, icon(read.isGuess ? "alert" : "check"),
-      h("span", null,
-        read.suggestion ? [h("b", null, `Did you mean ${read.suggestion}?`), ` As typed, it saves as: ${read.asks}. `, use(read.suggestion)]
-          : read.isGuess ? [`Saves as: ${read.asks}. Start with contains:, not_contains: or regex: to say what you mean.`]
-            : [`Saves as: ${read.asks}`])));
+  /**
+   * The check the pin form saves, as the text that api.py reads, or an error for the value field. A check that
+   * needs a value needs one that is not empty, and a pattern must compile. The browser checks the pattern; Python's
+   * named groups are written the Python way, so they are read as the browser's before the test.
+   */
+  static readCheck(kind, value) {
+    if (!kind) return { check: null };
+    if (!RunView.CHECKS[kind].hasValue) return { check: kind };
+    if (!value.trim()) return { error: kind === "regex" ? "Write a pattern." : "Write the text to look for." };
+    if (kind === "regex") {
+      try {
+        new RegExp(value.replace(/\(\?P</g, "(?<").replace(/\(\?P=(\w+)\)/g, "\\k<$1>"));
+      } catch (err) {
+        return { error: `This pattern does not work: ${err.message.replace(/^Invalid regular expression: \/.*\/\w*: /, "")}` };
+      }
+    }
+    return { check: `${kind}:${value}` };
+  }
+
+  /** Show the value field only for a check that needs one, and say there what is wrong with it. */
+  showCheck(form) {
+    const kind = form.querySelector("[name=check_kind]").value;
+    const field = form.querySelector(".check-value");
+    const input = field.querySelector("input");
+    const spec = RunView.CHECKS[kind];
+    field.hidden = !spec?.hasValue;
+    if (spec?.hasValue) input.placeholder = spec.placeholder;
+    form.querySelector(".check-error").textContent = "";
   }
 
   /** The notes of a prompt. A live run can change each one in the Annotate form, or remove it with a way back. */
@@ -1344,6 +1369,16 @@ FL.RunView = class RunView {
     if (runId) return `${part === "regressions" ? "The regressed prompts" : "The prompts"} of run ${runId}`;
     return source === "smoke_pack" ? "Built-in prompts" : source;
   }
+
+  /** The checks that the pin form offers, with the key that api.py reads. */
+  static CHECKS = {
+    "": { label: "No check" },
+    json: { label: "Writes valid JSON" },
+    contains: { label: "Contains", hasValue: true, placeholder: "Text to look for" },
+    not_contains: { label: "Does not contain", hasValue: true, placeholder: "Text that must not be there" },
+    regex: { label: "Matches a pattern", hasValue: true, placeholder: "Regular expression" },
+    no_loop: { label: "Stops by itself" },
+  };
 
   /** Icon for each tone of an outcome. */
   static MARKS = { bad: "alert", warn: "alert", good: "check", change: "changed", neutral: "equal" };

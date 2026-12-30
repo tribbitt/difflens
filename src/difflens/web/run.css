@@ -204,8 +204,9 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .inline-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s3); padding: var(--s3); background: var(--bg-panel); border: 1px solid var(--line); border-radius: var(--r-panel); }
 .inline-form .field { min-width: 156px; }
 .inline-form .is-wide { flex: 1 1 200px; }
-.form-error, .check-preview { flex-basis: 100%; }
-.check-preview:empty { display: none; }
+.form-error { flex-basis: 100%; }
+.check-error { font-size: var(--fs-small); line-height: 16px; }
+.check-error:empty { display: none; }
 .form-error:empty { display: none; }
 .annotations { display: grid; gap: var(--s1); }
 .annotations li { display: flex; align-items: baseline; gap: var(--s2); }

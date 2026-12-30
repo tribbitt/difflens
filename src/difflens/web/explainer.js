@@ -211,36 +211,6 @@ FL.explain = (() => {
     }
   }
 
-  /** Number of one-letter edits from `a` to `b`. Only for short words. */
-  function editDistance(a, b) {
-    let row = Array.from({ length: b.length + 1 }, (_, j) => j);
-    for (let i = 1; i <= a.length; i++) {
-      const next = [i];
-      for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-      row = next;
-    }
-    return row[b.length];
-  }
-
-  /**
-   * The check that the pin form saves for the text a person typed, as `{ asks, isGuess, suggestion }`, or null for
-   * none. The same rules as `_build_check_from_shorthand` in api.py: text without a known form becomes "contains".
-   * `suggestion` is the known form that a mistyped one is close to, such as "contains:Tokyo" for "conatins:Tokyo".
-   */
-  function checkShorthand(text) {
-    const c = String(text ?? "").trim();
-    if (!c) return null;
-    const [, kind, value] = c.match(/^(contains|not_contains|regex):([\s\S]*)$/) || [];
-    const spec = c === "json" ? { type: "json" } : c === "no_loop" ? { type: "stop_reason" }
-      : kind ? { type: kind, value, pattern: value } : { type: "contains", value: c };
-    const isGuess = !kind && c !== "json" && c !== "no_loop";
-    const near = (word, list) => list.find((known) => word.toLowerCase() === known || (word.length > 2 && editDistance(word.toLowerCase(), known) <= 2));
-    const [, word, rest] = c.match(/^([A-Za-z_]+):([\s\S]*)$/) || [];
-    const form = word && near(word, ["contains", "not_contains", "regex"]);
-    const alone = !word && near(c, ["json", "no_loop"]);
-    return { asks: explainCheck(spec, null).asks, isGuess, suggestion: isGuess ? (form ? `${form}:${rest}` : alone || null) : null };
-  }
-
   /** Every check of a prompt with its result for both models. `a` and `b` are null where a check did not run. */
   function checkRows(p) {
     const specs = p.original_prompt?.checks || [];
@@ -817,7 +787,7 @@ FL.explain = (() => {
   return {
     GLOSSARY,
     names, promptTitle, percent, tokenName, plainText, adoptMemos,
-    overlap, repeatedPhrase, ending, checkRows, checkShorthand,
+    overlap, repeatedPhrase, ending, checkRows,
     tokenKl, promptKl, explainDivergenceLevel, promptLevel,
     change, summarizeTokenFlip, rankedTokens, agreement, lockstepFormatNote, formatNote, mixerKind, mixerName,
     promptStatus, summarizePrompt, failureReason, failureKind, remedyAction, progressMessage,
