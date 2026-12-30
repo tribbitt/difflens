@@ -139,24 +139,26 @@ The second one saves it as `SKILL.md`. Most commands take `--json`, and their ou
 
 ## What the numbers mean
 
-- **Regressed**: Model A passed the checks of a prompt, and Model B failed them.
-- **Disagreement**: both models read the same text, and put a different token first as the next one. The table in the terminal
-  counts only the clear ones, as "Flips".
-- **KL**: how far apart the odds of the two models are for the next token. 0 is the same, and DiffLens calls 0.001 or less near zero,
-  because noise alone can cause it. It can be high when both still choose the same token, if one of them is much less sure.
-- **Split layer**: for one token, the first layer from which the two models lean apart and stay apart until the last layer. A gap
-  that opens earlier and closes again does not count.
+- **Regressed**: Model A passed all checks of a prompt, and Model B failed at least one.
+- **Disagreement**: both models read the same tokens, which are normally the answer of Model B, and put a different token first as
+  the next one. The table in the terminal counts fewer of them, as "Flips": only where Model A had a clear favorite.
+- **KL**: how far apart the odds of the two models are for the next token. 0 is the same. A value under the noise floor of the run
+  is called near zero. DiffLens measures that floor, and it is never below 0.001. KL can be high when both still choose the same
+  token, if one of them is much less sure.
+- **Split layer**: for one token, the first layer from which each model favors its own token, up to the last layer. If both favor
+  the same token at the end, there is no split.
 - **Score**: only sets the order of the prompts. It has no meaning of its own.
 
 ## Limits
 
 - A run says something about its own prompts and nothing else. "No regressions" on 15 prompts is a small test, not proof.
 - By default each model answers once and always takes its most likely token. Use `--k 5` to sample several answers per prompt and
-  compare how often each model passes.
+  compare how often each model passes. The token and layer views still show only the first answer.
 - A check is a simple rule. An answer can pass and still be wrong, so read the answers.
 - The layer views show where two models differ. They do not prove what caused it. Early layers are a rough guide.
-- If the models have a different number of layers, their layers do not line up, and there is no clear split.
-- For a run on another machine, only the tokens saved during the run have layer data. Set how many with `--top-n-internals`.
+- If the models have a different number of layers, their layers do not line up, and DiffLens names no split layer.
+- For a run on another machine, only the tokens saved during the run have layer data. Set how many, for the whole
+  run, with `--top-n-internals`. The same is true for an exported report.
 - `--trust-remote-code` runs Python code that comes with a model. Use it only for models you trust.
 
 ## Development
