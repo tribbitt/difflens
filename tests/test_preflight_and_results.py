@@ -1524,6 +1524,16 @@ def test_preflight_invalid_format_distinguishes_corrupt_config_missing_weights_a
         assert len(ff) == 1
         assert "is a file, not a checkpoint directory" in ff[0].message
 
+    # 6. Valid LoRA adapter with a broken stray config.json (PEFT never reads it) -> warning only, NOT fatal
+    lora_stray_cfg = _make_lora_ckpt(tmp_path / "lora_stray_cfg", base_model=str(good))
+    (lora_stray_cfg / "config.json").write_text("{corrupt stray config", encoding="utf-8")
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        r7 = run_preflight(str(good), str(lora_stray_cfg))
+    assert r7.ok is True
+    assert r7.has_fatal is False
+    assert not any(f.code == "CHECKPOINT_INVALID_FORMAT" for f in r7.findings)
+    assert any(f.code == "CHECKPOINT_CONFIG_WARNING" and f.severity == "warning" for f in r7.findings)
+
 
 def test_preflight_handles_long_names_null_bytes_and_symlink_loops_without_500(
     tmp_path: Path,

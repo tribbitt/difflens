@@ -1423,6 +1423,22 @@ def run_preflight(
         if extras.config_errors:
             for cfg_name, cfg_reason in extras.config_errors:
                 cfg_path = Path(info.ref.path) / cfg_name
+                if info.format == "lora_adapter" and cfg_name == "config.json":
+                    # PEFT loads adapter_config.json and the base model's config.json; a stray broken
+                    # config.json inside a LoRA directory should warn rather than block preflight.
+                    findings.append(
+                        PreflightFinding(
+                            severity="warning",
+                            code="CHECKPOINT_CONFIG_WARNING",
+                            message=(
+                                f"{label} is a LoRA adapter; stray config.json ({cfg_path}) cannot be read "
+                                f"and is ignored by PEFT ({cfg_reason})."
+                            ),
+                            side=side,
+                            details={"file": cfg_name, "reason": cfg_reason},
+                        )
+                    )
+                    continue
                 hint = (
                     "Fix or regenerate adapter_config.json so it contains valid PEFT adapter configuration JSON."
                     if cfg_name == "adapter_config.json"
