@@ -168,7 +168,9 @@
     fill(button, h("i", { class: "host-dot" }), h("span", { class: "truncate" }, text), !isOff && meta && h("span", { class: "host-meta" }, `· ${meta}`));
   }
 
-  function renderHostPanel(report = null) {
+  let report = null; // the package versions, from the last time the panel was open
+
+  function renderHostPanel() {
     const panel = byId("host-panel");
     if (session === "locked") { fill(panel, tokenForm()); panel.querySelector("input").focus(); return; }
     if (session === "offline") {
@@ -190,12 +192,20 @@
       h("p", { class: "hint" }, "X-ray keeps both models in memory."));
   }
 
+  function updateHostPanel() {
+    const panel = byId("host-panel");
+    if (!panel.matches(":popover-open") || session !== "ok") return;
+    const hadFocus = panel.contains(document.activeElement);
+    renderHostPanel();
+    if (hadFocus) panel.querySelector("button").focus();
+  }
+
   async function openHostPanel() {
     renderHostPanel();
     if (session !== "ok") return;
     try {
-      const [report] = await Promise.all([api("/api/hosts/local/doctor"), loadHosts()]);
-      if (byId("host-panel").matches(":popover-open") && session === "ok") renderHostPanel(report);
+      [report] = await Promise.all([api("/api/hosts/local/doctor"), loadHosts()]);
+      updateHostPanel();
     } catch { /* `api` shows a lost session in the panel, and the panel is complete without the package versions. */ }
   }
 
@@ -227,7 +237,11 @@
     try {
       const { unloaded } = await api("/api/worker/unload", { method: "POST" });
       notify(unloaded ? "The models are unloaded" : "No models are loaded", unloaded ? "good" : undefined);
+      const free = () => machine.gpus.map((g) => g.free_vram_gb).join();
+      const before = free();
       await loadHosts();
+      updateHostPanel();
+      if (unloaded && free() === before) setTimeout(() => loadHosts().then(updateHostPanel).catch(notifyError), 1000); // the system can need a moment
     } catch (err) {
       notifyError(err);
     } finally {
