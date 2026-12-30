@@ -392,6 +392,8 @@ rt { padding: 0 2px 5px; white-space: nowrap; font: var(--fs-small)/1 var(--mono
 .trace-band { fill: var(--line-strong); }
 .trace-band.is-answer { fill: var(--ink-3); }
 .flip-tick { fill: var(--ink-2); }
+.legend-above { margin-right: 2px; font: var(--fs-small)/1 var(--mono); color: var(--side-a); }
+.tokens-block.is-from-a .legend-above { color: var(--side-b); }
 .swatch.is-flip-tick { height: 2px; background: var(--ink-2); border-radius: 1px; }
 .sparkline { flex: none; }
 .sparkline polyline { fill: none; stroke: var(--diverge); stroke-width: 1.5; stroke-linejoin: round; }

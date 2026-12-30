@@ -764,8 +764,9 @@ FL.RunView = class RunView {
       [[2, "is-moderate", "Noticeable"], [3, "is-large", "Strong"]]
         .filter(([step]) => levels.has(step)).map(([, cls, text]) => h("span", { class: "legend-item", title: `${text} difference in the odds for the next token` }, h("i", { class: `swatch tok ${cls}` }), text)),
       levels.has(null) && h("span", { class: "legend-item" }, h("i", { class: "swatch tok is-unknown" }), "Not measured"),
-      steps > 0 && h("span", { class: "legend-item", title: `The models put different tokens first. ${other}'s first choice shows in small type above the token.` },
-        h("i", { class: "swatch is-flip-tick" }), "Disagreement"));
+      steps > 0 && [
+        h("span", { class: "legend-item", title: "The models put different tokens first" }, h("i", { class: "swatch is-flip-tick" }), "Disagreement"),
+        h("span", { class: "legend-item", title: `At a disagreement, ${other}'s first choice shows in small type above the token` }, h("span", { class: "legend-above" }, "Above"), `${other}'s choice`)]);
     const scale = `Each bar is one token. In a narrow chart, one bar can stand for a few tokens next to each other and shows the largest. The height is the KL on a square-root scale, full at KL ${insights.KL_FULL}.`;
 
     this.stepButtons = [[-1, "Previous", "p", icon("chevron", "is-left")], [1, "Next", "n", icon("chevron")]].map(([dir, word, key, mark]) => h("button", {
@@ -826,10 +827,10 @@ FL.RunView = class RunView {
         // The first disagreement leads, marked as such. The others are in order of KL.
         const rank = isFirst ? "First" : `#${list.filter((e) => !e.isFirst).indexOf(entry) + 1}`;
         const what = isFirst ? "First disagreement" : entry.level.label;
-        // Two forms: A's first choice → B's, or one first choice for both with A's odds → B's.
-        const [odds, name] = [`${explain.percent(t.top1_prob_a)} → ${explain.percent(t.top1_prob_b)}`, explain.tokenName];
-        const pair = change === "flip" ? [FL.tokenChip(t.top1_text_a), h("span", { class: "muted" }, "→"), FL.tokenChip(t.top1_text_b)] : [FL.tokenChip(t.top1_text_a), h("span", { class: "tag" }, odds)];
-        const form = change === "flip" ? `A put ${name(t.top1_text_a)} first, B put ${name(t.top1_text_b)} first.` : `Both put ${name(t.top1_text_a)} first, A with ${odds.replace(" → ", " and B with ")}.`;
+        // Two forms: A's first choice → B's, or one first choice for both with the odds of each. The arrow means one thing.
+        const [pa, pb, name] = [explain.percent(t.top1_prob_a), explain.percent(t.top1_prob_b), explain.tokenName];
+        const pair = change === "flip" ? [FL.tokenChip(t.top1_text_a), h("span", { class: "muted" }, "→"), FL.tokenChip(t.top1_text_b)] : [FL.tokenChip(t.top1_text_a), h("span", { class: "tag" }, `A ${pa} · B ${pb}`)];
+        const form = change === "flip" ? `A put ${name(t.top1_text_a)} first, B put ${name(t.top1_text_b)} first.` : `Both put ${name(t.top1_text_a)} first, A with ${pa} and B with ${pb}.`;
         return h("button", {
           type: "button", class: `moment ${isFirst ? "is-first" : ""}`, "aria-label": `Token ${t.pos + 1}. ${what}. ${insights.plainText(entry.headline)} ${entry.level.klText}. ${action(entry)}.`,
           title: `Token ${t.pos + 1}: ${what.toLowerCase()}, ${entry.level.klText}. ${form} ${action(entry)}.`, "data-pos": t.pos,
