@@ -1,0 +1,1032 @@
+"""Tests for DiffLens core PyTorch / HuggingFace / PEFT diff & interpretability engine."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import pytest
+import torch
+from peft import LoraConfig, get_peft_model
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import (
+    GPT2Config,
+    GPT2LMHeadModel,
+    LlamaConfig,
+    LlamaForCausalLM,
+    PreTrainedTokenizerFast,
+)
+
+from difflens.engine import (
+    DiffEngine,
+    ModelAccessor,
+    capture_position_trace,
+    generate_repro_snippet,
+    load_tokenizer,
+    project_to_vocab,
+    render_prompt,
+    resolve_device,
+    resolve_dtype,
+)
+from difflens.schemas import (
+    CheckSpec,
+    ModelRef,
+    PromptItem,
+    RunProgress,
+    SamplingConfig,
+    ThresholdConfig,
+)
+from difflens.specs import parse_model_ref
+
+
+def _build_tiny_tokenizer(save_dir: Path, vocab_size: int = 256) -> PreTrainedTokenizerFast:
+    """Create a tiny local WordLevel HuggingFace tokenizer with zero network calls."""
+    words = [
+        "<bos>",
+        "<eos>",
+        "<pad>",
+        "<unk>",
+        "<think>",
+        "</think>",
+        "hello",
+        "world",
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "answer",
+        "yes",
+        "no",
+        "json",
+        "check",
+        "prompt",
+        "test",
+        "guard",
+    ]
+    vocab: dict[str, int] = {w: i for i, w in enumerate(words)}
+    for idx in range(len(words), vocab_size):
+        vocab[f"tok{idx}"] = idx
+
+    tok_backend = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    tok_backend.pre_tokenizer = Whitespace()
+
+    fast_tok = PreTrainedTokenizerFast(
+        tokenizer_object=tok_backend,
+        bos_token="<bos>",
+        eos_token="<eos>",
+        pad_token="<pad>",
+        unk_token="<unk>",
+    )
+    save_dir.mkdir(parents=True, exist_ok=True)
+    fast_tok.save_pretrained(str(save_dir))
+    return fast_tok
+
+
+@pytest.fixture(scope="module")
+def tiny_checkpoints(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path | int]:
+    """Build tiny Llama A, perturbed Llama B (layer 2 MLP shift), LoRA B, LoRA C, and tiny GPT2."""
+    root = tmp_path_factory.mktemp("difflens_engine")
+    dir_a = root / "model_a"
+    dir_b = root / "model_b"
+    dir_lora_b = root / "lora_b"
+    dir_lora_c = root / "lora_c"
+    dir_gpt2 = root / "gpt2"
+
+    vocab_size = 256
+    hidden_size = 32
+    tok = _build_tiny_tokenizer(dir_a, vocab_size=vocab_size)
+    _build_tiny_tokenizer(dir_b, vocab_size=vocab_size)
+    _build_tiny_tokenizer(dir_gpt2, vocab_size=vocab_size)
+
+    torch.manual_seed(1234)
+    cfg = LlamaConfig(
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        intermediate_size=64,
+        num_hidden_layers=3,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        max_position_embeddings=128,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        pad_token_id=tok.pad_token_id,
+        tie_word_embeddings=False,
+    )
+    model_a = LlamaForCausalLM(cfg).eval()
+
+    # Make Model A strongly prefer "alpha" (id=8) and Model B strongly flip to "beta" (id=9)
+    # via a deliberate perturbation ONLY in layer 2 MLP!
+    alpha_id = tok.convert_tokens_to_ids("alpha")
+    beta_id = tok.convert_tokens_to_ids("beta")
+
+    with torch.no_grad():
+        # Give Model A a clean directional preference toward alpha via lm_head row scaling
+        # and make layer 2 MLP active with positive activations
+        u_alpha = torch.zeros(hidden_size)
+        u_alpha[0] = 6.0
+        u_beta = torch.zeros(hidden_size)
+        u_beta[1] = 6.0
+        model_a.lm_head.weight[alpha_id] = u_alpha
+        model_a.lm_head.weight[beta_id] = u_beta
+        # Nudge layer 1 MLP in Model A slightly toward dim 0 so Model A confidently predicts alpha
+        model_a.model.layers[1].mlp.down_proj.weight[0, :] += 1.5
+        # Keep layer 2 MLP small in Model A
+        model_a.model.layers[2].mlp.down_proj.weight.mul_(0.1)
+
+    model_a.save_pretrained(str(dir_a))
+
+    # Model B: identical to Model A except layer 2 MLP pushes strongly along (u_beta - u_alpha)
+    model_b = LlamaForCausalLM.from_pretrained(str(dir_a)).eval()
+    with torch.no_grad():
+        # Ensure gate_proj/up_proj have positive bias-free response; drive down_proj strongly on dim 1 & -dim 0
+        model_b.model.layers[2].mlp.gate_proj.weight.abs_()
+        model_b.model.layers[2].mlp.up_proj.weight.abs_()
+        model_b.model.layers[2].mlp.down_proj.weight[1, :] += 4.5
+        model_b.model.layers[2].mlp.down_proj.weight[0, :] -= 3.5
+    model_b.save_pretrained(str(dir_b))
+
+    # Real PEFT LoRA adapter B on top of Model A (deliberately WITHOUT tokenizer files in dir_lora_b)
+    base_for_lora = LlamaForCausalLM.from_pretrained(str(dir_a))
+    lora_cfg = LoraConfig(
+        r=4,
+        lora_alpha=8,
+        target_modules=["down_proj", "q_proj", "v_proj"],
+        bias="none",
+        task_type="CAUSAL_LM",
+    )
+    peft_b = get_peft_model(base_for_lora, lora_cfg)
+    with torch.no_grad():
+        # Set non-zero lora_A and lora_B on layer 2 down_proj to promote beta
+        l2_down = peft_b.base_model.model.model.layers[2].mlp.down_proj
+        l2_down.lora_A["default"].weight.fill_(0.5)
+        l2_down.lora_B["default"].weight.zero_()
+        l2_down.lora_B["default"].weight[1, :] = 3.0
+        l2_down.lora_B["default"].weight[0, :] = -2.5
+    peft_b.peft_config["default"].base_model_name_or_path = str(dir_a)
+    peft_b.save_pretrained(str(dir_lora_b))
+
+    # Second PEFT LoRA adapter C for lora_vs_lora hot-swap testing
+    base_for_lora_c = LlamaForCausalLM.from_pretrained(str(dir_a))
+    peft_c = get_peft_model(base_for_lora_c, lora_cfg)
+    with torch.no_grad():
+        l2_down_c = peft_c.base_model.model.model.layers[2].mlp.down_proj
+        l2_down_c.lora_A["default"].weight.fill_(0.5)
+        l2_down_c.lora_B["default"].weight.zero_()
+        l2_down_c.lora_B["default"].weight[2, :] = 2.5
+    peft_c.peft_config["default"].base_model_name_or_path = str(dir_a)
+    peft_c.save_pretrained(str(dir_lora_c))
+
+    # Tiny GPT2 model for architecture-agnostic hook tests
+    gpt2_cfg = GPT2Config(
+        vocab_size=vocab_size,
+        n_embd=32,
+        n_layer=2,
+        n_head=4,
+        n_positions=64,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        pad_token_id=tok.pad_token_id,
+    )
+    gpt2_model = GPT2LMHeadModel(gpt2_cfg).eval()
+    gpt2_model.save_pretrained(str(dir_gpt2))
+
+    return {
+        "model_a": dir_a,
+        "model_b": dir_b,
+        "lora_b": dir_lora_b,
+        "lora_c": dir_lora_c,
+        "gpt2": dir_gpt2,
+        "alpha_id": alpha_id,
+        "beta_id": beta_id,
+    }
+
+
+def _assert_no_leaked_hooks(model: torch.nn.Module) -> None:
+    for name, mod in model.named_modules():
+        assert len(mod._forward_hooks) == 0, f"Leaked forward hook on module {name}"
+
+
+def test_device_dtype_and_prompt_no_double_bos(tiny_checkpoints: dict[str, Path | int]) -> None:
+    dev = resolve_device("cpu")
+    assert dev.type == "cpu"
+    assert resolve_dtype("auto", dev) == torch.float32
+    assert resolve_dtype("bf16", dev) == torch.bfloat16
+    assert resolve_dtype("fp16", dev) == torch.float16
+    assert resolve_dtype("fp32", dev) == torch.float32
+
+    ref_lora = parse_model_ref(str(tiny_checkpoints["lora_b"]))
+    assert ref_lora.is_lora is True
+    # Tokenizer fallback to base_model when lora dir lacks tokenizer files
+    tok = load_tokenizer(ref_lora)
+    assert tok.pad_token is not None
+
+    # Set a chat_template that explicitly emits <bos> and verify we NEVER double-BOS
+    tok.chat_template = "{% for m in messages %}<bos>{{ m['role'] }} {{ m['content'] }}{% endfor %}"
+    item = PromptItem(id="p_chat", prompt="hello world")
+    rendered, ids = render_prompt(tok, item)
+    assert rendered.startswith("<bos>")
+    assert ids.count(tok.bos_token_id) == 1
+    assert not (len(ids) >= 2 and ids[0] == tok.bos_token_id and ids[1] == tok.bos_token_id)
+
+
+def test_hooks_llama_gpt2_and_cleanup(tiny_checkpoints: dict[str, Path | int]) -> None:
+    # Llama (RMSNorm)
+    llama = LlamaForCausalLM.from_pretrained(str(tiny_checkpoints["model_a"])).eval()
+    acc_llama = ModelAccessor(llama)
+    assert acc_llama.num_layers == 3
+    assert acc_llama.final_norm is not None
+    assert all(m is not None for m in acc_llama.attn_modules)
+    assert all(m is not None for m in acc_llama.mlp_modules)
+
+    inp = torch.tensor([[0, 6, 7, 17]], dtype=torch.long)
+    trace = capture_position_trace(llama, inp, target_pos=3, accessor=acc_llama)
+    _assert_no_leaked_hooks(llama)
+
+    assert len(trace.layer_residuals) == 3
+    assert trace.final_logits.shape == (256,)
+    assert trace.final_logits.device.type == "cpu"
+    assert trace.final_logits.dtype == torch.float32
+    projected = project_to_vocab(acc_llama, trace.layer_residuals[-1])
+    assert torch.allclose(projected, trace.final_logits, atol=1e-4)
+
+    # GPT-2 (LayerNorm)
+    gpt2 = GPT2LMHeadModel.from_pretrained(str(tiny_checkpoints["gpt2"])).eval()
+    acc_gpt2 = ModelAccessor(gpt2)
+    assert acc_gpt2.num_layers == 2
+    assert acc_gpt2.final_norm is not None
+    assert all(m is not None for m in acc_gpt2.attn_modules)
+    assert all(m is not None for m in acc_gpt2.mlp_modules)
+
+    trace_gpt2 = capture_position_trace(gpt2, inp, target_pos=-1, accessor=acc_gpt2)
+    _assert_no_leaked_hooks(gpt2)
+    assert len(trace_gpt2.layer_residuals) == 2
+    assert trace_gpt2.norm_center_mean is True
+    proj_gpt2 = project_to_vocab(acc_gpt2, trace_gpt2.layer_residuals[-1])
+    assert torch.allclose(proj_gpt2, trace_gpt2.final_logits, atol=1e-4)
+
+    # Verify hooks also clean up if target_pos is invalid or forward fails
+    with pytest.raises(IndexError):
+        capture_position_trace(llama, inp, target_pos=99, accessor=acc_llama)
+    _assert_no_leaked_hooks(llama)
+
+
+def test_dual_and_sequential_diff_match_and_identify_perturbed_layer(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
+
+    prompts = [
+        PromptItem(
+            id="p1",
+            prompt="hello world test",
+            tag="guard",
+            category="format",
+            checks=[CheckSpec(type="contains", value="alpha", name="expects_alpha")],
+        ),
+        PromptItem(
+            id="p2",
+            prompt="prompt guard check",
+            tag="target",
+            category="behavior",
+        ),
+    ]
+    sampling = SamplingConfig(mode="greedy", k=1, max_new_tokens=6)
+    thresholds = ThresholdConfig(confident_flip_margin=0.05, confident_flip_min_prob_delta=0.05)
+
+    # 1. Dual mode
+    progress_events: list[RunProgress] = []
+    engine_dual = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=False)
+    try:
+        assert engine_dual.handle.strategy == "dual"
+        bundle_dual = engine_dual.run_diff(
+            prompts,
+            sampling=sampling,
+            thresholds=thresholds,
+            top_n_internals=3,
+            on_progress=lambda prog, _pr: progress_events.append(prog),
+        )
+        assert bundle_dual.status == "completed"
+        assert len(bundle_dual.prompts) == 2
+        assert any(ev.stage == "completed" for ev in progress_events)
+
+        p1_dual = next(p for p in bundle_dual.prompts if p.prompt_id == "p1")
+        assert p1_dual.mean_kl > 0.0
+        assert p1_dual.rank1_flips > 0
+        assert p1_dual.confident_flips > 0
+        assert len(p1_dual.lockstep_tokens) == len(p1_dual.completion_token_ids_b)
+        assert len(p1_dual.internals) >= 1
+
+        # Verify internals detect layer 2 MLP perturbation!
+        first_internals = next(iter(p1_dual.internals.values()))
+        assert first_internals.evidence_type == "observational"
+        assert len(first_internals.delta_logit_lens) == 3
+        assert len(first_internals.residual_shift) == 3
+        assert len(first_internals.block_dla) == 3
+        assert first_internals.inflection_layer == 2
+        assert 2 in first_internals.peak_layer_band
+        assert abs(first_internals.block_dla[2].mlp_delta_logit) > abs(
+            first_internals.block_dla[0].mlp_delta_logit
+        )
+        assert abs(first_internals.block_dla[2].mlp_delta_logit) > abs(
+            first_internals.block_dla[1].mlp_delta_logit
+        )
+        assert "MLP" in first_internals.dla_summary
+
+        # Test rebranch
+        beta_id = int(tiny_checkpoints["beta_id"])
+        reb = engine_dual.rebranch(p1_dual, token_pos=0, forced_token_id=beta_id, max_new_tokens=4)
+        assert reb.forced_token_id == beta_id
+        assert reb.tokens_generated_a > 0
+        assert reb.tokens_generated_b > 0
+
+        # Test snippet generation parses as valid Python
+        snippet = generate_repro_snippet(bundle_dual, p1_dual, token_pos=0, side="b")
+        ast.parse(snippet)
+        assert "PREFIX_IDS" in snippet
+        assert "nnsight" in snippet
+    finally:
+        engine_dual.unload()
+
+    # 2. Sequential mode — must match dual mode lockstep KL & internals within float tolerance!
+    engine_seq = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=True)
+    try:
+        assert engine_seq.handle.strategy == "sequential"
+        bundle_seq = engine_seq.run_diff(
+            prompts,
+            sampling=sampling,
+            thresholds=thresholds,
+            top_n_internals=3,
+        )
+        p1_seq = next(p for p in bundle_seq.prompts if p.prompt_id == "p1")
+        assert abs(p1_seq.mean_kl - p1_dual.mean_kl) < 1e-4
+        assert abs(p1_seq.max_kl - p1_dual.max_kl) < 1e-4
+        assert p1_seq.confident_flips == p1_dual.confident_flips
+        assert p1_seq.rank1_flips == p1_dual.rank1_flips
+
+        for tok_ref, int_dual in p1_dual.internals.items():
+            assert tok_ref in p1_seq.internals
+            int_seq = p1_seq.internals[tok_ref]
+            assert int_seq.inflection_layer == int_dual.inflection_layer
+            assert int_seq.peak_layer_band == int_dual.peak_layer_band
+            for lp_d, lp_s in zip(int_dual.delta_logit_lens, int_seq.delta_logit_lens):
+                assert abs(lp_d.delta_logit_diff - lp_s.delta_logit_diff) < 1e-3
+            for dla_d, dla_s in zip(int_dual.block_dla, int_seq.block_dla):
+                assert abs(dla_d.mlp_delta_logit - dla_s.mlp_delta_logit) < 1e-3
+                assert abs(dla_d.attn_delta_logit - dla_s.attn_delta_logit) < 1e-3
+    finally:
+        engine_seq.unload()
+
+
+def test_lora_hot_swap_base_vs_lora_and_lora_vs_lora(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    ref_base = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_lora_b = parse_model_ref(str(tiny_checkpoints["lora_b"]))
+    ref_lora_c = parse_model_ref(str(tiny_checkpoints["lora_c"]))
+
+    prompts = [PromptItem(id="p_lora", prompt="hello world test", tag="guard")]
+    sampling = SamplingConfig(mode="greedy", k=1, max_new_tokens=5)
+
+    # Base vs LoRA hot-swap
+    engine = DiffEngine(ref_base, ref_lora_b, dtype="fp32", device="cpu", sequential=False)
+    try:
+        assert engine.handle.strategy == "lora_hot_swap"
+        bundle = engine.run_diff(prompts, sampling=sampling, top_n_internals=2)
+        pr = bundle.prompts[0]
+        assert pr.mean_kl > 0.0
+        assert len(pr.internals) >= 1
+        internals = next(iter(pr.internals.values()))
+        assert internals.evidence_type == "observational"
+        assert 2 in internals.peak_layer_band
+        assert abs(internals.block_dla[2].mlp_delta_logit) > 0.1
+
+        # Verify hooks cleaned up on PEFT model
+        assert engine.handle._peft_model is not None
+        _assert_no_leaked_hooks(engine.handle._peft_model)
+
+        # Verify LoRA snippet parses cleanly
+        snippet = generate_repro_snippet(bundle, pr, token_pos=0, side="b")
+        ast.parse(snippet)
+        assert "PeftModel" in snippet
+    finally:
+        engine.unload()
+
+    # LoRA A vs LoRA B hot-swap
+    engine_ll = DiffEngine(ref_lora_b, ref_lora_c, dtype="fp32", device="cpu", sequential=False)
+    try:
+        assert engine_ll.handle.strategy == "lora_hot_swap"
+        bundle_ll = engine_ll.run_diff(prompts, sampling=sampling, top_n_internals=1)
+        assert bundle_ll.prompts[0].mean_kl > 0.0
+        assert len(bundle_ll.prompts[0].internals) >= 1
+    finally:
+        engine_ll.unload()
+
+
+def test_sampled_mode_k_stats_and_caution(tiny_checkpoints: dict[str, Path | int]) -> None:
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
+    prompts = [
+        PromptItem(
+            id="p_samp",
+            prompt="hello world",
+            tag="guard",
+            checks=[CheckSpec(type="contains", value="alpha", name="has_alpha")],
+        )
+    ]
+    sampling = SamplingConfig(mode="sampled", k=3, temperature=0.8, top_p=0.95, seed=7, max_new_tokens=4)
+    engine = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=False)
+    try:
+        bundle = engine.run_diff(prompts, sampling=sampling, top_n_internals=1)
+        pr = bundle.prompts[0]
+        assert pr.k_samples == 3
+        assert pr.pass_count_a is not None
+        assert pr.pass_count_b is not None
+        assert pr.sample_caution is not None
+        assert "k=3" in pr.sample_caution
+    finally:
+        engine.unload()
+
+
+def test_vocab_mismatch_and_think_sparkline_mapping(tiny_checkpoints: dict[str, Path | int]) -> None:
+    from difflens.checks import segment_completion
+    from difflens.engine.diff_engine import _compute_lockstep_token_diffs, _map_tokens_to_segments
+
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    tok = load_tokenizer(ref_a)
+
+    # 1. Vocab size mismatch: V_a=256 vs V_b=260 with probability mass on new tokens [256..259]
+    logits_a = torch.zeros((3, 256), dtype=torch.float32)
+    logits_b = torch.zeros((3, 260), dtype=torch.float32)
+    logits_a[:, 8] = 4.0  # alpha
+    logits_b[:, 9] = 4.0  # beta
+    logits_b[:, 257] = 7.0  # new vocab token outside shared_v
+
+    ids = [9, 9, 9]
+    diffs = _compute_lockstep_token_diffs(
+        lockstep_ids=ids,
+        logits_a=logits_a,
+        logits_b=logits_b,
+        tokenizer_a=tok,
+        tokenizer_b=tok,
+        lockstep_source="b",
+        thresholds=ThresholdConfig(),
+    )
+    assert len(diffs) == 3
+    assert all(d.kl > 0.0 and d.js > 0.0 for d in diffs)
+    assert all(d.new_vocab_mass_a == 0.0 for d in diffs)
+    assert all(d.new_vocab_mass_b > 0.5 for d in diffs)
+
+    # 2. <think> + answer segment mapping and sparkline downsampling (<= 24 bins)
+    think_id = tok.convert_tokens_to_ids("<think>")
+    end_think_id = tok.convert_tokens_to_ids("</think>")
+    alpha_id = int(tiny_checkpoints["alpha_id"])
+    beta_id = int(tiny_checkpoints["beta_id"])
+    seq_ids = [think_id] + [alpha_id] * 30 + [end_think_id, beta_id, beta_id]
+
+    la = torch.zeros((len(seq_ids), 256), dtype=torch.float32)
+    lb = torch.zeros((len(seq_ids), 256), dtype=torch.float32)
+    la[:, alpha_id] = 3.0
+    lb[:, beta_id] = 3.0
+    tok_diffs = _compute_lockstep_token_diffs(
+        lockstep_ids=seq_ids,
+        logits_a=la,
+        logits_b=lb,
+        tokenizer_a=tok,
+        tokenizer_b=tok,
+        lockstep_source="b",
+        thresholds=ThresholdConfig(),
+    )
+    decoded = tok.decode(seq_ids, skip_special_tokens=True)
+    segments = segment_completion(decoded)
+    _map_tokens_to_segments(seq_ids, tok_diffs, segments, tok)
+
+    think_spans = [s for s in segments if s.kind == "think"]
+    answer_spans = [s for s in segments if s.kind == "answer"]
+    assert len(think_spans) == 1
+    assert len(answer_spans) == 1
+    assert think_spans[0].mean_kl is not None and think_spans[0].mean_kl > 0.0
+    assert 1 <= len(think_spans[0].kl_sparkline) <= 24
+    assert any(t.segment == "think" for t in tok_diffs)
+    assert any(t.segment == "answer" for t in tok_diffs)
+
+
+def test_sequential_weakref_unloads_model_a_before_model_b_loads(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    """P0-1: Prove with weakref that Model A is garbage-collected before Model B loads."""
+    import weakref
+
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
+    prompts = [PromptItem(id="p_seq_mem", prompt="hello world test", tag="guard")]
+    sampling = SamplingConfig(mode="greedy", k=1, max_new_tokens=4)
+
+    engine = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=True)
+    handle = engine.handle
+    orig_ensure = handle._ensure_sequential_side
+
+    live_refs: dict[str, weakref.ref] = {}
+    transitions: list[tuple[str, bool]] = []
+
+    def _spied_ensure(side: str):
+        other = "b" if side == "a" else "a"
+        # Before loading `side`, `other` may still be held by `handle._sequential_model`,
+        # which `orig_ensure` must drop and GC before loading `side`.
+        loaded = orig_ensure(side)
+        if other in live_refs:
+            transitions.append((f"{other}->dead_when_{side}_loaded", live_refs[other]() is None))
+        live_refs[side] = weakref.ref(loaded)
+        return loaded
+
+    handle._ensure_sequential_side = _spied_ensure  # type: ignore[method-assign]
+    try:
+        bundle = engine.run_diff(prompts, sampling=sampling, top_n_internals=1)
+        assert bundle.status == "completed"
+        assert len(transitions) >= 2
+        assert all(is_dead for _, is_dead in transitions), f"Leaked model across sequential phases: {transitions}"
+    finally:
+        engine.unload()
+
+
+def test_corrupted_lora_adapter_keys_raise_runtime_error(
+    tiny_checkpoints: dict[str, Path | int],
+    tmp_path: Path,
+) -> None:
+    """P0-2: Renamed/corrupted LoRA checkpoint keys must raise RuntimeError, never silent KL=0."""
+    import shutil
+    from safetensors.torch import load_file, save_file
+
+    bad_lora_dir = tmp_path / "corrupted_lora"
+    shutil.copytree(Path(tiny_checkpoints["lora_b"]), bad_lora_dir)
+
+    st_path = bad_lora_dir / "adapter_model.safetensors"
+    tensors = load_file(str(st_path))
+    corrupted = {k.replace("layers.", "corrupted_layers."): v for k, v in tensors.items()}
+    save_file(corrupted, str(st_path))
+
+    ref_base = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_lora_good = parse_model_ref(str(tiny_checkpoints["lora_b"]))
+    ref_bad = parse_model_ref(str(bad_lora_dir))
+
+    # 1. Hot-swap base vs corrupted LoRA -> RuntimeError
+    with pytest.raises(RuntimeError, match="LoRA adapter keys failed to load"):
+        eng = DiffEngine(ref_base, ref_bad, dtype="fp32", device="cpu", sequential=False)
+        _ = eng.handle
+
+    # 2. Hot-swap good LoRA vs corrupted LoRA (load_adapter path) -> RuntimeError
+    with pytest.raises(RuntimeError, match="LoRA adapter keys failed to load"):
+        eng = DiffEngine(ref_lora_good, ref_bad, dtype="fp32", device="cpu", sequential=False)
+        _ = eng.handle
+
+    # 3. Sequential / _load_single_model path -> RuntimeError
+    eng_seq = DiffEngine(ref_base, ref_bad, dtype="fp32", device="cpu", sequential=True)
+    try:
+        with pytest.raises(RuntimeError, match="LoRA adapter keys failed to load"):
+            with eng_seq.handle.use_model("b"):
+                pass
+    finally:
+        eng_seq.unload()
+
+
+def test_lora_hot_swap_fallback_on_bias_modules_to_save_and_revision_mismatch(
+    tiny_checkpoints: dict[str, Path | int],
+    tmp_path: Path,
+) -> None:
+    """P0-3 & P2-6: Non-none bias, modules_to_save, or mismatched base revisions disable hot-swap."""
+    import json
+    import shutil
+    from difflens.engine.loader import _detect_lora_hot_swap
+
+    ref_base = parse_model_ref(str(tiny_checkpoints["model_a"]))
+
+    # 1. bias="lora_only" -> must NOT hot-swap
+    dir_bias = tmp_path / "lora_bias_only"
+    shutil.copytree(Path(tiny_checkpoints["lora_b"]), dir_bias)
+    cfg = json.loads((dir_bias / "adapter_config.json").read_text(encoding="utf-8"))
+    cfg["bias"] = "lora_only"
+    (dir_bias / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    assert _detect_lora_hot_swap(ref_base, parse_model_ref(str(dir_bias))) == (None, None, None)
+
+    # 2. modules_to_save non-empty -> must NOT hot-swap
+    dir_m2s = tmp_path / "lora_m2s"
+    shutil.copytree(Path(tiny_checkpoints["lora_b"]), dir_m2s)
+    cfg2 = json.loads((dir_m2s / "adapter_config.json").read_text(encoding="utf-8"))
+    cfg2["modules_to_save"] = ["lm_head"]
+    (dir_m2s / "adapter_config.json").write_text(json.dumps(cfg2), encoding="utf-8")
+    assert _detect_lora_hot_swap(ref_base, parse_model_ref(str(dir_m2s))) == (None, None, None)
+
+    # 3. Mismatched base revision -> must NOT hot-swap
+    ref_base_rev = ref_base.model_copy(update={"revision": "rev-v1"})
+    assert _detect_lora_hot_swap(ref_base_rev, parse_model_ref(str(tiny_checkpoints["lora_b"]))) == (
+        None,
+        None,
+        None,
+    )
+
+    # 4. Matching base revision -> qualifies and carries base revision
+    dir_rev = tmp_path / "lora_rev_match"
+    shutil.copytree(Path(tiny_checkpoints["lora_b"]), dir_rev)
+    cfg3 = json.loads((dir_rev / "adapter_config.json").read_text(encoding="utf-8"))
+    cfg3["revision"] = "rev-v1"
+    (dir_rev / "adapter_config.json").write_text(json.dumps(cfg3), encoding="utf-8")
+    mode, base_src, base_rev = _detect_lora_hot_swap(ref_base_rev, parse_model_ref(str(dir_rev)))
+    assert mode == "base_vs_lora"
+    assert base_src == ref_base_rev.path
+    assert base_rev == "rev-v1"
+
+
+def test_render_prompt_chat_template_never_adds_extra_special_tokens(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    """P2-3: Whenever apply_chat_template is used, always encode with add_special_tokens=False."""
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    tok = load_tokenizer(ref_a)
+    # ChatML-style template with NO <bos> token
+    tok.chat_template = "{% for m in messages %}{{ m['role'] }} {{ m['content'] }}{% endfor %}"
+
+    calls: list[bool] = []
+    orig_encode = tok.encode
+
+    def _spy_encode(text: str, add_special_tokens: bool = True, **kwargs):
+        calls.append(bool(add_special_tokens))
+        return orig_encode(text, add_special_tokens=add_special_tokens, **kwargs)
+
+    tok.encode = _spy_encode  # type: ignore[method-assign]
+    _, ids = render_prompt(tok, PromptItem(id="p_chatml", prompt="hello world"))
+    assert calls == [False]
+    assert len(ids) > 0
+
+
+def test_nan_logit_injection_detected_and_not_scored_as_zero(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    """P0-8: NaN/Inf logits set has_non_finite_logits=True, non_finite_side, high sentinel KL, and triage boost."""
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
+    prompts = [PromptItem(id="p_nan", prompt="hello world test", tag="guard")]
+    sampling = SamplingConfig(mode="greedy", k=1, max_new_tokens=4)
+
+    engine = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=False)
+    try:
+        # Inject a forward hook on Model B's lm_head ONLY during lockstep scoring by monkeypatching
+        # _forward_completion_logits via a tiny wrapper on Model B's lm_head
+        import difflens.engine.diff_engine as de
+
+        orig_fwd = de._forward_completion_logits
+
+        def _nan_fwd(model, prompt_ids, completion_ids, device):
+            out = orig_fwd(model, prompt_ids, completion_ids, device)
+            if model is engine.handle._model_b and out.numel() > 0:
+                out[0, 0] = float("nan")
+            return out
+
+        de._forward_completion_logits = _nan_fwd  # type: ignore[assignment]
+        try:
+            bundle = engine.run_diff(prompts, sampling=sampling, top_n_internals=1)
+        finally:
+            de._forward_completion_logits = orig_fwd  # type: ignore[assignment]
+
+        pr = bundle.prompts[0]
+        assert pr.has_non_finite_logits is True
+        assert pr.non_finite_side == "b"
+        assert pr.max_kl >= 50.0
+        assert pr.mean_kl > 0.0
+        assert pr.triage_score >= 2000.0
+        assert bundle.coverage.non_finite_prompts == 1
+        # Must serialize cleanly to strict JSON (no NaN/Inf)
+        import json
+
+        json.loads(bundle.model_dump_json())
+    finally:
+        engine.unload()
+
+
+def test_dla_residual_conservation_check_passes_and_detects_post_norm(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    """P0-9: Conservation check passes on Llama/GPT2 and disables DLA when post-norm breaks conservation."""
+    # 1. Llama & GPT2 pass conservation check (dla_residual_rel_error ~ 0)
+    inp = torch.tensor([[0, 6, 7, 17]], dtype=torch.long)
+    llama = LlamaForCausalLM.from_pretrained(str(tiny_checkpoints["model_a"])).eval()
+    trace_llama = capture_position_trace(llama, inp, target_pos=3)
+    assert trace_llama.embed_residual is not None
+    assert trace_llama.dla_residual_rel_error < 1e-3
+
+    gpt2 = GPT2LMHeadModel.from_pretrained(str(tiny_checkpoints["gpt2"])).eval()
+    trace_gpt2 = capture_position_trace(gpt2, inp, target_pos=3)
+    assert trace_gpt2.embed_residual is not None
+    assert trace_gpt2.dla_residual_rel_error < 1e-3
+
+    # 2. Full DiffEngine run on Llama emits dla_available=True
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
+    prompts = [PromptItem(id="p_cons", prompt="hello world test", tag="guard")]
+    sampling = SamplingConfig(mode="greedy", k=1, max_new_tokens=4)
+
+    engine = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=False)
+    try:
+        bundle = engine.run_diff(prompts, sampling=sampling, top_n_internals=1)
+        pr = bundle.prompts[0]
+        ti = next(iter(pr.internals.values()))
+        assert ti.dla_available is True
+        assert ti.dla_residual_rel_error is not None and ti.dla_residual_rel_error <= 0.15
+        assert len(ti.block_dla) == 3
+
+        # 3. Simulate a Post-LN layer on Model B that applies LayerNorm AFTER residual + sublayers
+        # so raw attn + mlp does NOT conserve layer residual delta!
+        layer0 = engine.handle._model_b.model.layers[0]
+        post_ln = torch.nn.LayerNorm(32)
+        orig_forward = layer0.forward
+
+        def _post_ln_forward(*args, **kwargs):
+            out = orig_forward(*args, **kwargs)
+            if isinstance(out, tuple):
+                return (post_ln(out[0]),) + out[1:]
+            return post_ln(out)
+
+        layer0.forward = _post_ln_forward  # type: ignore[method-assign]
+        try:
+            ti_broken = engine.compute_internals_for_prompt(pr, token_pos=0, side="b")
+        finally:
+            layer0.forward = orig_forward  # type: ignore[method-assign]
+
+        assert ti_broken.dla_available is False
+        assert ti_broken.dla_residual_rel_error is not None and ti_broken.dla_residual_rel_error > 0.15
+        assert ti_broken.block_dla == []
+        assert ti_broken.dla_unavailable_reason is not None
+        assert "conserve" in ti_broken.dla_unavailable_reason
+        assert "unavailable" in ti_broken.dla_summary.lower()
+    finally:
+        engine.unload()
+
+
+def test_project_to_vocab_fp32_accuracy_and_logit_scaling_softcapping(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    """P2-2 & P0-9: Float32 projection avoids bf16 drift and applies logit_scale / softcapping."""
+    llama_fp32 = LlamaForCausalLM.from_pretrained(str(tiny_checkpoints["model_a"])).eval()
+    llama_bf16 = LlamaForCausalLM.from_pretrained(str(tiny_checkpoints["model_a"])).to(torch.bfloat16).eval()
+
+    acc_fp32 = ModelAccessor(llama_fp32)
+    acc_bf16 = ModelAccessor(llama_bf16)
+
+    torch.manual_seed(0)
+    h = torch.randn(32, dtype=torch.float32) * 3.0
+    logits_ref = project_to_vocab(acc_fp32, h)
+    logits_bf16_proj = project_to_vocab(acc_bf16, h)
+    # Weight quantization alone is tiny (< 0.05), no extra bf16 norm/matmul accumulation error
+    assert (logits_ref - logits_bf16_proj).abs().max().item() < 0.08
+
+    # Verify final_logit_softcapping & logits_scaling are honored
+    llama_fp32.config.logits_scaling = 2.0
+    llama_fp32.config.final_logit_softcapping = 5.0
+    scaled_capped = project_to_vocab(acc_fp32, h)
+    expected = 5.0 * torch.tanh((logits_ref / 2.0) / 5.0)
+    assert torch.allclose(scaled_capped, expected, atol=1e-5)
+
+
+def test_rebranch_honors_side_and_validates_bounds(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    """P1-21: rebranch honors side='a' vs 'b' and raises ValueError on invalid token_id or token_pos."""
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
+    prompts = [PromptItem(id="p_reb", prompt="hello world test", tag="guard")]
+    sampling = SamplingConfig(mode="greedy", k=1, max_new_tokens=4)
+
+    engine = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=False)
+    try:
+        bundle = engine.run_diff(prompts, sampling=sampling, top_n_internals=0)
+        pr = bundle.prompts[0]
+        alpha_id = int(tiny_checkpoints["alpha_id"])
+        beta_id = int(tiny_checkpoints["beta_id"])
+
+        reb_a = engine.rebranch(pr, token_pos=1, forced_token_id=alpha_id, max_new_tokens=3, side="a")
+        assert reb_a.token_ref == "p_reb.a.t1"
+        assert reb_a.forced_token_id == alpha_id
+
+        reb_b = engine.rebranch(pr, token_pos=1, forced_token_id=beta_id, max_new_tokens=3, side="b")
+        assert reb_b.token_ref == "p_reb.b.t1"
+        assert reb_b.forced_token_id == beta_id
+
+        # Out-of-range forced_token_id -> ValueError
+        with pytest.raises(ValueError, match="forced_token_id"):
+            engine.rebranch(pr, token_pos=0, forced_token_id=-1, side="b")
+        with pytest.raises(ValueError, match="forced_token_id"):
+            engine.rebranch(pr, token_pos=0, forced_token_id=99999, side="b")
+
+        # Out-of-range token_pos -> ValueError
+        with pytest.raises(ValueError, match="token_pos"):
+            engine.rebranch(pr, token_pos=-1, forced_token_id=alpha_id, side="b")
+        with pytest.raises(ValueError, match="token_pos"):
+            engine.rebranch(pr, token_pos=999, forced_token_id=alpha_id, side="a")
+    finally:
+        engine.unload()
+
+
+def test_snippet_resists_prompt_injection_and_includes_revision_dtype_top2(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    """P1-22 & P2-11: Snippets escape CR/LF injection, emit revision & dtype, and use top1 vs top2 on ties."""
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"])).model_copy(update={"revision": "revA"})
+    ref_b = parse_model_ref(str(tiny_checkpoints["model_a"])).model_copy(update={"revision": "revB"})
+
+    malicious_item = PromptItem(
+        id="p_evil\rimport os\n",
+        prompt="hello\rimport os\nworld",
+        tag="guard",
+    )
+    engine = DiffEngine(
+        parse_model_ref(str(tiny_checkpoints["model_a"])),
+        parse_model_ref(str(tiny_checkpoints["model_a"])),
+        dtype="fp32",
+        device="cpu",
+        sequential=False,
+    )
+    try:
+        bundle = engine.run_diff([malicious_item], sampling=SamplingConfig(max_new_tokens=3), top_n_internals=0)
+        bundle.model_a = ref_a
+        bundle.model_b = ref_b
+        pr = bundle.prompts[0]
+        # Non-flip position: top1_id_a == top1_id_b
+        assert pr.lockstep_tokens[0].top1_id_a == pr.lockstep_tokens[0].top1_id_b
+
+        snippet = generate_repro_snippet(bundle, pr, token_pos=0, side="b")
+        tree = ast.parse(snippet)
+
+        # Verify NO `import os` AST node exists anywhere in the parsed snippet!
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert all(alias.name != "os" for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                assert node.module != "os"
+
+        # Verify revision & dtype included
+        assert "revision=" in snippet
+        assert "revA" in snippet and "revB" in snippet
+        assert "torch_dtype=torch.float32" in snippet
+
+        # Verify non-flip position compares two DISTINCT tokens (top1 vs top2)
+        tok_a_line = next(ln for ln in snippet.splitlines() if ln.startswith("TOK_A_ID, TOK_B_ID ="))
+        ns: dict[str, int | None] = {}
+        exec(tok_a_line, {}, ns)
+        assert ns["TOK_A_ID"] is not None
+        assert ns["TOK_B_ID"] is not None
+        assert ns["TOK_A_ID"] != ns["TOK_B_ID"]
+    finally:
+        engine.unload()
+
+
+def test_identical_models_summary_original_prompt_and_noise_floor_consistency(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    """P0-6, P2-1, P2-4: Identical models give KL==0, 'Identical logits', preserved original_prompt, consistent floor."""
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    item = PromptItem(
+        id="p_ident",
+        prompt="hello world test",
+        tag="target",
+        category="identity",
+        checks=[CheckSpec(type="contains", value="alpha", name="chk_alpha")],
+        metadata={"owner": "qa"},
+    )
+    engine = DiffEngine(ref_a, ref_a, dtype="fp32", device="cpu", sequential=False)
+    try:
+        bundle = engine.run_diff([item], sampling=SamplingConfig(max_new_tokens=4), top_n_internals=1)
+        pr = bundle.prompts[0]
+
+        # P0-6: original_prompt preserved completely
+        assert pr.original_prompt is not None
+        assert pr.original_prompt.id == "p_ident"
+        assert pr.original_prompt.tag == "target"
+        assert pr.original_prompt.category == "identity"
+        assert pr.original_prompt.metadata == {"owner": "qa"}
+        assert len(pr.original_prompt.checks) == 1
+
+        # P2-1: consistent noise floor >= 1e-3
+        assert pr.noise_floor_kl >= 1e-3
+        assert bundle.noise_floor_kl == pr.noise_floor_kl
+
+        # P2-4: identical models -> KL == 0 & "Identical logits" summary
+        assert pr.mean_kl == 0.0
+        assert pr.max_kl == 0.0
+        ti = next(iter(pr.internals.values()))
+        assert ti.inflection_layer is None
+        assert "Identical logits" in ti.inflection_summary
+    finally:
+        engine.unload()
+
+
+def test_empty_prompt_produces_lockstep_tokens(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    """P2-5: Empty prompt falls back to BOS token and still produces lockstep tokens."""
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
+    prompts = [PromptItem(id="p_empty", prompt="", tag="guard")]
+    sampling = SamplingConfig(mode="greedy", k=1, max_new_tokens=4)
+
+    engine = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=False)
+    try:
+        bundle = engine.run_diff(prompts, sampling=sampling, top_n_internals=1)
+        pr = bundle.prompts[0]
+        assert len(pr.prompt_token_ids) >= 1
+        assert len(pr.lockstep_tokens) > 0
+        assert pr.lockstep_source in {"a", "b"}
+    finally:
+        engine.unload()
+
+
+def test_greedy_generation_ignores_repetition_penalty_in_generation_config(
+    tiny_checkpoints: dict[str, Path | int],
+    tmp_path: Path,
+) -> None:
+    """P1-23: Greedy mode constructs neutral GenerationConfig ignoring generation_config.json repetition_penalty."""
+    import shutil
+
+    # Model A always strongly predicts "alpha" repeatedly in greedy mode.
+    # Copy Model A and set repetition_penalty=10.0 in generation_config.json!
+    penalized_dir = tmp_path / "model_a_penalized"
+    shutil.copytree(Path(tiny_checkpoints["model_a"]), penalized_dir)
+    m = LlamaForCausalLM.from_pretrained(str(penalized_dir))
+    m.generation_config.repetition_penalty = 10.0
+    m.generation_config.save_pretrained(str(penalized_dir))
+
+    ref_clean = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_pen = parse_model_ref(str(penalized_dir))
+
+    engine = DiffEngine(ref_clean, ref_pen, dtype="fp32", device="cpu", sequential=False)
+    try:
+        bundle = engine.run_diff(
+            [PromptItem(id="p_rep", prompt="hello world test", tag="guard")],
+            sampling=SamplingConfig(mode="greedy", k=1, max_new_tokens=5),
+            top_n_internals=0,
+        )
+        pr = bundle.prompts[0]
+        # Identical weights + neutral GenerationConfig -> identical completions despite repetition_penalty=10.0!
+        assert pr.completion_token_ids_a == pr.completion_token_ids_b
+        assert pr.text_a == pr.text_b
+    finally:
+        engine.unload()
+
+
+def test_ssm_hybrid_and_modern_transformer_hooks_and_conservation() -> None:
+    """Verify exact final-layer lens projection and residual-conservation DLA across SSMs, hybrids, and transformers."""
+    from transformers import (
+        BambaConfig,
+        BambaForCausalLM,
+        Gemma2Config,
+        Gemma2ForCausalLM,
+        JambaConfig,
+        JambaForCausalLM,
+        Mamba2Config,
+        Mamba2ForCausalLM,
+        MambaConfig,
+        MambaForCausalLM,
+        OPTConfig,
+        OPTForCausalLM,
+        Qwen3Config,
+        Qwen3ForCausalLM,
+        RecurrentGemmaConfig,
+        RecurrentGemmaForCausalLM,
+        RwkvConfig,
+        RwkvForCausalLM,
+    )
+
+    passing_models = [
+        ("Mamba", MambaForCausalLM(MambaConfig(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2, expand=2, conv_kernel=4))),
+        ("Mamba2", Mamba2ForCausalLM(Mamba2Config(vocab_size=64, hidden_size=32, num_heads=4, head_dim=16, state_size=8, num_hidden_layers=2, expand=2, conv_kernel=4, n_groups=1, chunk_size=8))),
+        ("RecurrentGemma", RecurrentGemmaForCausalLM(RecurrentGemmaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=2, lru_width=32, attention_window_size=8, block_types=["recurrent", "attention"]))),
+        ("Jamba", JambaForCausalLM(JambaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=2, attn_layer_offset=1, attn_layer_period=2, expert_layer_period=2, expert_layer_offset=1, num_experts=2, num_experts_per_tok=1, mamba_d_state=8, mamba_d_conv=4, mamba_expand=2))),
+        ("Bamba", BambaForCausalLM(BambaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=2, attn_layer_indices=[1], mamba_n_heads=4, mamba_d_head=16, mamba_n_groups=1, mamba_d_state=8, mamba_d_conv=4, mamba_expand=2, mamba_chunk_size=8))),
+        ("RWKV", RwkvForCausalLM(RwkvConfig(vocab_size=64, hidden_size=32, num_hidden_layers=2, attention_hidden_size=32, intermediate_size=64))),
+        ("Qwen3", Qwen3ForCausalLM(Qwen3Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2))),
+        ("Gemma2", Gemma2ForCausalLM(Gemma2Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=8))),
+    ]
+
+    inp = torch.tensor([[1, 5, 9, 12]])
+    for name, model in passing_models:
+        model.eval()
+        acc = ModelAccessor(model)
+        with torch.no_grad():
+            tr = capture_position_trace(model, inp, target_pos=3, accessor=acc)
+            lens_last = project_to_vocab(acc, tr.layer_residuals[-1])
+        lens_err = float((lens_last - tr.final_logits).abs().max().item())
+        assert lens_err < 1e-4, f"{name} lens error too high: {lens_err}"
+        assert tr.dla_residual_rel_error is not None
+        assert tr.dla_residual_rel_error <= 0.15, f"{name} DLA conservation error too high: {tr.dla_residual_rel_error}"
+
+    # OPT (ungrouped fc1/fc2 MLP) must still fail conservation check so bogus DLA is never emitted
+    opt = OPTForCausalLM(OPTConfig(vocab_size=64, hidden_size=32, ffn_dim=64, num_hidden_layers=2, num_attention_heads=4, word_embed_proj_dim=32)).eval()
+    opt_acc = ModelAccessor(opt)
+    with torch.no_grad():
+        opt_tr = capture_position_trace(opt, inp, target_pos=3, accessor=opt_acc)
+        opt_lens_last = project_to_vocab(opt_acc, opt_tr.layer_residuals[-1])
+    assert float((opt_lens_last - opt_tr.final_logits).abs().max().item()) < 1e-4
+    assert opt_tr.dla_residual_rel_error is not None and opt_tr.dla_residual_rel_error > 0.15
+
+
+

@@ -1,0 +1,1910 @@
+"""Core PyTorch / HuggingFace / PEFT diff and interpretability engine."""
+
+from __future__ import annotations
+
+import math
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import GenerationConfig, PreTrainedTokenizerBase
+
+from difflens.checks import (
+    compute_check_delta,
+    compute_triage_score,
+    detect_loop,
+    evaluate_checks,
+    segment_completion,
+    summarize_coverage_and_verdict,
+)
+from difflens.engine.hooks import (
+    ModelAccessor,
+    PositionTrace,
+    capture_position_trace,
+    project_linear_delta_to_vocab,
+    project_to_vocab,
+)
+from difflens.engine.loader import (
+    ModelHandle,
+    get_vram_stats,
+    load_model_pair,
+    render_prompt,
+)
+from difflens.schemas import (
+    LayerDLAPoint,
+    LayerLensPoint,
+    LayerResidualPoint,
+    ModelRef,
+    PreflightReport,
+    PromptDiffResult,
+    PromptItem,
+    RebranchResult,
+    RunBundle,
+    RunProgress,
+    SamplingConfig,
+    SegmentSpan,
+    ThresholdConfig,
+    TokenCandidate,
+    TokenDiff,
+    TokenInternals,
+    TopKDeltaItem,
+    utcnow_iso,
+)
+from difflens.specs import compute_run_fingerprint, fingerprint_local_checkpoint
+
+ProgressCallback = Callable[[RunProgress, PromptDiffResult | None], None]
+
+_NOISE_FLOOR_MIN = 1e-3
+_NON_FINITE_KL_SENTINEL = 100.0
+_NON_FINITE_JS_SENTINEL = 0.693147  # ln(2)
+_DLA_CONSERVATION_MAX_REL_ERR = 0.15
+_LARGE_VOCAB_FP16_THRESHOLD = 32768
+_SEQ_LOGITS_RAM_BUDGET_BYTES = 256 * 1024 * 1024
+
+
+@dataclass
+class _GenOutput:
+    text: str
+    token_ids: list[int]
+    stop_reason: Literal["eos", "max_tokens", "loop", "unknown"]
+
+
+@dataclass
+class _PromptSideGen:
+    primary: _GenOutput
+    all_outputs: list[_GenOutput]
+
+
+@dataclass
+class _SideInternalsData:
+    """Compact per-side activation and logit projections for one token position."""
+
+    final_logits: torch.Tensor  # [V] float32 CPU
+    layer_residuals: list[torch.Tensor]  # L x [H] float32 CPU
+    layer_logits: list[torch.Tensor]  # L x [V] float16/float32 CPU
+    attn_dla_logits: list[torch.Tensor | None]  # L x [2] float32 (tok_a, tok_b)
+    mlp_dla_logits: list[torch.Tensor | None]  # L x [2] float32 (tok_a, tok_b)
+    dla_residual_rel_error: float = 0.0
+    lens_available: bool = True
+    lens_unavailable_reason: str | None = None
+    lens_last_layer_error: float = 0.0
+    component_kinds: list[str | None] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.component_kinds is None:
+            self.component_kinds = [None] * len(self.layer_residuals)
+
+
+@dataclass
+class _CompactLogitsEntry:
+    tensor: torch.Tensor | None
+    spill_path: Path | None
+    non_finite_mask: torch.Tensor  # [T] bool
+    nbytes: int
+
+
+class _SequentialLogitsStore:
+    """Memory-bounded per-prompt logits store for sequential mode.
+
+    - Keeps exact float32 precision for vocab <= 32,768.
+    - Uses float16 CPU storage for large vocabs (> 32,768) while preserving exact
+      per-position non-finite detection computed in float32.
+    - Spills to temporary files if cumulative buffered bytes exceed 256 MB.
+    - Frees each prompt's buffer immediately upon `pop(idx)`.
+    """
+
+    def __init__(self, ram_budget_bytes: int = _SEQ_LOGITS_RAM_BUDGET_BYTES) -> None:
+        self._ram_budget = ram_budget_bytes
+        self._ram_used = 0
+        self._entries: list[_CompactLogitsEntry | None] = []
+        self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
+
+    def append(self, logits_f32: torch.Tensor) -> None:
+        if logits_f32.numel() == 0:
+            self._entries.append(
+                _CompactLogitsEntry(
+                    tensor=torch.empty((0, 0), dtype=torch.float32),
+                    spill_path=None,
+                    non_finite_mask=torch.empty((0,), dtype=torch.bool),
+                    nbytes=0,
+                )
+            )
+            return
+
+        non_finite_mask = ~torch.isfinite(logits_f32).all(dim=-1)
+        vocab_size = int(logits_f32.shape[-1])
+        if vocab_size > _LARGE_VOCAB_FP16_THRESHOLD:
+            # Clamp finite values within fp16 range so casting never creates spurious Inf
+            safe = torch.where(
+                torch.isfinite(logits_f32),
+                logits_f32.clamp(min=-65000.0, max=65000.0),
+                logits_f32,
+            )
+            stored = safe.to(dtype=torch.float16).contiguous()
+        else:
+            stored = logits_f32.to(dtype=torch.float32).contiguous()
+
+        nbytes = stored.numel() * stored.element_size()
+        if self._ram_used + nbytes > self._ram_budget:
+            if self._tmpdir is None:
+                self._tmpdir = tempfile.TemporaryDirectory(prefix="difflens_seq_logits_")
+            spill_path = Path(self._tmpdir.name) / f"logits_{len(self._entries)}.pt"
+            torch.save(stored, spill_path)
+            self._entries.append(
+                _CompactLogitsEntry(
+                    tensor=None,
+                    spill_path=spill_path,
+                    non_finite_mask=non_finite_mask,
+                    nbytes=0,
+                )
+            )
+        else:
+            self._ram_used += nbytes
+            self._entries.append(
+                _CompactLogitsEntry(
+                    tensor=stored,
+                    spill_path=None,
+                    non_finite_mask=non_finite_mask,
+                    nbytes=nbytes,
+                )
+            )
+
+    def pop(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        entry = self._entries[idx]
+        self._entries[idx] = None
+        if entry is None:
+            return torch.empty((0, 0), dtype=torch.float32), torch.empty((0,), dtype=torch.bool)
+        self._ram_used = max(0, self._ram_used - entry.nbytes)
+        if entry.spill_path is not None:
+            try:
+                loaded = torch.load(entry.spill_path, map_location="cpu", weights_only=True)
+            except TypeError:
+                loaded = torch.load(entry.spill_path, map_location="cpu")
+            try:
+                entry.spill_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return loaded.to(dtype=torch.float32), entry.non_finite_mask
+        assert entry.tensor is not None
+        return entry.tensor.to(dtype=torch.float32), entry.non_finite_mask
+
+    def close(self) -> None:
+        self._entries.clear()
+        self._ram_used = 0
+        if self._tmpdir is not None:
+            self._tmpdir.cleanup()
+            self._tmpdir = None
+
+
+def _decode_single_token(tokenizer: PreTrainedTokenizerBase, token_id: int) -> str:
+    try:
+        return str(tokenizer.decode([int(token_id)], skip_special_tokens=False))
+    except Exception:
+        return f"<id:{token_id}>"
+
+
+def _ensure_nonempty_prompt_ids(prompt_ids: list[int], tokenizer: PreTrainedTokenizerBase) -> list[int]:
+    """Ensure prompt token IDs are non-empty, falling back to BOS/EOS/0."""
+    if prompt_ids:
+        return prompt_ids
+    bos = getattr(tokenizer, "bos_token_id", None)
+    eos = getattr(tokenizer, "eos_token_id", None)
+    fallback_id = bos if isinstance(bos, int) else (eos if isinstance(eos, int) else 0)
+    return [int(fallback_id)]
+
+
+def _collect_eos_ids(model: nn.Module, tokenizer: PreTrainedTokenizerBase) -> set[int]:
+    ids: set[int] = set()
+    for src in (
+        getattr(tokenizer, "eos_token_id", None),
+        getattr(getattr(model, "generation_config", None), "eos_token_id", None),
+        getattr(getattr(model, "config", None), "eos_token_id", None),
+    ):
+        if isinstance(src, int):
+            ids.add(src)
+        elif isinstance(src, (list, tuple, set)):
+            for x in src:
+                if isinstance(x, int):
+                    ids.add(x)
+    return ids
+
+
+def _generate_one(
+    model: nn.Module,
+    tokenizer: PreTrainedTokenizerBase,
+    prompt_ids: list[int],
+    sampling: SamplingConfig,
+    device: torch.device,
+    sample_idx: int = 0,
+) -> _GenOutput:
+    """Run greedy or deterministic sampled generation from exact raw token IDs."""
+    prompt_ids = _ensure_nonempty_prompt_ids(prompt_ids, tokenizer)
+    input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+    attention_mask = torch.ones_like(input_ids)
+
+    eos_ids = _collect_eos_ids(model, tokenizer)
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = next(iter(eos_ids), 0)
+    eos_cfg: int | list[int] | None = (
+        (sorted(eos_ids) if len(eos_ids) > 1 else next(iter(eos_ids))) if eos_ids else None
+    )
+
+    if sampling.mode == "sampled":
+        seed = int(sampling.seed) + int(sample_idx)
+        torch.manual_seed(seed)
+        if device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+        gen_cfg = GenerationConfig(
+            do_sample=True,
+            temperature=max(float(sampling.temperature), 1e-5),
+            top_p=float(sampling.top_p),
+            top_k=None,
+            repetition_penalty=1.0,
+            no_repeat_ngram_size=0,
+            max_new_tokens=int(sampling.max_new_tokens),
+            pad_token_id=int(pad_id),
+            eos_token_id=eos_cfg,
+        )
+    else:
+        gen_cfg = GenerationConfig(
+            do_sample=False,
+            temperature=None,
+            top_p=None,
+            top_k=None,
+            repetition_penalty=1.0,
+            no_repeat_ngram_size=0,
+            max_new_tokens=int(sampling.max_new_tokens),
+            pad_token_id=int(pad_id),
+            eos_token_id=eos_cfg,
+        )
+
+    with torch.no_grad():
+        out = model.generate(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            generation_config=gen_cfg,
+        )
+
+    gen_ids = [int(x) for x in out[0, len(prompt_ids) :].tolist()]
+    text = str(tokenizer.decode(gen_ids, skip_special_tokens=True))
+
+    if detect_loop(text):
+        stop_reason: Literal["eos", "max_tokens", "loop", "unknown"] = "loop"
+    elif gen_ids and gen_ids[-1] in eos_ids:
+        stop_reason = "eos"
+    elif len(gen_ids) >= sampling.max_new_tokens:
+        stop_reason = "max_tokens"
+    else:
+        stop_reason = "eos"
+
+    return _GenOutput(text=text, token_ids=gen_ids, stop_reason=stop_reason)
+
+
+def _generate_for_prompt(
+    model: nn.Module,
+    tokenizer: PreTrainedTokenizerBase,
+    prompt_ids: list[int],
+    sampling: SamplingConfig,
+    device: torch.device,
+) -> _PromptSideGen:
+    num_samples = max(1, int(sampling.k)) if sampling.mode == "sampled" else 1
+    outputs = [
+        _generate_one(model, tokenizer, prompt_ids, sampling, device, sample_idx=i)
+        for i in range(num_samples)
+    ]
+    return _PromptSideGen(primary=outputs[0], all_outputs=outputs)
+
+
+def _forward_completion_logits(
+    model: nn.Module,
+    prompt_ids: list[int],
+    completion_ids: list[int],
+    device: torch.device,
+) -> torch.Tensor:
+    """Run exact raw-token-ID teacher-forcing and return completion logits `[T, V]` on float32 CPU.
+
+    Excludes prompt template prefix positions: index `prompt_len - 1 + pos` predicts
+    `completion_ids[pos]`.
+    """
+    if not completion_ids or not prompt_ids:
+        return torch.empty((0, 0), dtype=torch.float32)
+
+    full_ids = prompt_ids + completion_ids
+    input_ids = torch.tensor([full_ids], dtype=torch.long, device=device)
+    with torch.no_grad():
+        try:
+            outputs = model(input_ids=input_ids, use_cache=False)
+        except TypeError:
+            outputs = model(input_ids=input_ids)
+        logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
+        start = len(prompt_ids) - 1
+        end = start + len(completion_ids)
+        return logits[0, start:end, :].detach().to(device="cpu", dtype=torch.float32).clone()
+
+
+def _estimate_noise_floor(
+    model: nn.Module,
+    sample_ids: list[int],
+    device: torch.device,
+) -> float:
+    """Estimate baseline numerical noise floor via two identical short forward passes."""
+    floor = _NOISE_FLOOR_MIN
+    if not sample_ids:
+        return floor
+    short_ids = sample_ids[: min(len(sample_ids), 16)]
+    inp = torch.tensor([short_ids], dtype=torch.long, device=device)
+    try:
+        with torch.no_grad():
+            o1 = model(input_ids=inp)
+            o2 = model(input_ids=inp)
+            l1 = (o1.logits if hasattr(o1, "logits") else o1[0])[0].detach().float().cpu()
+            l2 = (o2.logits if hasattr(o2, "logits") else o2[0])[0].detach().float().cpu()
+            log_p1 = F.log_softmax(l1, dim=-1)
+            log_p2 = F.log_softmax(l2, dim=-1)
+            p1 = log_p1.exp()
+            kl = (p1 * (log_p1 - log_p2)).sum(dim=-1).clamp(min=0.0).mean().item()
+            if math.isfinite(kl):
+                return max(float(kl), floor)
+    except Exception:
+        pass
+    return floor
+
+
+def _downsample_sparkline(values: list[float], max_bins: int = 24) -> list[float]:
+    if not values:
+        return []
+    if len(values) <= max_bins:
+        return [round(float(v), 4) for v in values]
+    n = len(values)
+    out: list[float] = []
+    for b in range(max_bins):
+        lo = int(b * n / max_bins)
+        hi = max(lo + 1, int((b + 1) * n / max_bins))
+        out.append(round(float(max(values[lo:hi])), 4))
+    return out
+
+
+def _map_tokens_to_segments(
+    lockstep_ids: list[int],
+    lockstep_tokens: list[TokenDiff],
+    segments: list[SegmentSpan],
+    tokenizer: PreTrainedTokenizerBase,
+) -> None:
+    """Assign segment kinds to each TokenDiff and populate segment KL stats & sparklines."""
+    if not lockstep_tokens or not segments:
+        return
+
+    # Map each token index to its approximate character midpoint in decoded text
+    prev_len = 0
+    token_midpoints: list[int] = []
+    for pos in range(len(lockstep_ids)):
+        cur_text = str(tokenizer.decode(lockstep_ids[: pos + 1], skip_special_tokens=True))
+        cur_len = len(cur_text)
+        mid = prev_len + max(0, (cur_len - prev_len) // 2)
+        token_midpoints.append(mid)
+        prev_len = cur_len
+
+    for pos, td in enumerate(lockstep_tokens):
+        mid = token_midpoints[pos]
+        assigned: Literal["think", "answer", "tool"] = segments[-1].kind
+        for sp in segments:
+            if sp.start_char <= mid < sp.end_char:
+                assigned = sp.kind
+                break
+        td.segment = assigned
+
+    # Aggregate token indices and KL statistics per SegmentSpan
+    for sp in segments:
+        indices = [
+            pos
+            for pos, mid in enumerate(token_midpoints)
+            if sp.start_char <= mid < sp.end_char
+        ]
+        if indices:
+            sp.token_start = indices[0]
+            sp.token_end = indices[-1] + 1
+            kls = [lockstep_tokens[i].kl for i in indices]
+            sp.mean_kl = round(sum(kls) / len(kls), 6)
+            sp.max_kl = round(max(kls), 6)
+            sp.kl_sparkline = _downsample_sparkline(kls, max_bins=24)
+
+
+def _compute_lockstep_token_diffs_with_health(
+    lockstep_ids: list[int],
+    logits_a: torch.Tensor,
+    logits_b: torch.Tensor,
+    tokenizer_a: PreTrainedTokenizerBase,
+    tokenizer_b: PreTrainedTokenizerBase,
+    lockstep_source: Literal["a", "b"],
+    thresholds: ThresholdConfig,
+    *,
+    non_finite_mask_b: torch.Tensor | None = None,
+) -> tuple[list[TokenDiff], bool, Literal["a", "b", "both", "none"]]:
+    """Compute per-token KL, JS, top-k, rank flips, confident flips, and NaN/Inf health."""
+    num_tokens = min(len(lockstep_ids), int(logits_a.shape[0]), int(logits_b.shape[0]))
+    if num_tokens == 0:
+        bad_a_any = bool(logits_a.numel() > 0 and not torch.isfinite(logits_a).all().item())
+        bad_b_any = bool(logits_b.numel() > 0 and not torch.isfinite(logits_b).all().item())
+        if non_finite_mask_b is not None and non_finite_mask_b.numel() > 0:
+            bad_b_any = bad_b_any or bool(non_finite_mask_b.any().item())
+        nf_side: Literal["a", "b", "both", "none"] = (
+            "both" if (bad_a_any and bad_b_any) else ("a" if bad_a_any else ("b" if bad_b_any else "none"))
+        )
+        return [], (bad_a_any or bad_b_any), nf_side
+
+    v_a = int(logits_a.shape[-1])
+    v_b = int(logits_b.shape[-1])
+    shared_v = min(v_a, v_b)
+    src_tok = tokenizer_b if lockstep_source == "b" else tokenizer_a
+
+    any_bad_a = False
+    any_bad_b = False
+    diffs: list[TokenDiff] = []
+
+    for pos in range(num_tokens):
+        tid = int(lockstep_ids[pos])
+        la = logits_a[pos].float()
+        lb = logits_b[pos].float()
+
+        bad_a = bool(not torch.isfinite(la).all().item())
+        bad_b = bool(not torch.isfinite(lb).all().item())
+        if non_finite_mask_b is not None and pos < int(non_finite_mask_b.shape[0]):
+            bad_b = bad_b or bool(non_finite_mask_b[pos].item())
+
+        any_bad_a = any_bad_a or bad_a
+        any_bad_b = any_bad_b or bad_b
+
+        safe_la = torch.nan_to_num(la, nan=-1e9, posinf=1e4, neginf=-1e9) if bad_a else la
+        safe_lb = torch.nan_to_num(lb, nan=-1e9, posinf=1e4, neginf=-1e9) if bad_b else lb
+
+        log_pa_full = F.log_softmax(safe_la, dim=-1)
+        log_pb_full = F.log_softmax(safe_lb, dim=-1)
+        pa_full = log_pa_full.exp()
+        pb_full = log_pb_full.exp()
+
+        new_mass_a = float(pa_full[shared_v:].sum().item()) if v_a > shared_v else 0.0
+        new_mass_b = float(pb_full[shared_v:].sum().item()) if v_b > shared_v else 0.0
+
+        if bad_a or bad_b:
+            kl_val = _NON_FINITE_KL_SENTINEL
+            js_val = _NON_FINITE_JS_SENTINEL
+        else:
+            if v_a == v_b:
+                log_pa_s, log_pb_s = log_pa_full, log_pb_full
+                pa_s, pb_s = pa_full, pb_full
+            else:
+                log_pa_s = F.log_softmax(safe_la[:shared_v], dim=-1)
+                log_pb_s = F.log_softmax(safe_lb[:shared_v], dim=-1)
+                pa_s = log_pa_s.exp()
+                pb_s = log_pb_s.exp()
+
+            kl_val = float((pa_s * (log_pa_s - log_pb_s)).sum().clamp(min=0.0).item())
+            if not math.isfinite(kl_val):
+                kl_val = _NON_FINITE_KL_SENTINEL
+
+            m = (0.5 * (pa_s + pb_s)).clamp(min=1e-30)
+            log_m = m.log()
+            js_val = float(
+                (0.5 * (pa_s * (log_pa_s - log_m)).sum() + 0.5 * (pb_s * (log_pb_s - log_m)).sum())
+                .clamp(min=0.0)
+                .item()
+            )
+            if not math.isfinite(js_val):
+                js_val = _NON_FINITE_JS_SENTINEL
+
+        ka = min(8, v_a)
+        kb = min(8, v_b)
+        top_probs_a, top_ids_a = torch.topk(pa_full, ka)
+        top_probs_b, top_ids_b = torch.topk(pb_full, kb)
+
+        top_k_a: list[TokenCandidate] = []
+        for r, (t_id, t_p) in enumerate(zip(top_ids_a.tolist(), top_probs_a.tolist())):
+            raw_logit = float(la[int(t_id)].item())
+            top_k_a.append(
+                TokenCandidate(
+                    token_id=int(t_id),
+                    token_text=_decode_single_token(tokenizer_a, int(t_id)),
+                    prob=float(t_p),
+                    logit=raw_logit if math.isfinite(raw_logit) else None,
+                    rank=r + 1,
+                )
+            )
+
+        top_k_b: list[TokenCandidate] = []
+        for r, (t_id, t_p) in enumerate(zip(top_ids_b.tolist(), top_probs_b.tolist())):
+            raw_logit = float(lb[int(t_id)].item())
+            top_k_b.append(
+                TokenCandidate(
+                    token_id=int(t_id),
+                    token_text=_decode_single_token(tokenizer_b, int(t_id)),
+                    prob=float(t_p),
+                    logit=raw_logit if math.isfinite(raw_logit) else None,
+                    rank=r + 1,
+                )
+            )
+
+        top1_id_a = top_k_a[0].token_id
+        top1_text_a = top_k_a[0].token_text
+        top1_prob_a = top_k_a[0].prob
+        top2_prob_a = top_k_a[1].prob if len(top_k_a) >= 2 else 0.0
+        margin_a = max(0.0, top1_prob_a - top2_prob_a)
+
+        top1_id_b = top_k_b[0].token_id
+        top1_text_b = top_k_b[0].token_text
+        top1_prob_b = top_k_b[0].prob
+
+        rank_a_in_b = int((pb_full > pb_full[top1_id_a]).sum().item()) + 1 if top1_id_a < v_b else None
+        rank_b_in_a = int((pa_full > pa_full[top1_id_b]).sum().item()) + 1 if top1_id_b < v_a else None
+
+        prob_b_of_top1_a = float(pb_full[top1_id_a].item()) if top1_id_a < v_b else 0.0
+        is_rank1_flip = top1_id_a != top1_id_b
+        is_confident_flip = (
+            is_rank1_flip
+            and margin_a >= thresholds.confident_flip_margin
+            and abs(top1_prob_a - prob_b_of_top1_a) >= thresholds.confident_flip_min_prob_delta
+        )
+
+        prob_a_tok = float(pa_full[tid].item()) if tid < v_a else 0.0
+        prob_b_tok = float(pb_full[tid].item()) if tid < v_b else 0.0
+
+        diffs.append(
+            TokenDiff(
+                pos=pos,
+                token_id=tid,
+                token_text=_decode_single_token(src_tok, tid),
+                segment="answer",
+                kl=round(kl_val, 6),
+                js=round(js_val, 6),
+                prob_a=round(prob_a_tok, 6),
+                prob_b=round(prob_b_tok, 6),
+                top1_id_a=top1_id_a,
+                top1_text_a=top1_text_a,
+                top1_prob_a=round(top1_prob_a, 6),
+                top1_id_b=top1_id_b,
+                top1_text_b=top1_text_b,
+                top1_prob_b=round(top1_prob_b, 6),
+                rank_of_a_top1_in_b=rank_a_in_b,
+                rank_of_b_top1_in_a=rank_b_in_a,
+                margin_a=round(margin_a, 6),
+                is_rank1_flip=is_rank1_flip,
+                is_confident_flip=is_confident_flip,
+                top_k_a=top_k_a,
+                top_k_b=top_k_b,
+                new_vocab_mass_a=round(new_mass_a, 6),
+                new_vocab_mass_b=round(new_mass_b, 6),
+            )
+        )
+
+    has_non_finite = any_bad_a or any_bad_b
+    non_finite_side: Literal["a", "b", "both", "none"] = (
+        "both" if (any_bad_a and any_bad_b) else ("a" if any_bad_a else ("b" if any_bad_b else "none"))
+    )
+    return diffs, has_non_finite, non_finite_side
+
+
+def _compute_lockstep_token_diffs(
+    lockstep_ids: list[int],
+    logits_a: torch.Tensor,
+    logits_b: torch.Tensor,
+    tokenizer_a: PreTrainedTokenizerBase,
+    tokenizer_b: PreTrainedTokenizerBase,
+    lockstep_source: Literal["a", "b"],
+    thresholds: ThresholdConfig,
+) -> list[TokenDiff]:
+    """Compute exact per-token KL, JS, top-k, rank flips, and confident flips."""
+    diffs, _, _ = _compute_lockstep_token_diffs_with_health(
+        lockstep_ids=lockstep_ids,
+        logits_a=logits_a,
+        logits_b=logits_b,
+        tokenizer_a=tokenizer_a,
+        tokenizer_b=tokenizer_b,
+        lockstep_source=lockstep_source,
+        thresholds=thresholds,
+    )
+    return diffs
+
+
+def _choose_comparison_tokens(
+    logits_a: torch.Tensor,
+    logits_b: torch.Tensor,
+) -> tuple[int, int]:
+    """Select `(token_a_id, token_b_id)` — top-1 of A vs top-1 of B, or top-1 vs top-2 if tied."""
+    safe_a = torch.nan_to_num(logits_a.float(), nan=-1e9, posinf=1e4, neginf=-1e9)
+    safe_b = torch.nan_to_num(logits_b.float(), nan=-1e9, posinf=1e4, neginf=-1e9)
+    tok_a = int(torch.argmax(safe_a).item())
+    tok_b = int(torch.argmax(safe_b).item())
+    if tok_a != tok_b:
+        return tok_a, tok_b
+
+    # Pick runner-up from B (or A) so Delta Logit Lens compares two distinct tokens
+    k = min(2, int(safe_b.shape[0]))
+    if k >= 2:
+        top2 = torch.topk(safe_b, k).indices.tolist()
+        for cand in top2:
+            if int(cand) != tok_a:
+                return tok_a, int(cand)
+    return tok_a, tok_b
+
+
+def _extract_side_internals(
+    model: nn.Module,
+    prefix_ids: list[int],
+    token_a_id: int,
+    token_b_id: int,
+    *,
+    accessor: ModelAccessor | None = None,
+) -> _SideInternalsData:
+    """Capture one side's trace and vocab/DLA projections at `target_pos = len(prefix_ids) - 1`."""
+    acc = accessor or ModelAccessor(model)
+    inp = torch.tensor([prefix_ids], dtype=torch.long)
+    trace: PositionTrace = capture_position_trace(model, inp, target_pos=len(prefix_ids) - 1, accessor=acc)
+    return _project_trace_data(acc, trace, token_a_id, token_b_id)
+
+
+def _project_trace_data(
+    accessor: ModelAccessor,
+    trace: PositionTrace,
+    token_a_id: int,
+    token_b_id: int,
+) -> _SideInternalsData:
+    layer_logits: list[torch.Tensor] = []
+    attn_dla_logits: list[torch.Tensor | None] = []
+    mlp_dla_logits: list[torch.Tensor | None] = []
+
+    v_size = int(trace.final_logits.shape[0])
+    use_fp16 = v_size > 16384
+
+    for idx in range(len(trace.layer_residuals)):
+        if trace.lens_available:
+            proj = project_to_vocab(accessor, trace.layer_residuals[idx])
+            layer_logits.append(proj.half() if use_fp16 else proj)
+
+            attn_delta = trace.attn_deltas[idx]
+            if attn_delta is not None:
+                scaled = trace.apply_frozen_final_norm(attn_delta)
+                full_p = project_linear_delta_to_vocab(accessor, scaled)
+                va = float(full_p[token_a_id].item()) if token_a_id < full_p.shape[0] else 0.0
+                vb = float(full_p[token_b_id].item()) if token_b_id < full_p.shape[0] else 0.0
+                attn_dla_logits.append(
+                    torch.tensor([va if math.isfinite(va) else 0.0, vb if math.isfinite(vb) else 0.0], dtype=torch.float32)
+                )
+            else:
+                attn_dla_logits.append(None)
+
+            mlp_delta = trace.mlp_deltas[idx]
+            if mlp_delta is not None:
+                scaled = trace.apply_frozen_final_norm(mlp_delta)
+                full_p = project_linear_delta_to_vocab(accessor, scaled)
+                va = float(full_p[token_a_id].item()) if token_a_id < full_p.shape[0] else 0.0
+                vb = float(full_p[token_b_id].item()) if token_b_id < full_p.shape[0] else 0.0
+                mlp_dla_logits.append(
+                    torch.tensor([va if math.isfinite(va) else 0.0, vb if math.isfinite(vb) else 0.0], dtype=torch.float32)
+                )
+            else:
+                mlp_dla_logits.append(None)
+        else:
+            attn_dla_logits.append(None)
+            mlp_dla_logits.append(None)
+
+    return _SideInternalsData(
+        final_logits=trace.final_logits,
+        layer_residuals=trace.layer_residuals,
+        layer_logits=layer_logits,
+        attn_dla_logits=attn_dla_logits,
+        mlp_dla_logits=mlp_dla_logits,
+        dla_residual_rel_error=trace.dla_residual_rel_error,
+        lens_available=trace.lens_available,
+        lens_unavailable_reason=trace.lens_unavailable_reason,
+        lens_last_layer_error=trace.lens_last_layer_error,
+        component_kinds=list(trace.component_kinds),
+    )
+
+
+def _assemble_token_internals(
+    prompt_id: str,
+    side: Literal["a", "b"],
+    token_pos: int,
+    token_a_id: int,
+    token_b_id: int,
+    data_a: _SideInternalsData,
+    data_b: _SideInternalsData,
+    tokenizer_a: PreTrainedTokenizerBase,
+    tokenizer_b: PreTrainedTokenizerBase,
+) -> TokenInternals:
+    """Combine Model A and Model B side traces into a complete `TokenInternals` object."""
+    la_final = torch.nan_to_num(data_a.final_logits.float(), nan=-1e9, posinf=1e4, neginf=-1e9)
+    lb_final = torch.nan_to_num(data_b.final_logits.float(), nan=-1e9, posinf=1e4, neginf=-1e9)
+    v_a = int(la_final.shape[0])
+    v_b = int(lb_final.shape[0])
+    shared_v = min(v_a, v_b)
+
+    pa_final = F.softmax(la_final, dim=-1)
+    pb_final = F.softmax(lb_final, dim=-1)
+
+    # Top-k delta: merged union of top-6 from A and top-6 from B
+    top6_a = torch.topk(pa_final, min(6, v_a)).indices.tolist()
+    top6_b = torch.topk(pb_final, min(6, v_b)).indices.tolist()
+    union_ids = list(dict.fromkeys([int(i) for i in top6_a] + [int(i) for i in top6_b]))
+
+    top_k_delta: list[TopKDeltaItem] = []
+    for tid in union_ids:
+        in_a = tid < v_a
+        in_b = tid < v_b
+        pa = float(pa_final[tid].item()) if in_a else 0.0
+        pb = float(pb_final[tid].item()) if in_b else 0.0
+        ra = int((pa_final > pa_final[tid]).sum().item()) + 1 if in_a else None
+        rb = int((pb_final > pb_final[tid]).sum().item()) + 1 if in_b else None
+        loga = float(data_a.final_logits[tid].item()) if in_a else None
+        logb = float(data_b.final_logits[tid].item()) if in_b else None
+        if loga is not None and not math.isfinite(loga):
+            loga = None
+        if logb is not None and not math.isfinite(logb):
+            logb = None
+        dlog = round(logb - loga, 4) if (loga is not None and logb is not None) else None
+        tok_text = _decode_single_token(tokenizer_b if in_b else tokenizer_a, tid)
+        top_k_delta.append(
+            TopKDeltaItem(
+                token_id=tid,
+                token_text=tok_text,
+                prob_a=round(pa, 6),
+                prob_b=round(pb, 6),
+                rank_a=ra,
+                rank_b=rb,
+                logit_a=round(loga, 4) if loga is not None else None,
+                logit_b=round(logb, 4) if logb is not None else None,
+                delta_logit=dlog,
+            )
+        )
+    top_k_delta.sort(key=lambda item: abs(item.delta_logit) if item.delta_logit is not None else 0.0, reverse=True)
+
+    # Delta Logit Lens across layers (P0-1 self-verification + P1-1 layer-count tracking)
+    num_layers_a = len(data_a.layer_residuals)
+    num_layers_b = len(data_b.layer_residuals)
+    layer_count_mismatch = num_layers_a != num_layers_b
+    num_layers = min(num_layers_a, num_layers_b)
+
+    lens_available = bool(data_a.lens_available and data_b.lens_available)
+    lens_reasons = [r for r in (data_a.lens_unavailable_reason, data_b.lens_unavailable_reason) if r]
+    lens_unavailable_reason = "; ".join(lens_reasons) if lens_reasons else None
+    lens_last_err = round(max(data_a.lens_last_layer_error, data_b.lens_last_layer_error), 5)
+
+    delta_logit_lens: list[LayerLensPoint] = []
+    if lens_available:
+        for l in range(num_layers):
+            lla = torch.nan_to_num(data_a.layer_logits[l].float(), nan=0.0, posinf=1e4, neginf=-1e4)
+            llb = torch.nan_to_num(data_b.layer_logits[l].float(), nan=0.0, posinf=1e4, neginf=-1e4)
+            la_ta = float(lla[token_a_id].item()) if token_a_id < lla.shape[0] else 0.0
+            la_tb = float(lla[token_b_id].item()) if token_b_id < lla.shape[0] else 0.0
+            lb_ta = float(llb[token_a_id].item()) if token_a_id < llb.shape[0] else 0.0
+            lb_tb = float(llb[token_b_id].item()) if token_b_id < llb.shape[0] else 0.0
+            delta_diff = (lb_tb - lb_ta) - (la_tb - la_ta)
+
+            # Mean-centered logit diff over shared vocab for top promoted/demoted tokens
+            ca = lla[:shared_v] - lla[:shared_v].mean()
+            cb = llb[:shared_v] - llb[:shared_v].mean()
+            diff_vec = cb - ca
+            promo_id = int(torch.argmax(diff_vec).item())
+            demo_id = int(torch.argmin(diff_vec).item())
+
+            delta_logit_lens.append(
+                LayerLensPoint(
+                    layer=l,
+                    logit_a_token_a=round(la_ta, 4),
+                    logit_a_token_b=round(la_tb, 4),
+                    logit_b_token_a=round(lb_ta, 4),
+                    logit_b_token_b=round(lb_tb, 4),
+                    delta_logit_diff=round(delta_diff, 4),
+                    top_promoted_token=_decode_single_token(tokenizer_b, promo_id),
+                    top_promoted_delta=round(float(diff_vec[promo_id].item()), 4),
+                    top_demoted_token=_decode_single_token(tokenizer_a, demo_id),
+                    top_demoted_delta=round(float(diff_vec[demo_id].item()), 4),
+                )
+            )
+
+    inflection_layer: int | None = None
+    inflection_summary = ""
+    if not lens_available:
+        inflection_summary = lens_unavailable_reason or "Logit lens unavailable on this architecture"
+    elif delta_logit_lens:
+        max_abs_diff = max(abs(pt.delta_logit_diff) for pt in delta_logit_lens)
+        if max_abs_diff < 1e-5:
+            inflection_layer = None
+            inflection_summary = "Identical logits across all layers (Δ=0.00)"
+        else:
+            jumps: list[float] = []
+            for idx, pt in enumerate(delta_logit_lens):
+                prev = delta_logit_lens[idx - 1].delta_logit_diff if idx > 0 else 0.0
+                jumps.append(pt.delta_logit_diff - prev)
+            best_l = max(range(len(jumps)), key=lambda i: abs(jumps[i]))
+            inflection_layer = best_l
+            best_jump = jumps[best_l]
+            if best_l == 0:
+                inflection_summary = f"Diverges at L0 ({best_jump:+.2f} logit)"
+            elif best_l == 1:
+                inflection_summary = f"Flat L0 -> Splits at L1 ({best_jump:+.2f} logit)"
+            else:
+                inflection_summary = f"Flat L0-L{best_l - 1} -> Splits at L{best_l} ({best_jump:+.2f} logit)"
+            if layer_count_mismatch:
+                inflection_summary += f" (truncated to shared L0-L{num_layers - 1}; A has {num_layers_a}L, B has {num_layers_b}L)"
+
+    # Residual stream shift (cosine_sim is None when hidden dimensions differ)
+    residual_shift: list[LayerResidualPoint] = []
+    for l in range(num_layers):
+        ra_vec = torch.nan_to_num(data_a.layer_residuals[l].float(), nan=0.0, posinf=1e4, neginf=-1e4)
+        rb_vec = torch.nan_to_num(data_b.layer_residuals[l].float(), nan=0.0, posinf=1e4, neginf=-1e4)
+        na = float(ra_vec.norm().item())
+        nb = float(rb_vec.norm().item())
+        if ra_vec.shape == rb_vec.shape:
+            l2_d = float((rb_vec - ra_vec).norm().item())
+            cos_val = float(F.cosine_similarity(ra_vec.unsqueeze(0), rb_vec.unsqueeze(0), eps=1e-8).item())
+            cos_sim: float | None = round(cos_val if math.isfinite(cos_val) else 0.0, 6)
+        else:
+            l2_d = abs(nb - na)
+            cos_sim = None
+        residual_shift.append(
+            LayerResidualPoint(
+                layer=l,
+                norm_a=round(na if math.isfinite(na) else 0.0, 4),
+                norm_b=round(nb if math.isfinite(nb) else 0.0, 4),
+                l2_delta=round(l2_d if math.isfinite(l2_d) else 0.0, 4),
+                cosine_sim=cos_sim,
+            )
+        )
+
+    # Residual conservation & lens validity check for Block DLA
+    rel_err = max(data_a.dla_residual_rel_error, data_b.dla_residual_rel_error)
+    if (not lens_available) or rel_err > _DLA_CONSERVATION_MAX_REL_ERR:
+        dla_reason = (
+            "Block DLA disabled because last-layer logit lens verification failed."
+            if not lens_available
+            else (
+                f"Block DLA disabled: attn+mlp does not conserve layer residual delta "
+                f"(rel_err={rel_err:.2f}) on this architecture."
+            )
+        )
+        return TokenInternals(
+            token_ref=f"{prompt_id}.{side}.t{token_pos}",
+            prompt_id=prompt_id,
+            side=side,
+            token_pos=token_pos,
+            evidence_type="observational",
+            token_a_id=token_a_id,
+            token_a_text=_decode_single_token(tokenizer_a, token_a_id),
+            token_b_id=token_b_id,
+            token_b_text=_decode_single_token(tokenizer_b, token_b_id),
+            num_layers_a=num_layers_a,
+            num_layers_b=num_layers_b,
+            layer_count_mismatch=layer_count_mismatch,
+            lens_available=lens_available,
+            lens_unavailable_reason=lens_unavailable_reason,
+            lens_last_layer_error=lens_last_err,
+            top_k_delta=top_k_delta,
+            delta_logit_lens=delta_logit_lens,
+            inflection_layer=inflection_layer,
+            inflection_summary=inflection_summary,
+            residual_shift=residual_shift,
+            block_dla=[],
+            dla_available=False,
+            dla_unavailable_reason=dla_reason,
+            dla_residual_rel_error=round(rel_err, 4),
+            dla_summary="DLA unavailable (lens/conservation check failed)",
+            peak_layer_band=[],
+        )
+
+    # Block DLA (Attention/Mixer + MLP delta logit contribution to tok_B - tok_A).
+    # P1-2: If a sublayer is missing on ONE side only (e.g. Mamba vs Llama MLP), treat the
+    # missing side as 0.0 so the present side's contribution is NOT erased; None only if both missing.
+    block_dla: list[LayerDLAPoint] = []
+    for l in range(num_layers):
+        aa = data_a.attn_dla_logits[l]
+        ab = data_b.attn_dla_logits[l]
+        if aa is None and ab is None:
+            attn_delta: float | None = None
+        else:
+            va = float((aa[1] - aa[0]).item()) if aa is not None else 0.0
+            vb = float((ab[1] - ab[0]).item()) if ab is not None else 0.0
+            attn_delta = round(vb - va, 4)
+
+        ma = data_a.mlp_dla_logits[l]
+        mb = data_b.mlp_dla_logits[l]
+        if ma is None and mb is None:
+            mlp_delta: float | None = None
+        else:
+            va = float((ma[1] - ma[0]).item()) if ma is not None else 0.0
+            vb = float((mb[1] - mb[0]).item()) if mb is not None else 0.0
+            mlp_delta = round(vb - va, 4)
+
+        if attn_delta is None and mlp_delta is None:
+            tot_delta: float | None = None
+        else:
+            tot_delta = round((attn_delta or 0.0) + (mlp_delta or 0.0), 4)
+
+        kind_a = data_a.component_kinds[l] if l < len(data_a.component_kinds) else None
+        kind_b = data_b.component_kinds[l] if l < len(data_b.component_kinds) else None
+
+        block_dla.append(
+            LayerDLAPoint(
+                layer=l,
+                attn_delta_logit=attn_delta,
+                mlp_delta_logit=mlp_delta,
+                total_delta_logit=tot_delta,
+                component_kind_a=kind_a,
+                component_kind_b=kind_b,
+            )
+        )
+
+    peak_layer_band: list[int] = []
+    dla_summary = ""
+    if block_dla:
+        abs_totals = [abs(p.total_delta_logit or 0.0) for p in block_dla]
+        total_abs = sum(abs_totals)
+        if layer_count_mismatch:
+            dla_summary = (
+                f"Layer counts differ (A={num_layers_a}L vs B={num_layers_b}L); "
+                f"showing unaligned shared prefix L0-L{num_layers - 1} without peak share."
+            )
+        elif total_abs <= 1e-8:
+            dla_summary = "Identical logits across all blocks (0% shift)"
+        else:
+            peak_l = max(range(len(abs_totals)), key=lambda i: abs_totals[i])
+            peak_val = abs_totals[peak_l]
+            band = [peak_l]
+            for neighbor in (peak_l - 1, peak_l + 1):
+                if 0 <= neighbor < len(abs_totals) and peak_val > 0 and abs_totals[neighbor] >= 0.35 * peak_val:
+                    band.append(neighbor)
+            peak_layer_band = sorted(band)
+
+            band_abs = sum(abs_totals[i] for i in peak_layer_band)
+            share_pct = band_abs / total_abs * 100.0
+            band_attn = sum(abs(block_dla[i].attn_delta_logit or 0.0) for i in peak_layer_band)
+            band_mlp = sum(abs(block_dla[i].mlp_delta_logit or 0.0) for i in peak_layer_band)
+
+            # Accurate component label for SSM / Recurrent vs Attention blocks (P2-2)
+            band_kinds = {
+                k
+                for i in peak_layer_band
+                for k in (block_dla[i].component_kind_a, block_dla[i].component_kind_b)
+                if k
+            }
+            if band_kinds == {"ssm"}:
+                seq_label = "SSM"
+            elif band_kinds == {"recurrent"}:
+                seq_label = "Recurrent"
+            elif "ssm" in band_kinds or "recurrent" in band_kinds:
+                seq_label = "SeqMixer"
+            else:
+                seq_label = "Attn"
+
+            if band_mlp >= 1.5 * band_attn:
+                comp = "MLP"
+            elif band_attn >= 1.5 * band_mlp:
+                comp = seq_label
+            else:
+                comp = f"{seq_label}+MLP"
+
+            band_str = (
+                f"L{peak_layer_band[0]}"
+                if len(peak_layer_band) == 1
+                else f"L{peak_layer_band[0]}-L{peak_layer_band[-1]}"
+            )
+            dla_summary = f"Peak: {band_str} {comp} ({share_pct:.0f}% of logit shift)"
+
+    return TokenInternals(
+        token_ref=f"{prompt_id}.{side}.t{token_pos}",
+        prompt_id=prompt_id,
+        side=side,
+        token_pos=token_pos,
+        evidence_type="observational",
+        token_a_id=token_a_id,
+        token_a_text=_decode_single_token(tokenizer_a, token_a_id),
+        token_b_id=token_b_id,
+        token_b_text=_decode_single_token(tokenizer_b, token_b_id),
+        num_layers_a=num_layers_a,
+        num_layers_b=num_layers_b,
+        layer_count_mismatch=layer_count_mismatch,
+        lens_available=lens_available,
+        lens_unavailable_reason=lens_unavailable_reason,
+        lens_last_layer_error=lens_last_err,
+        top_k_delta=top_k_delta,
+        delta_logit_lens=delta_logit_lens,
+        inflection_layer=inflection_layer,
+        inflection_summary=inflection_summary,
+        residual_shift=residual_shift,
+        block_dla=block_dla,
+        dla_available=True,
+        dla_unavailable_reason=None,
+        dla_residual_rel_error=round(rel_err, 4),
+        dla_summary=dla_summary,
+        peak_layer_band=peak_layer_band,
+    )
+
+
+def _select_top_n_candidates(
+    prompts: list[PromptDiffResult],
+    top_n: int,
+) -> list[tuple[PromptDiffResult, int, Literal["a", "b"]]]:
+    """Select up to `top_n` highest-priority `(prompt, token_pos, side)` targets for X-ray."""
+    if top_n <= 0:
+        return []
+
+    scored: list[tuple[float, int, PromptDiffResult, int, Literal["a", "b"]]] = []
+    for p_rank, pr in enumerate(prompts):
+        if not pr.lockstep_tokens or pr.lockstep_source == "none":
+            continue
+        side: Literal["a", "b"] = pr.lockstep_source
+        # Score each token in this prompt, boosting the top token of each prompt for diversity
+        per_prompt: list[tuple[float, int]] = []
+        for td in pr.lockstep_tokens:
+            tok_score = td.kl * 10.0
+            if td.is_confident_flip:
+                tok_score += 1000.0
+            elif td.is_rank1_flip:
+                tok_score += 200.0
+            per_prompt.append((tok_score, td.pos))
+        per_prompt.sort(key=lambda x: x[0], reverse=True)
+        for rank_in_prompt, (tok_score, pos) in enumerate(per_prompt[:top_n]):
+            diversity_bonus = 50.0 if rank_in_prompt == 0 else -10.0 * rank_in_prompt
+            combined = tok_score + pr.triage_score * 0.1 + diversity_bonus
+            scored.append((combined, -p_rank, pr, pos, side))
+
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    selected: list[tuple[PromptDiffResult, int, Literal["a", "b"]]] = []
+    seen: set[tuple[str, int]] = set()
+    for _, _, pr, pos, side in scored:
+        key = (pr.prompt_id, pos)
+        if key in seen:
+            continue
+        seen.add(key)
+        selected.append((pr, pos, side))
+        if len(selected) >= top_n:
+            break
+    return selected
+
+
+def _fingerprint_ref(ref: ModelRef, preflight_fp: str | None = None) -> str:
+    if preflight_fp:
+        return preflight_fp
+    if ref.kind == "local":
+        return fingerprint_local_checkpoint(Path(ref.path))
+    return f"{ref.kind}:{ref.path}@{ref.revision or 'main'}"
+
+
+class DiffEngine:
+    """PyTorch / HuggingFace / PEFT diff and click-to-X-ray interpretability engine."""
+
+    def __init__(
+        self,
+        ref_a: ModelRef,
+        ref_b: ModelRef,
+        *,
+        dtype: str = "bf16",
+        device: str | None = None,
+        gpu_index: int | None = None,
+        sequential: bool = False,
+        trust_remote_code: bool = False,
+    ) -> None:
+        self.ref_a = ref_a
+        self.ref_b = ref_b
+        self.dtype = dtype
+        self.device_spec = device
+        self.gpu_index = gpu_index
+        self.sequential = sequential
+        self.trust_remote_code = trust_remote_code
+        self._handle: ModelHandle | None = None
+
+    @property
+    def handle(self) -> ModelHandle:
+        if self._handle is None:
+            self._handle = load_model_pair(
+                self.ref_a,
+                self.ref_b,
+                dtype=self.dtype,
+                device=self.device_spec,
+                gpu_index=self.gpu_index,
+                sequential=self.sequential,
+                trust_remote_code=self.trust_remote_code,
+                eager=True,
+            )
+        return self._handle
+
+    def _emit_progress(
+        self,
+        on_progress: ProgressCallback | None,
+        progress: RunProgress,
+        prompt_result: PromptDiffResult | None = None,
+    ) -> None:
+        if on_progress is not None:
+            on_progress(progress, prompt_result)
+
+    def _build_prompt_result(
+        self,
+        item: PromptItem,
+        rendered_a: str,
+        rendered_b: str,
+        prompt_ids_a: list[int],
+        prompt_ids_b: list[int],
+        gen_a: _PromptSideGen,
+        gen_b: _PromptSideGen,
+        logits_a: torch.Tensor,
+        logits_b: torch.Tensor,
+        lockstep_source: Literal["a", "b", "none"],
+        lockstep_ids: list[int],
+        sampling: SamplingConfig,
+        thresholds: ThresholdConfig,
+        noise_floor_kl: float,
+        *,
+        non_finite_mask_b: torch.Tensor | None = None,
+    ) -> PromptDiffResult:
+        h = self.handle
+        prim_a = gen_a.primary
+        prim_b = gen_b.primary
+
+        segments_a = segment_completion(prim_a.text)
+        segments_b = segment_completion(prim_b.text)
+
+        checks_a, passed_a = evaluate_checks(item.checks, prim_a.text, prim_a.stop_reason)
+        checks_b, passed_b = evaluate_checks(item.checks, prim_b.text, prim_b.stop_reason)
+
+        k_samples = max(1, int(sampling.k)) if sampling.mode == "sampled" else 1
+        pass_count_a: int | None = None
+        pass_count_b: int | None = None
+        sample_caution: str | None = None
+
+        if k_samples > 1:
+            if item.checks:
+                pass_count_a = sum(
+                    1
+                    for o in gen_a.all_outputs
+                    if evaluate_checks(item.checks, o.text, o.stop_reason)[1] is True
+                )
+                pass_count_b = sum(
+                    1
+                    for o in gen_b.all_outputs
+                    if evaluate_checks(item.checks, o.text, o.stop_reason)[1] is True
+                )
+                passed_a = pass_count_a >= (k_samples + 1) // 2
+                passed_b = pass_count_b >= (k_samples + 1) // 2
+                if k_samples < 10:
+                    sample_caution = (
+                        f"Small sample size (k={k_samples}): pass counts "
+                        f"({pass_count_a}/{k_samples} vs {pass_count_b}/{k_samples}) "
+                        "have wide variance; treat pass-rate deltas with caution."
+                    )
+            elif k_samples < 10:
+                sample_caution = (
+                    f"Small sample size (k={k_samples}): stochastic sampling variance "
+                    "may account for surface differences."
+                )
+
+        check_delta = compute_check_delta(passed_a, passed_b)
+
+        lockstep_tokens: list[TokenDiff] = []
+        has_non_finite = False
+        non_finite_side: Literal["a", "b", "both", "none"] = "none"
+        if lockstep_source != "none" and lockstep_ids:
+            lockstep_tokens, has_non_finite, non_finite_side = _compute_lockstep_token_diffs_with_health(
+                lockstep_ids=lockstep_ids,
+                logits_a=logits_a,
+                logits_b=logits_b,
+                tokenizer_a=h.tokenizer_a,
+                tokenizer_b=h.tokenizer_b,
+                lockstep_source=lockstep_source,
+                thresholds=thresholds,
+                non_finite_mask_b=non_finite_mask_b,
+            )
+            seg_target = segments_b if lockstep_source == "b" else segments_a
+            tok_target = h.tokenizer_b if lockstep_source == "b" else h.tokenizer_a
+            _map_tokens_to_segments(lockstep_ids, lockstep_tokens, seg_target, tok_target)
+
+        confident_flips = sum(1 for t in lockstep_tokens if t.is_confident_flip)
+        rank1_flips = sum(1 for t in lockstep_tokens if t.is_rank1_flip)
+        mean_kl = sum(t.kl for t in lockstep_tokens) / len(lockstep_tokens) if lockstep_tokens else 0.0
+        max_kl = max((t.kl for t in lockstep_tokens), default=0.0)
+
+        answer_kls = [t.kl for t in lockstep_tokens if t.segment == "answer"]
+        think_kls = [t.kl for t in lockstep_tokens if t.segment == "think"]
+        answer_mean_kl = (sum(answer_kls) / len(answer_kls)) if answer_kls else mean_kl
+        think_mean_kl = round(sum(think_kls) / len(think_kls), 6) if think_kls else None
+
+        effective_floor = max(float(noise_floor_kl), _NOISE_FLOOR_MIN)
+        calibrated_div = mean_kl / effective_floor
+
+        prompt_ids_canonical = prompt_ids_b if lockstep_source == "b" else prompt_ids_a
+
+        result = PromptDiffResult(
+            prompt_id=item.id,
+            tag=item.tag,
+            category=item.category,
+            prompt_text=item.display_prompt(),
+            original_prompt=item.model_copy(deep=True),
+            rendered_prompt_a=rendered_a,
+            rendered_prompt_b=rendered_b,
+            rendered_prompt_match=(rendered_a == rendered_b),
+            prompt_token_count_a=len(prompt_ids_a),
+            prompt_token_count_b=len(prompt_ids_b),
+            text_a=prim_a.text,
+            text_b=prim_b.text,
+            stop_reason_a=prim_a.stop_reason,
+            stop_reason_b=prim_b.stop_reason,
+            token_count_a=len(prim_a.token_ids),
+            token_count_b=len(prim_b.token_ids),
+            segments_a=segments_a,
+            segments_b=segments_b,
+            k_samples=k_samples,
+            pass_count_a=pass_count_a,
+            pass_count_b=pass_count_b,
+            sample_caution=sample_caution,
+            checks_a=checks_a,
+            checks_b=checks_b,
+            passed_a=passed_a,
+            passed_b=passed_b,
+            check_delta=check_delta,  # type: ignore[arg-type]
+            lockstep_source=lockstep_source,
+            lockstep_tokens=lockstep_tokens,
+            confident_flips=confident_flips,
+            rank1_flips=rank1_flips,
+            mean_kl=round(mean_kl, 6),
+            max_kl=round(max_kl, 6),
+            answer_mean_kl=round(answer_mean_kl, 6),
+            think_mean_kl=think_mean_kl,
+            calibrated_divergence=round(calibrated_div, 4),
+            noise_floor_kl=round(effective_floor, 6),
+            has_non_finite_logits=has_non_finite,
+            non_finite_side=non_finite_side,
+            prompt_token_ids=prompt_ids_canonical,
+            prompt_token_ids_a=list(prompt_ids_a),
+            prompt_token_ids_b=list(prompt_ids_b),
+            completion_token_ids_a=prim_a.token_ids,
+            completion_token_ids_b=prim_b.token_ids,
+        )
+        result.triage_score = compute_triage_score(result)
+        return result
+
+    def _prompt_ids_for_side(self, prompt_result: PromptDiffResult, side: Literal["a", "b"]) -> list[int]:
+        if side == "a":
+            return list(prompt_result.prompt_token_ids_a or prompt_result.prompt_token_ids)
+        return list(prompt_result.prompt_token_ids_b or prompt_result.prompt_token_ids)
+
+    def _build_prefix_for_internals(
+        self,
+        prompt_result: PromptDiffResult,
+        token_pos: int,
+        side: Literal["a", "b"],
+    ) -> list[int]:
+        completion_ids = (
+            prompt_result.completion_token_ids_b
+            if side == "b" and prompt_result.completion_token_ids_b
+            else prompt_result.completion_token_ids_a
+        )
+        if token_pos < 0 or token_pos > len(completion_ids):
+            raise IndexError(
+                f"token_pos={token_pos} out of range for completion length {len(completion_ids)}"
+            )
+        prefix = self._prompt_ids_for_side(prompt_result, side) + completion_ids[:token_pos]
+        if not prefix:
+            raise ValueError("Cannot compute internals on an empty token prefix.")
+        return prefix
+
+    def _single_side_final_logits(self, side: Literal["a", "b"], prefix: list[int]) -> torch.Tensor:
+        h = self.handle
+        with h.use_model(side) as model:
+            inp = torch.tensor([prefix], dtype=torch.long, device=h.device)
+            out = model(input_ids=inp)
+            return (out.logits if hasattr(out, "logits") else out[0])[0, -1].detach().float().cpu()
+
+    def _single_side_internals(
+        self,
+        side: Literal["a", "b"],
+        prefix: list[int],
+        token_a_id: int,
+        token_b_id: int,
+    ) -> _SideInternalsData:
+        h = self.handle
+        with h.use_model(side) as model:
+            return _extract_side_internals(model, prefix, token_a_id, token_b_id)
+
+    def compute_internals_for_prompt(
+        self,
+        prompt_result: PromptDiffResult,
+        token_pos: int,
+        side: Literal["a", "b"] = "b",
+    ) -> TokenInternals:
+        """Compute click-to-X-ray internals (Delta Logit Lens, residual shift, Block DLA)."""
+        h = self.handle
+        prefix = self._build_prefix_for_internals(prompt_result, token_pos, side)
+
+        # Resolve comparison tokens from lockstep data if available for the same side
+        token_a_id: int | None = None
+        token_b_id: int | None = None
+        if side == prompt_result.lockstep_source and 0 <= token_pos < len(prompt_result.lockstep_tokens):
+            td = prompt_result.lockstep_tokens[token_pos]
+            if td.top1_id_a != td.top1_id_b:
+                token_a_id, token_b_id = td.top1_id_a, td.top1_id_b
+            elif len(td.top_k_b) >= 2:
+                token_a_id, token_b_id = td.top1_id_a, td.top_k_b[1].token_id
+
+        if h.strategy == "sequential":
+            # Each helper exits its scope before the other side loads (zero leaked model refs!)
+            if token_a_id is None or token_b_id is None:
+                logits_a = self._single_side_final_logits("a", prefix)
+                logits_b = self._single_side_final_logits("b", prefix)
+                token_a_id, token_b_id = _choose_comparison_tokens(logits_a, logits_b)
+
+            data_a = self._single_side_internals("a", prefix, token_a_id, token_b_id)
+            data_b = self._single_side_internals("b", prefix, token_a_id, token_b_id)
+        else:
+            # dual or lora_hot_swap: capture traces directly
+            with h.use_model("a") as model_a:
+                acc_a = ModelAccessor(model_a)
+                trace_a = capture_position_trace(
+                    model_a, torch.tensor([prefix], dtype=torch.long), target_pos=len(prefix) - 1, accessor=acc_a
+                )
+            with h.use_model("b") as model_b:
+                acc_b = ModelAccessor(model_b)
+                trace_b = capture_position_trace(
+                    model_b, torch.tensor([prefix], dtype=torch.long), target_pos=len(prefix) - 1, accessor=acc_b
+                )
+
+            if token_a_id is None or token_b_id is None:
+                token_a_id, token_b_id = _choose_comparison_tokens(trace_a.final_logits, trace_b.final_logits)
+
+            with h.use_model("a") as model_a:
+                data_a = _project_trace_data(ModelAccessor(model_a), trace_a, token_a_id, token_b_id)
+            with h.use_model("b") as model_b:
+                data_b = _project_trace_data(ModelAccessor(model_b), trace_b, token_a_id, token_b_id)
+
+        return _assemble_token_internals(
+            prompt_id=prompt_result.prompt_id,
+            side=side,
+            token_pos=token_pos,
+            token_a_id=token_a_id,
+            token_b_id=token_b_id,
+            data_a=data_a,
+            data_b=data_b,
+            tokenizer_a=h.tokenizer_a,
+            tokenizer_b=h.tokenizer_b,
+        )
+
+    @staticmethod
+    def _project_trace(
+        accessor: ModelAccessor,
+        trace: PositionTrace,
+        token_a_id: int,
+        token_b_id: int,
+    ) -> _SideInternalsData:
+        return _project_trace_data(accessor, trace, token_a_id, token_b_id)
+
+    # ------------------------------------------------------------------
+    # Sequential-mode isolated phase helpers (ensures Model A & B are
+    # never co-resident in local variables across phase boundaries)
+    # ------------------------------------------------------------------
+
+    def _seq_phase_a_generate(
+        self,
+        rendered_list: list[tuple[str, list[int], str, list[int]]],
+        sample_noise_ids: list[int],
+        sampling: SamplingConfig,
+    ) -> tuple[float, list[_PromptSideGen]]:
+        h = self.handle
+        gens_a: list[_PromptSideGen] = []
+        with h.use_model("a") as model_a:
+            noise_floor_kl = _estimate_noise_floor(model_a, sample_noise_ids, h.device)
+            for _, ids_a, _, _ in rendered_list:
+                gens_a.append(_generate_for_prompt(model_a, h.tokenizer_a, ids_a, sampling, h.device))
+        return noise_floor_kl, gens_a
+
+    def _seq_phase_b_generate_and_score(
+        self,
+        rendered_list: list[tuple[str, list[int], str, list[int]]],
+        gens_a: list[_PromptSideGen],
+        sampling: SamplingConfig,
+        logits_b_store: _SequentialLogitsStore,
+    ) -> tuple[list[_PromptSideGen], list[tuple[Literal["a", "b", "none"], list[int], list[int]]]]:
+        h = self.handle
+        gens_b: list[_PromptSideGen] = []
+        lockstep_meta: list[tuple[Literal["a", "b", "none"], list[int], list[int]]] = []
+        with h.use_model("b") as model_b:
+            for idx, (_, ids_a, _, ids_b) in enumerate(rendered_list):
+                gb = _generate_for_prompt(model_b, h.tokenizer_b, ids_b, sampling, h.device)
+                gens_b.append(gb)
+                if gb.primary.token_ids:
+                    src: Literal["a", "b", "none"] = "b"
+                    comp_ids = gb.primary.token_ids
+                    p_ids = ids_b
+                elif gens_a[idx].primary.token_ids:
+                    src = "a"
+                    comp_ids = gens_a[idx].primary.token_ids
+                    p_ids = ids_a
+                else:
+                    src = "none"
+                    comp_ids = []
+                    p_ids = ids_b
+                lockstep_meta.append((src, p_ids, comp_ids))
+                logits_b_store.append(_forward_completion_logits(model_b, p_ids, comp_ids, h.device))
+        return gens_b, lockstep_meta
+
+    def _seq_phase_a_score_and_internals(
+        self,
+        prompts: list[PromptItem],
+        rendered_list: list[tuple[str, list[int], str, list[int]]],
+        gens_a: list[_PromptSideGen],
+        gens_b: list[_PromptSideGen],
+        lockstep_meta: list[tuple[Literal["a", "b", "none"], list[int], list[int]]],
+        logits_b_store: _SequentialLogitsStore,
+        sampling: SamplingConfig,
+        thresholds: ThresholdConfig,
+        noise_floor_kl: float,
+        top_n_internals: int,
+        t_start: float,
+        on_progress: ProgressCallback | None,
+    ) -> tuple[
+        list[PromptDiffResult],
+        list[tuple[PromptDiffResult, int, Literal["a", "b"], int, int, _SideInternalsData]],
+    ]:
+        h = self.handle
+        total = len(prompts)
+        prompt_results: list[PromptDiffResult] = []
+        side_a_cache: list[tuple[PromptDiffResult, int, Literal["a", "b"], int, int, _SideInternalsData]] = []
+
+        with h.use_model("a") as model_a:
+            for idx, item in enumerate(prompts):
+                ra, ids_a, rb, ids_b = rendered_list[idx]
+                src, p_ids, comp_ids = lockstep_meta[idx]
+                logits_a = _forward_completion_logits(model_a, p_ids, comp_ids, h.device)
+                logits_b, nf_mask_b = logits_b_store.pop(idx)
+                pr = self._build_prompt_result(
+                    item=item,
+                    rendered_a=ra,
+                    rendered_b=rb,
+                    prompt_ids_a=ids_a,
+                    prompt_ids_b=ids_b,
+                    gen_a=gens_a[idx],
+                    gen_b=gens_b[idx],
+                    logits_a=logits_a,
+                    logits_b=logits_b,
+                    lockstep_source=src,
+                    lockstep_ids=comp_ids,
+                    sampling=sampling,
+                    thresholds=thresholds,
+                    noise_floor_kl=noise_floor_kl,
+                    non_finite_mask_b=nf_mask_b,
+                )
+                del logits_a, logits_b, nf_mask_b
+                prompt_results.append(pr)
+                elapsed = time.monotonic() - t_start
+                eta = (elapsed / (idx + 1)) * (total - idx - 1) if total > idx + 1 else 0.0
+                vram_used, vram_total = get_vram_stats(h.device)
+                self._emit_progress(
+                    on_progress,
+                    RunProgress(
+                        stage="running",
+                        message=f"Scored prompt {idx + 1}/{total} ({item.id})",
+                        completed_prompts=idx + 1,
+                        total_prompts=total,
+                        eta_sec=round(eta, 2),
+                        vram_used_gb=vram_used,
+                        vram_total_gb=vram_total,
+                    ),
+                    pr,
+                )
+
+            prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
+            candidates = _select_top_n_candidates(prompt_results, top_n_internals)
+            if candidates:
+                self._emit_progress(
+                    on_progress,
+                    RunProgress(
+                        stage="internals",
+                        message=f"Capturing X-ray internals (Model A) for {len(candidates)} token(s)...",
+                        completed_prompts=total,
+                        total_prompts=total,
+                    ),
+                )
+                acc_a = ModelAccessor(model_a)
+                for pr, tok_pos, side in candidates:
+                    ref_key = f"{pr.prompt_id}.{side}.t{tok_pos}"
+                    try:
+                        prefix = self._build_prefix_for_internals(pr, tok_pos, side)
+                        td = pr.lockstep_tokens[tok_pos]
+                        tok_a_id = td.top1_id_a
+                        tok_b_id = (
+                            td.top1_id_b
+                            if td.top1_id_b != td.top1_id_a
+                            else (td.top_k_b[1].token_id if len(td.top_k_b) >= 2 else td.top1_id_b)
+                        )
+                        data_a = _extract_side_internals(model_a, prefix, tok_a_id, tok_b_id, accessor=acc_a)
+                        side_a_cache.append((pr, tok_pos, side, tok_a_id, tok_b_id, data_a))
+                    except Exception as exc:
+                        pr.internals_errors[ref_key] = f"Internals capture failed on side A: {type(exc).__name__}: {exc}"
+
+        return prompt_results, side_a_cache
+
+    def _seq_phase_b_internals(
+        self,
+        side_a_cache: list[tuple[PromptDiffResult, int, Literal["a", "b"], int, int, _SideInternalsData]],
+    ) -> None:
+        h = self.handle
+        with h.use_model("b") as model_b:
+            acc_b = ModelAccessor(model_b)
+            for pr, tok_pos, side, tok_a_id, tok_b_id, data_a in side_a_cache:
+                ref_key = f"{pr.prompt_id}.{side}.t{tok_pos}"
+                try:
+                    prefix = self._build_prefix_for_internals(pr, tok_pos, side)
+                    data_b = _extract_side_internals(model_b, prefix, tok_a_id, tok_b_id, accessor=acc_b)
+                    internals = _assemble_token_internals(
+                        prompt_id=pr.prompt_id,
+                        side=side,
+                        token_pos=tok_pos,
+                        token_a_id=tok_a_id,
+                        token_b_id=tok_b_id,
+                        data_a=data_a,
+                        data_b=data_b,
+                        tokenizer_a=h.tokenizer_a,
+                        tokenizer_b=h.tokenizer_b,
+                    )
+                    pr.internals[internals.token_ref] = internals
+                except Exception as exc:
+                    pr.internals_errors[ref_key] = f"Internals capture failed on side B: {type(exc).__name__}: {exc}"
+
+    def run_diff(
+        self,
+        prompts: list[PromptItem],
+        *,
+        sampling: SamplingConfig | None = None,
+        thresholds: ThresholdConfig | None = None,
+        preflight: PreflightReport | None = None,
+        suite_source: str = "smoke_pack",
+        top_n_internals: int = 5,
+        run_id: str | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> RunBundle:
+        """Execute full free-run + exact lockstep + top-N internals diff across all prompts."""
+        sampling = sampling or SamplingConfig()
+        thresholds = thresholds or ThresholdConfig()
+        rid = run_id or uuid.uuid4().hex[:12]
+        total = len(prompts)
+        t_start = time.monotonic()
+
+        self._emit_progress(
+            on_progress,
+            RunProgress(
+                stage="loading",
+                message="Loading models and tokenizers...",
+                completed_prompts=0,
+                total_prompts=total,
+            ),
+        )
+        h = self.handle
+        vram_used, vram_total = get_vram_stats(h.device)
+
+        rendered_list: list[tuple[str, list[int], str, list[int]]] = []
+        for item in prompts:
+            ra, ids_a = render_prompt(h.tokenizer_a, item)
+            rb, ids_b = render_prompt(h.tokenizer_b, item)
+            ids_a = _ensure_nonempty_prompt_ids(ids_a, h.tokenizer_a)
+            ids_b = _ensure_nonempty_prompt_ids(ids_b, h.tokenizer_b)
+            rendered_list.append((ra, ids_a, rb, ids_b))
+
+        sample_noise_ids = rendered_list[0][1] if rendered_list else []
+        prompt_results: list[PromptDiffResult] = []
+
+        if h.strategy == "sequential":
+            logits_b_store = _SequentialLogitsStore()
+            try:
+                # Phase A1: load A once -> noise floor + free-run generation for all prompts
+                self._emit_progress(
+                    on_progress,
+                    RunProgress(
+                        stage="running",
+                        message="Sequential pass 1/3: generating with Model A...",
+                        completed_prompts=0,
+                        total_prompts=total,
+                        vram_used_gb=vram_used,
+                        vram_total_gb=vram_total,
+                    ),
+                )
+                noise_floor_kl, gens_a = self._seq_phase_a_generate(
+                    rendered_list, sample_noise_ids, sampling
+                )
+
+                # Phase B1: unload A (weakref now dead!), load B -> generation + compact logits B
+                self._emit_progress(
+                    on_progress,
+                    RunProgress(
+                        stage="running",
+                        message="Sequential pass 2/3: generating & lockstep scoring Model B...",
+                        completed_prompts=0,
+                        total_prompts=total,
+                        vram_used_gb=vram_used,
+                        vram_total_gb=vram_total,
+                    ),
+                )
+                gens_b, lockstep_meta = self._seq_phase_b_generate_and_score(
+                    rendered_list, gens_a, sampling, logits_b_store
+                )
+
+                # Phase A2: unload B, load A -> lockstep logits A + build PromptDiffResults + A internals
+                self._emit_progress(
+                    on_progress,
+                    RunProgress(
+                        stage="running",
+                        message="Sequential pass 3/3: lockstep scoring Model A...",
+                        completed_prompts=0,
+                        total_prompts=total,
+                        vram_used_gb=vram_used,
+                        vram_total_gb=vram_total,
+                    ),
+                )
+                prompt_results, side_a_cache = self._seq_phase_a_score_and_internals(
+                    prompts=prompts,
+                    rendered_list=rendered_list,
+                    gens_a=gens_a,
+                    gens_b=gens_b,
+                    lockstep_meta=lockstep_meta,
+                    logits_b_store=logits_b_store,
+                    sampling=sampling,
+                    thresholds=thresholds,
+                    noise_floor_kl=noise_floor_kl,
+                    top_n_internals=top_n_internals,
+                    t_start=t_start,
+                    on_progress=on_progress,
+                )
+
+                # Phase B2: unload A, load B -> finish top-N internals
+                if side_a_cache:
+                    self._emit_progress(
+                        on_progress,
+                        RunProgress(
+                            stage="internals",
+                            message=f"Capturing X-ray internals (Model B) for {len(side_a_cache)} token(s)...",
+                            completed_prompts=total,
+                            total_prompts=total,
+                        ),
+                    )
+                    self._seq_phase_b_internals(side_a_cache)
+            finally:
+                logits_b_store.close()
+
+        else:
+            # dual or lora_hot_swap: process each prompt end-to-end
+            with h.use_model("a") as model_a:
+                noise_floor_kl = _estimate_noise_floor(model_a, sample_noise_ids, h.device)
+
+            for idx, item in enumerate(prompts):
+                ra, ids_a, rb, ids_b = rendered_list[idx]
+                with h.use_model("a") as model_a:
+                    gen_a = _generate_for_prompt(model_a, h.tokenizer_a, ids_a, sampling, h.device)
+                with h.use_model("b") as model_b:
+                    gen_b = _generate_for_prompt(model_b, h.tokenizer_b, ids_b, sampling, h.device)
+
+                if gen_b.primary.token_ids:
+                    src = "b"
+                    comp_ids = gen_b.primary.token_ids
+                    p_ids = ids_b
+                elif gen_a.primary.token_ids:
+                    src = "a"
+                    comp_ids = gen_a.primary.token_ids
+                    p_ids = ids_a
+                else:
+                    src = "none"
+                    comp_ids = []
+                    p_ids = ids_b
+
+                with h.use_model("a") as model_a:
+                    logits_a = _forward_completion_logits(model_a, p_ids, comp_ids, h.device)
+                with h.use_model("b") as model_b:
+                    logits_b = _forward_completion_logits(model_b, p_ids, comp_ids, h.device)
+
+                pr = self._build_prompt_result(
+                    item=item,
+                    rendered_a=ra,
+                    rendered_b=rb,
+                    prompt_ids_a=ids_a,
+                    prompt_ids_b=ids_b,
+                    gen_a=gen_a,
+                    gen_b=gen_b,
+                    logits_a=logits_a,
+                    logits_b=logits_b,
+                    lockstep_source=src,
+                    lockstep_ids=comp_ids,
+                    sampling=sampling,
+                    thresholds=thresholds,
+                    noise_floor_kl=noise_floor_kl,
+                )
+                prompt_results.append(pr)
+
+                elapsed = time.monotonic() - t_start
+                eta = (elapsed / (idx + 1)) * (total - idx - 1) if total > idx + 1 else 0.0
+                vram_used, vram_total = get_vram_stats(h.device)
+                self._emit_progress(
+                    on_progress,
+                    RunProgress(
+                        stage="running",
+                        message=f"Completed prompt {idx + 1}/{total} ({item.id})",
+                        completed_prompts=idx + 1,
+                        total_prompts=total,
+                        eta_sec=round(eta, 2),
+                        vram_used_gb=vram_used,
+                        vram_total_gb=vram_total,
+                    ),
+                    pr,
+                )
+
+            prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
+            candidates = _select_top_n_candidates(prompt_results, top_n_internals)
+            if candidates:
+                self._emit_progress(
+                    on_progress,
+                    RunProgress(
+                        stage="internals",
+                        message=f"Precomputing X-ray internals for top {len(candidates)} diverged token(s)...",
+                        completed_prompts=total,
+                        total_prompts=total,
+                    ),
+                )
+                for pr, tok_pos, side in candidates:
+                    ref_key = f"{pr.prompt_id}.{side}.t{tok_pos}"
+                    try:
+                        internals = self.compute_internals_for_prompt(pr, tok_pos, side=side)
+                        pr.internals[internals.token_ref] = internals
+                    except Exception as exc:
+                        pr.internals_errors[ref_key] = f"Internals capture failed: {type(exc).__name__}: {exc}"
+
+        effective_noise_floor = max(float(noise_floor_kl), _NOISE_FLOOR_MIN)
+        coverage, verdict = summarize_coverage_and_verdict(prompt_results, suite_source=suite_source)
+        fp_a = _fingerprint_ref(self.ref_a, preflight.model_a.fingerprint if preflight else None)
+        fp_b = _fingerprint_ref(self.ref_b, preflight.model_b.fingerprint if preflight else None)
+        run_fp = compute_run_fingerprint(
+            fp_a=fp_a,
+            fp_b=fp_b,
+            prompts_payload=[p.model_dump() for p in prompts],
+            sampling=sampling.model_dump(),
+            dtype=self.dtype,
+            extra={"strategy": h.strategy},
+        )
+
+        vram_used, vram_total = get_vram_stats(h.device)
+        done_progress = RunProgress(
+            stage="completed",
+            message=verdict,
+            completed_prompts=total,
+            total_prompts=total,
+            eta_sec=0.0,
+            vram_used_gb=vram_used,
+            vram_total_gb=vram_total,
+        )
+        self._emit_progress(on_progress, done_progress)
+
+        now = utcnow_iso()
+        return RunBundle(
+            run_id=rid,
+            mode="gpu_diff",
+            fingerprint=run_fp,
+            created_at=now,
+            updated_at=now,
+            status="completed",
+            progress=done_progress,
+            model_a=self.ref_a,
+            model_b=self.ref_b,
+            sampling=sampling,
+            thresholds=thresholds,
+            preflight=preflight,
+            verdict=verdict,
+            coverage=coverage,
+            noise_floor_kl=round(effective_noise_floor, 6),
+            prompts=prompt_results,
+            metadata={
+                "strategy": h.strategy,
+                "device": str(h.device),
+                "dtype": str(h.dtype),
+                "trust_remote_code": self.trust_remote_code,
+            },
+        )
+
+    def _rebranch_side(
+        self,
+        side: Literal["a", "b"],
+        prefix: list[int],
+        forced_token_id: int,
+        greedy_cfg: SamplingConfig,
+    ) -> _GenOutput:
+        h = self.handle
+        tok = h.get_tokenizer(side)
+        with h.use_model(side) as model:
+            vocab_size = ModelAccessor(model).vocab_size
+            if forced_token_id < 0 or forced_token_id >= vocab_size:
+                raise ValueError(
+                    f"forced_token_id={forced_token_id} out of range for side '{side}' vocab_size={vocab_size}"
+                )
+            return _generate_one(model, tok, prefix, greedy_cfg, h.device)
+
+    def rebranch(
+        self,
+        prompt_result: PromptDiffResult,
+        token_pos: int,
+        forced_token_id: int,
+        max_new_tokens: int = 64,
+        side: Literal["a", "b"] = "b",
+    ) -> RebranchResult:
+        """Force `forced_token_id` at `token_pos` on `side` and run greedy continuation on both A and B."""
+        if side not in ("a", "b"):
+            raise ValueError(f"side must be 'a' or 'b', got {side!r}")
+
+        comp_ids = (
+            prompt_result.completion_token_ids_a
+            if side == "a"
+            else prompt_result.completion_token_ids_b
+        )
+        if token_pos < 0 or token_pos > len(comp_ids):
+            raise ValueError(
+                f"token_pos={token_pos} out of range for side '{side}' completion length {len(comp_ids)}"
+            )
+
+        forced_id = int(forced_token_id)
+        if forced_id < 0:
+            raise ValueError(f"forced_token_id={forced_id} must be non-negative")
+
+        h = self.handle
+        # Fast pre-validation against min(vocab_a, vocab_b) when models are co-resident
+        if h.strategy != "sequential":
+            with h.use_model("a") as ma:
+                vocab_a = ModelAccessor(ma).vocab_size
+            with h.use_model("b") as mb:
+                vocab_b = ModelAccessor(mb).vocab_size
+            min_vocab = min(vocab_a, vocab_b)
+            if forced_id >= min_vocab:
+                raise ValueError(
+                    f"forced_token_id={forced_id} out of range for min(vocab_a={vocab_a}, vocab_b={vocab_b})={min_vocab}"
+                )
+
+        prefix = self._prompt_ids_for_side(prompt_result, side) + comp_ids[:token_pos] + [forced_id]
+        greedy_cfg = SamplingConfig(mode="greedy", k=1, max_new_tokens=int(max_new_tokens))
+
+        out_a = self._rebranch_side("a", prefix, forced_id, greedy_cfg)
+        out_b = self._rebranch_side("b", prefix, forced_id, greedy_cfg)
+
+        forced_text = _decode_single_token(h.get_tokenizer(side), forced_id)
+        return RebranchResult(
+            token_ref=f"{prompt_result.prompt_id}.{side}.t{token_pos}",
+            forced_token_id=forced_id,
+            forced_token_text=forced_text,
+            continuation_a=out_a.text,
+            continuation_b=out_b.text,
+            stop_reason_a=out_a.stop_reason,
+            stop_reason_b=out_b.stop_reason,
+            tokens_generated_a=len(out_a.token_ids),
+            tokens_generated_b=len(out_b.token_ids),
+        )
+
+    def unload(self) -> None:
+        """Free loaded models and clear GPU/MPS cache."""
+        if self._handle is not None:
+            self._handle.unload()
+            self._handle = None
