@@ -480,7 +480,9 @@ FL.explain = (() => {
    */
   const FINDINGS = {
     CHECKPOINT_NOT_FOUND: ["blocks", (m) => `${m} was not found`, "There is no model at this path. Check for a typo, or choose the folder again."],
-    CHECKPOINT_INVALID_FORMAT: ["blocks", (m) => `${m} is not a model DiffLens can load`, "The folder needs a config.json with weights, or a LoRA adapter."],
+    // One code for several causes. The engine's message names the cause, and its fix says what to do.
+    CHECKPOINT_INVALID_FORMAT: ["blocks", (m, r, f) => invalidFormat(m, f), (f) => f.fix_hint || "The folder needs a config.json with weights, or a LoRA adapter."],
+    CHECKPOINT_CONFIG_WARNING: ["training", (m, r, f) => `${m} has an extra ${f.details?.file || "config.json"} that cannot be read`, "The adapter does not use this file, so the comparison is not affected."],
     AMBIGUOUS_LOCAL_PATH_AS_HUB: ["blocks", (m) => `${m} could be a folder or a Hugging Face name`, "Use the full folder path, or check the Hugging Face name."],
     HF_HUB_UNVERIFIED_OFFLINE: ["speed", (m) => `${m} was not checked on Hugging Face`, "DiffLens could not reach the Hub, so it checks this model when the run starts."],
     FSDP_UNMERGED: ["blocks", (m) => `${m} is still split into training shards`, "Merge the FSDP shards into one checkpoint first."],
@@ -505,12 +507,24 @@ FL.explain = (() => {
     CROSS_HOST_REFUSED: ["blocks", () => "The models are on different machines", "Both models must be on the same machine. Copy one of them."],
   };
 
+  /** Why a folder is not a model DiffLens can load, from the engine's message. */
+  function invalidFormat(who, finding) {
+    const message = finding.message || "";
+    const file = finding.details?.file;
+    if (file && /cannot be read/.test(message)) return `The ${file} of ${who} cannot be read`;
+    if (/is a file, not a checkpoint directory/.test(message)) return `${who} is a file, not a model folder`;
+    if (/valid config\.json but no model weight files/.test(message)) return `${who} has a config.json but no weight files`;
+    if (/does not contain a recognized checkpoint format/.test(message)) return `${who} has no model files in its folder`;
+    return `${who} is not a model DiffLens can load`;
+  }
+
   /** One preflight finding in words. An unknown code falls back to the message from the engine. */
   function explainFinding(finding, report) {
     const who = { a: "Model A", b: "Model B" }[finding.side] || "a model";
     const entry = FINDINGS[finding.code];
     const scope = finding.severity === "fatal" ? "blocks" : entry?.[0] === "blocks" ? "comparison" : entry?.[0] || "comparison";
-    return { code: finding.code, scope, title: entry ? upper(entry[1](who, report)) : finding.message, meaning: entry ? entry[2] : finding.fix_hint || "", raw: finding.message, fix: finding.fix_hint || "" };
+    const meaning = !entry ? finding.fix_hint || "" : typeof entry[2] === "function" ? entry[2](finding) : entry[2];
+    return { code: finding.code, scope, title: entry ? upper(entry[1](who, report, finding)) : finding.message, meaning, raw: finding.message, fix: finding.fix_hint || "" };
   }
 
   const SCOPES = [["blocks", "Fix first"], ["comparison", "Can change answers"], ["training", "For your training"], ["speed", "Loading"]];

@@ -297,7 +297,7 @@ FL.RunView = class RunView {
       /not covered/.test(run.coverage?.untested_note || "") && ["Not tested", "Long conversations, many turns, and prompts outside this set"],
       // A finished run is saved with the time it finished. Any other run keeps the time it was created.
       ["Run", run.run_id],
-      [run.status === "completed" ? "Finished" : "Created", new Date(run.created_at).toLocaleString()],
+      [run.status === "completed" ? "Finished" : "Created", [new Date(run.created_at).toLocaleString(), FL.duration(run.duration_sec) && `took ${FL.duration(run.duration_sec)}`].filter(Boolean).join(", ")],
     ].filter(Boolean);
     return h("dl", { class: "facts" }, rows.map(([name, value]) => [h("dt", null, name), h("dd", null, value || "–")]));
   }
