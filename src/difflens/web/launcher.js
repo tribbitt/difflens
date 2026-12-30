@@ -1,7 +1,7 @@
 "use strict";
 
 /*
- * New comparison: two models or two files of saved outputs, the prompts, and the setup check.
+ * New comparison: two models or two eval files, the prompts, and the setup check.
  *
  * `app` gives it `api(path, options)`, `notify(text, kind)`, `openRun(id)` and `onMode(mode)`. The app owns the
  * host list and calls `setHosts`. Two modes share the page: "checkpoints" and "results".
@@ -60,7 +60,7 @@ FL.Launcher = class Launcher {
     const pair = (first, second, label, onclick) => h("div", { class: "card" }, first,
       h("div", { class: "model-divider" }, h("button", { type: "button", class: "btn swap", title: "Swap A and B", "aria-label": label, onclick }, icon("swap"))), second);
     const head = (title, note, ...rest) => h("div", { class: "launch-head" },
-      h("div", null, h("h1", { class: "launch-title" }, title), h("p", { class: "guide-note" }, note)), h("div", { class: "spacer" }), rest);
+      h("div", null, h("h1", { class: "launch-title" }, title), typeof note === "string" ? h("p", { class: "guide-note" }, note) : note), h("div", { class: "spacer" }), rest);
 
     // Models
     el.host = select({ label: "Run on", options: [["local", this.localName]], value: "local", cls: "is-quiet", onChange: () => this.changeHost() });
@@ -142,17 +142,17 @@ FL.Launcher = class Launcher {
         el.advanced),
       el.setup);
 
-    // Saved outputs
-    const outputs = (name, letter, role) => {
-      const title = `Answers ${letter.toUpperCase()}`;
-      return side(letter, title, role, box(path(name, title, `/path/to/results_${letter}.jsonl`, "is-large"), this.fileButton(name, `Choose answers ${letter.toUpperCase()}`, ["JSON Lines (*.jsonl;*.json)"])));
+    // Eval files
+    const evalFile = (name, letter, role) => {
+      const title = `Eval file ${letter.toUpperCase()}`;
+      return side(letter, title, role, box(path(name, title, `/path/to/results_${letter}.jsonl`, "is-large"), this.fileButton(name, `Choose eval file ${letter.toUpperCase()}`, ["JSON Lines (*.jsonl;*.json)"])));
     };
     el.resultsNote = h("p", { class: "launch-note", role: "status" });
     el.launchResults = h("button", { type: "submit", class: "btn btn-primary btn-large" }, "Compare");
     el.results = h("form", { class: "launch-form", novalidate: true, hidden: true, onsubmit: (ev) => { ev.preventDefault(); this.launchResults(); } },
-      head("Compare saved answers", "Use this when you already have the answers of both models in files. No model loads."),
+      head("Compare eval files", h("p", { class: "hint" }, "Compare two JSONL output files without loading models")),
       h("div", { class: "launch-main" },
-        pair(outputs("resultsA", "a", "Baseline"), outputs("resultsB", "b", "Candidate"), "Swap answers A and answers B", () => this.swap("resultsA", "resultsB")),
+        pair(evalFile("resultsA", "a", "Baseline"), evalFile("resultsB", "b", "Candidate"), "Swap eval file A and eval file B", () => this.swap("resultsA", "resultsB")),
         h("section", { class: "card prompt-set", "aria-label": "Checks" },
           h("div", { class: "prompt-set-head" }, h("div", null, h("h2", null, "Checks", h("span", { class: "tag" }, " · Optional")),
             h("p", { class: "hint" }, "Add checks from a suite file, or use the results in the files."))),
@@ -169,7 +169,7 @@ FL.Launcher = class Launcher {
             h("dt", null, h("code", null, "tag")), h("dd", null, "guard (must keep working) or target (should improve)"),
             h("dt", null, h("code", null, "passed")), h("dd", null, "true or false, if already scored")),
           h("pre", { class: "text-block" }, '{"id": "q1", "prompt": "…",\n "output": "…", "passed": true}'),
-          h("p", { class: "hint" }, "Saved answers have no X-ray.")),
+          h("p", { class: "hint" }, "Eval files have no X-ray.")),
         h("div", { class: "setup-foot" }, el.resultsNote, el.launchResults)));
 
     FL.fill(this.root, el.checkpoints, el.results);
@@ -294,6 +294,24 @@ FL.Launcher = class Launcher {
 
   // ---------------------------------------------------------------- models
 
+  /**
+   * The model of a run, as text for an input. A run that started in a terminal can have a relative path. That means
+   * another folder here, or a Hugging Face name, so use the full path that the run saved.
+   */
+  static inputOf(model) { return model.kind === "local" && !/^[~/]/.test(model.raw) ? model.path : model.raw; }
+
+  /** The same for a name from the run list, which has no full paths. The run itself has them. */
+  async fullRef(ref) {
+    const row = /^[~/]|^[\w.@-]{2,}:/.test(ref) ? null : this.runs.find((r) => r.model_a === ref || r.model_b === ref);
+    if (!row) return ref;
+    try {
+      const run = await this.app.api(`/api/runs/${encodeURIComponent(row.run_id)}`);
+      return FL.Launcher.inputOf(row.model_a === ref ? run.model_a : run.model_b);
+    } catch {
+      return ref; // the setup check says if this is not a model
+    }
+  }
+
   setModel(name, value) {
     this.el[name].value = value;
     this.changed();
@@ -344,8 +362,8 @@ FL.Launcher = class Launcher {
       const ids = [this.idOf(a), this.idOf(b)];
       if (mode !== "results_diff" && ids.every((id) => known.has(id)) && !pairs.has(ids.join("\n"))) pairs.set(ids.join("\n"), [a, b]);
     }
-    const pick = (a, b) => {
-      [el.modelA.value, el.modelB.value] = [a, b];
+    const pick = async (a, b) => {
+      [el.modelA.value, el.modelB.value] = await Promise.all([this.fullRef(a), this.fullRef(b)]);
       this.changed();
       el.launch.focus();
     };
@@ -365,17 +383,18 @@ FL.Launcher = class Launcher {
   recentItems(name) {
     const chosen = this.idOf(this.el[name].value);
     return this.recentFor(name).map((m) => ({
-      text: FL.modelName(m.ref), note: m.is_lora ? "adapter" : m.model_type, checked: this.idOf(m.ref) === chosen, onPick: () => this.setModel(name, m.ref),
+      text: FL.modelName(m.ref), note: m.is_lora ? "adapter" : m.model_type, checked: this.idOf(m.ref) === chosen, onPick: async () => this.setModel(name, await this.fullRef(m.ref)),
     }));
   }
 
   /** Quick picks for an empty card. A pick moves the focus to what is left to do, because its chip goes away. */
   picks(name) {
     const { h } = FL;
-    const pick = (m) => {
+    const pick = async (m) => {
+      const ref = await this.fullRef(m.ref);
       // An adapter is almost always compared with the model it was trained on.
       if (name === "modelB" && m.is_lora && m.base && !this.el.modelA.value.trim()) this.el.modelA.value = m.base;
-      this.setModel(name, m.ref);
+      this.setModel(name, ref);
       const { modelA, modelB, launch } = this.el;
       ([modelA, modelB].find((input) => !input.value.trim()) || launch).focus();
     };
@@ -492,9 +511,12 @@ FL.Launcher = class Launcher {
     this.fromRun = run;
     const host = [run.model_a, run.model_b].find((m) => m.kind === "ssh")?.host || "local";
     if (host !== el.host.value && this.hosts.some((x) => x.host === host)) { el.host.value = host; this.changeHost(); }
-    el.modelA.value = run.model_a.raw;
-    el.modelB.value = run.model_b.raw;
-    el.base.value = run.model_b.base_model || run.model_a.base_model || "";
+    const { inputOf } = FL.Launcher;
+    el.modelA.value = inputOf(run.model_a);
+    el.modelB.value = inputOf(run.model_b);
+    // The base is saved as it was typed. It is often Model A, whose full path is known.
+    const base = run.model_b.base_model || run.model_a.base_model || "";
+    el.base.value = base === run.model_a.raw ? el.modelA.value : base;
     const meta = run.metadata || {};
     const dtype = { "torch.bfloat16": "bf16", "torch.float16": "fp16", "torch.float32": "fp32" }[meta.dtype] || meta.dtype; // the engine stores the torch name
     if (["bf16", "fp16", "fp32"].includes(dtype)) el.dtype.value = dtype;
@@ -786,7 +808,7 @@ FL.Launcher = class Launcher {
   renderResults() {
     const { el } = this;
     const [a, b] = [el.resultsA.value.trim(), el.resultsB.value.trim()];
-    const blocker = !a || !b ? (a ? "Choose answers B." : b ? "Choose answers A." : "Choose two files.") : null;
+    const blocker = !a || !b ? (a ? "Choose eval file B." : b ? "Choose eval file A." : "Choose two eval files.") : null;
     el.launchResults.disabled = this.isLaunching || blocker !== null;
     el.launchResults.textContent = this.isLaunching ? "Comparing" : "Compare";
     el.resultsNote.classList.toggle("is-bad", Boolean(this.resultsError));

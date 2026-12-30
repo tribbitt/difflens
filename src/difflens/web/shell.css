@@ -124,7 +124,8 @@ html, body, .app { height: 100%; overflow: hidden; }
 }
 .launch-head { grid-column: 1 / -1; display: flex; align-items: flex-end; gap: var(--s4); }
 .launch-title { font-size: var(--fs-display); line-height: 28px; }
-.run-on { display: flex; align-items: center; gap: var(--s1); flex: none; min-height: var(--h-control); margin-right: -7px; white-space: nowrap; }
+.run-on { display: flex; align-items: center; gap: var(--s1); flex: none; min-height: var(--h-control); white-space: nowrap; }
+.run-on > .select:not([hidden]) { margin-right: -7px; } /* the text ends at the edge of the card */
 .launch-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s4); }
 .host-note.is-warn { color: var(--warn); }
 

@@ -368,7 +368,7 @@
   }
 
   async function exportRun(runId) {
-    const name = `${runId}.html`;
+    const name = `difflens-${runId}.html`;
     try {
       const html = await api(`/api/runs/${encodeURIComponent(runId)}/export.html`);
       const saved = await FL.desktop.saveFile(name, html);
@@ -425,7 +425,7 @@
 
   /** Where and how the models ran, such as ["local", "mps", "float32"]. */
   function runtime(run) {
-    if (run.mode === "results_diff") return ["saved answers"];
+    if (run.mode === "results_diff") return ["eval files"];
     const plan = run.preflight?.execution_plan;
     const meta = run.metadata || {};
     const dtype = String(meta.dtype || plan?.dtype || "").replace("torch.", "");
@@ -443,7 +443,7 @@
     if (page !== "run") {
       setTitle("New comparison");
       fill(byId("topbar"), h("span", { class: "topbar-title" }, "New comparison"),
-        FL.controls.segmented("Compare", [["checkpoints", "Models"], ["results", "Saved answers", "Compare answers from files. No model loads."]], launcher.mode, (mode) => launcher.setMode(mode)),
+        FL.controls.segmented("Compare", [["checkpoints", "Models"], ["results", "Eval files", "Compare two JSONL output files without loading models"]], launcher.mode, (mode) => launcher.setMode(mode)),
         h("div", { class: "spacer" }), search);
       return;
     }
@@ -494,7 +494,7 @@
     const add = (group, text, run, note, key) => list.push({ group, text, run, note, key });
     if (page === "run") list.push(...(view?.searchCommands?.() || []));
     add("Go to", "New comparison", () => { location.hash = "#new"; });
-    add("Go to", "Compare saved answers", () => { location.hash = "#new"; launcher.setMode("results"); });
+    add("Go to", "Compare eval files", () => { location.hash = "#new"; launcher.setMode("results"); });
     add("Go to", "Keyboard shortcuts", openShortcuts, "", "?");
     for (const [theme, name] of Object.entries(THEMES)) if (theme !== prefs.get("theme")) add("Settings", `Use the ${name.toLowerCase()} theme`, () => setTheme(theme));
     add("Settings", `Turn guide notes ${prefs.get("guide") ? "off" : "on"}`, toggleGuide);

@@ -106,7 +106,7 @@ FL.XrayPanel = class XrayPanel {
   oddsSection(odds) {
     const { h, charts, icon } = FL;
     const action = this.view.canCompute && ((row) => h("button", {
-      type: "button", class: "btn btn-icon", title: "Try this token. Both models continue from it.", "aria-label": `Try ${FL.explain.tokenName(row.text)}`,
+      type: "button", class: "btn btn-icon", title: "Force this token & continue", "aria-label": `Try ${FL.explain.tokenName(row.text)}`,
       disabled: this.rebranch?.status === "running", onclick: () => this.tryToken(row.id),
     }, icon("branch")));
     return this.section("Top choices", { note: "odds" },
@@ -253,7 +253,7 @@ FL.XrayPanel = class XrayPanel {
       t.is_rank1_flip && ["Rank", `A's first choice is ${t.rank_of_a_top1_in_b ?? "–"} in B. B's is ${t.rank_of_b_top1_in_a ?? "–"} in A.`],
       shape && ["Layers", pair(shape.layersA, shape.layersB)],
       shape && ["Hidden size", pair(shape.hiddenA, shape.hiddenB)],
-      FL.isNum(d?.dla_residual_rel_error) && ["Block split error", pct(d.dla_residual_rel_error)],
+      d?.dla_available !== false && FL.isNum(d?.dla_residual_rel_error) && ["Block split error", pct(d.dla_residual_rel_error)],
       d && ["Evidence", `evidence_type: ${d.evidence_type}`],
       run.verdict && ["Engine verdict", FL.arrows(run.verdict)],
     ].filter(Boolean);

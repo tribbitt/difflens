@@ -403,7 +403,7 @@ FL.RunView = class RunView {
       this.promptBlock(p, format),
       this.answers(p),
       this.checks(p),
-      this.tokens.length ? this.tokenSection(p) : h("p", { class: "hint" }, this.run.mode === "results_diff" ? "Saved answers have no token scores. Compare the models to get them." : "No token scores."));
+      this.tokens.length ? this.tokenSection(p) : h("p", { class: "hint" }, this.run.mode === "results_diff" ? "Eval files have no token scores. Compare the models to get them." : "No token scores."));
   }
 
   /** One line, because the chat format can change every answer. Its button shows the prompt and the full sentence `text`. */
@@ -595,9 +595,9 @@ FL.RunView = class RunView {
       this.sectionHead(["Token agreement ", h("span", { class: "agreement" }, explain.agreement(p).text, mean.kl !== null && h("span", { class: "muted", title: `${mean.label}. ${mean.detail}` }, ` · KL ${kl(mean.kl)}`))], "lockstep",
         reasoning && h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: skipThink, onchange: (ev) => this.setView({ skipThink: ev.target.checked }) }), "Skip reasoning"),
         steps > 0 && h("div", { class: "stepper" },
-          h("button", { type: "button", class: "btn btn-icon", title: "Previous disagreement (p)", "aria-label": "Previous disagreement", onclick: () => this.stepDisagreement(-1) }, icon("chevron", "is-left")),
-          this.stepLabel = h("span", { "aria-live": "polite" }),
-          h("button", { type: "button", class: "btn btn-icon", title: "Next disagreement (n)", "aria-label": "Next disagreement", onclick: () => this.stepDisagreement(1) }, icon("chevron")))),
+          h("button", { type: "button", class: "btn btn-icon", title: "Jump to previous token where models disagreed (p)", "aria-label": "Previous flip", onclick: () => this.stepDisagreement(-1) }, icon("chevron", "is-left")),
+          this.stepLabel = h("span", { "aria-live": "polite", title: "A flip is a token where models disagreed" }),
+          h("button", { type: "button", class: "btn btn-icon", title: "Jump to next token where models disagreed (n)", "aria-label": "Next flip", onclick: () => this.stepDisagreement(1) }, icon("chevron")))),
       h("p", { class: "guide-note" }, explain.lockstepContext(p, this.run)),
       reasoning && charts.headline(reasoning),
       this.momentsBox,
@@ -624,7 +624,7 @@ FL.RunView = class RunView {
       return;
     }
     /** What a click does. An icon marks the tokens whose layers are saved. */
-    const action = (entry) => (entry.isReady ? "Show layers" : this.canCompute ? "Load layers" : "Show the odds");
+    const action = (entry) => (entry.isReady ? "Layer details saved — click to inspect" : this.canCompute ? "Load layers" : "Show the odds");
     FL.fill(this.momentsBox,
       h("h4", null, "Biggest differences"), FL.charts.guideNote("moments"),
       h("div", { class: "moment-list" }, list.map((entry, i) => {
@@ -633,7 +633,7 @@ FL.RunView = class RunView {
         return h("button", {
           type: "button", class: "moment", "aria-label": `Token ${t.pos + 1}. ${insights.plainText(entry.headline)} ${entry.level.label}. ${action(entry)}.`, title: `Token ${t.pos + 1}: ${entry.level.label.toLowerCase()}. ${action(entry)}.`, "data-pos": t.pos,
           "aria-current": String(this.isXrayOpen && t.pos === this.state.pos), onclick: () => this.openToken(entry.ref),
-        }, h("span", { class: "moment-rank" }, `#${i + 1}`), h("span", { class: "moment-pair" }, pair), entry.isReady && icon("layers"));
+        }, h("span", { class: "moment-rank" }, `#${i + 1}`), h("span", { class: "moment-pair" }, pair), entry.isReady && h("span", { class: "moment-saved", role: "img", title: action(entry), "aria-label": action(entry) }, icon("layers")));
       })));
   }
 
@@ -797,7 +797,7 @@ FL.RunView = class RunView {
     if (!this.stepLabel) return;
     const list = this.tokens.filter((t) => this.isDisagreement(t));
     const at = list.findIndex((t) => t.pos === this.state.pos);
-    this.stepLabel.textContent = at < 0 ? FL.plural(list.length, "disagreement") : `${at + 1} of ${list.length}`;
+    this.stepLabel.textContent = at < 0 ? FL.plural(list.length, "flip") : `Flip ${at + 1} of ${list.length}`;
   }
 
   stepToken(dir) {
@@ -820,7 +820,7 @@ FL.RunView = class RunView {
       const found = next(list[i], dir > 0 ? -1 : Infinity);
       if (found) { this.selectPrompt(list[i].prompt_id); this.setToken(found.pos, { reveal: true, card: !this.isXrayOpen }); return; }
     }
-    this.notify(dir > 0 ? "No more disagreements" : "No earlier disagreements");
+    this.notify(dir > 0 ? "No more flips" : "No earlier flips");
   }
 
   // ---------------------------------------------------------------- X-ray panel
@@ -911,7 +911,7 @@ FL.RunView = class RunView {
   static MARK_OVERLAP = 0.25;
 
   static KEYS = [
-    ["j / k", "Next or previous prompt"], ["n / p", "Next or previous disagreement"], ["← / →", "Move by one token, or by one layer in a chart"],
+    ["j / k", "Next or previous prompt"], ["n / p", "Next or previous flip, where models disagreed"], ["← / →", "Move by one token, or by one layer in a chart"],
     ["i", "Open or close the X-ray"], ["Enter", "X-ray the selected token"], ["e", "Try another token (in the X-ray)"],
     ["x", "Pin the prompt to a suite file"], ["a", "Annotate the prompt"], ["Esc", "Close the open form or panel"],
   ];

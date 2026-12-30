@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import random
 import re
+import shlex
+import subprocess
+import sys
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +22,7 @@ from difflens import (
     EXIT_OK,
     EXIT_REGRESSION_BREACH,
     EXIT_RUNTIME_ERROR,
+    EXIT_USAGE_ERROR,
     __version__,
 )
 from difflens.api import _engine_cache_key, create_app
@@ -37,6 +44,7 @@ from difflens.schemas import (
     PromptDiffResult,
     PromptItem,
     RebranchResult,
+    RemedyOption,
     RunBundle,
     RunProgress,
     SegmentSpan,
@@ -511,7 +519,18 @@ def test_cli_diff_plan_from_run_async_and_cross_host(tmp_path: Path, monkeypatch
     res_async = runner.invoke(cli_app, ["diff", str(ckpt_a), str(ckpt_b), "--async", "--json"])
     assert res_async.exit_code == EXIT_OK, res_async.stdout
     async_data = json.loads(res_async.stdout)
-    assert async_data == {"run_id": "run_async01", "status": "queued", "eta_sec": 12.5}
+    assert async_data == {
+        "ok": True,
+        "run_id": "run_async01",
+        "status": "queued",
+        "eta_sec": 12.5,
+        "reused_cache": False,
+        "warnings": [],
+        "next_actions": [
+            "difflens wait run_async01 --timeout 100 --json",
+            "difflens status run_async01 --json",
+        ],
+    }
 
     # status --json
     res_st = runner.invoke(cli_app, ["status", "run_async01", "--json"])
@@ -544,8 +563,8 @@ def test_cli_show_lens_snippet_annotate_pin_export_doctor_skill(
     assert "untrusted_model_output" in d_show["top_prompts"][0]["divergence_window"]["window_text"]
     assert Path(d_show["run_file"]).is_file()
 
-    # show <run_id> <token_ref> --lens --json
-    r_lens = runner.invoke(cli_app, ["show", "run_cli01", "g1.b.t1", "--lens", "--json"])
+    # show <run_id> <token_ref> --lens --full --json
+    r_lens = runner.invoke(cli_app, ["show", "run_cli01", "g1.b.t1", "--lens", "--full", "--json"])
     assert r_lens.exit_code == EXIT_OK, r_lens.stdout
     d_lens = json.loads(r_lens.stdout)
     assert d_lens["evidence_type"] == "observational"
@@ -871,8 +890,8 @@ def test_cli_show_full_and_lens_json_untrusted_wrappers(
     assert "untrusted_model_output" in d_pfull["text_b"]
     assert "untrusted_model_output" in d_pfull["segments_b"][0]["text"]
 
-    # Token-level --lens --json
-    r_lens = runner.invoke(cli_app, ["show", "run_wrap01", "g1.b.t1", "--lens", "--json"])
+    # Token-level --lens --full --json
+    r_lens = runner.invoke(cli_app, ["show", "run_wrap01", "g1.b.t1", "--lens", "--full", "--json"])
     assert r_lens.exit_code == EXIT_OK, r_lens.stdout
     d_lens = json.loads(r_lens.stdout)
     assert "untrusted_model_output" in d_lens["token_a_text"]
@@ -998,6 +1017,17 @@ def test_cli_wait_fail_on_regression_and_infra_exit_codes(
     monkeypatch.setattr(jobs_mod, "wait_for_job", lambda rid, timeout_sec=300.0, store=None: nf_bundle)
     r_nf = runner.invoke(cli_app, ["wait", "run_wait_nf", "--fail-on-regression", "--json"])
     assert r_nf.exit_code == EXIT_REGRESSION_BREACH
+
+    # A prompt that could not run -> exit 10 too, and the summary names it
+    fp_bundle = _make_rich_bundle("run_wait_fp")
+    fp_bundle.coverage.guard_regressions = 0
+    fp_bundle.coverage.failed_prompts = 1
+    fp_bundle.prompts[1].error = "TemplateError: system role is not supported"
+    store.save_run(fp_bundle)
+    monkeypatch.setattr(jobs_mod, "wait_for_job", lambda rid, timeout_sec=300.0, store=None: fp_bundle)
+    r_fp = runner.invoke(cli_app, ["wait", "run_wait_fp", "--fail-on-regression", "--json"])
+    assert r_fp.exit_code == EXIT_REGRESSION_BREACH
+    assert json.loads(r_fp.stdout)["failed_prompts"] == {"t1": "TemplateError: system role is not supported"}
 
     # 4) Failed run with preflight/VRAM/lease/SSH error -> exit 11
     infra_bundle = _make_rich_bundle("run_wait_infra")
@@ -1475,3 +1505,600 @@ def test_b1_b2_b3_run_summary_outcomes_prefs_and_recent_models(
     assert "org/tiny-lm" in refs
     assert refs["org/tiny-lm"]["source"] == "hf_cache"
     assert refs["org/tiny-lm"]["model_type"] == "llama"
+
+
+# ---------------------------------------------------------------------------
+# LLM-nativeness: run discovery, truthful errors, bounded output
+# ---------------------------------------------------------------------------
+
+
+ENVELOPE_KEYS = {"ok", "error_code", "message", "suggested_command", "next_actions", "remedies", "error"}
+
+
+def _invoke_json(*args: str) -> tuple[int, dict[str, Any]]:
+    res = runner.invoke(cli_app, [*args, "--json"])
+    return res.exit_code, json.loads(res.stdout)
+
+
+def _assert_error(payload: dict[str, Any], code: str) -> None:
+    assert ENVELOPE_KEYS <= set(payload)
+    assert payload["ok"] is False
+    assert payload["error_code"] == payload["error"]["error_code"] == code
+    assert payload["message"] == payload["error"]["message"] != ""
+
+
+@pytest.fixture
+def cli_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RunStore:
+    home = tmp_path / "home"
+    monkeypatch.setenv("DIFFLENS_HOME", str(home))
+    return RunStore(home=home)
+
+
+@pytest.fixture
+def fake_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "difflens.preflight.detect_local_gpus",
+        lambda: [GpuInfo(index=0, name="Mock GPU", total_vram_gb=24.0, free_vram_gb=20.0, backend="cuda")],
+    )
+
+
+@pytest.mark.parametrize("command", [["list"], ["runs"], ["status"]])
+def test_cli_run_discovery_commands(cli_store: RunStore, command: list[str]) -> None:
+    code, empty = _invoke_json(*command)
+    assert code == EXIT_OK
+    assert empty["runs"] == [] and empty["next_actions"]
+
+    old = _make_rich_bundle("run_old")
+    old.created_at = "2026-01-01T00:00:00+00:00"
+    new = _make_rich_bundle("run_new")
+    new.created_at = "2026-01-02T00:00:00+00:00"
+    new.coverage.regressions_total = 0
+    cli_store.save_run(old)
+    cli_store.save_run(new)
+
+    code, data = _invoke_json(*command)
+    assert code == EXIT_OK
+    assert [r["run_id"] for r in data["runs"]] == ["run_new", "run_old"]
+    assert set(data["runs"][0]) >= {
+        "run_id", "status", "model_a", "model_b", "verdict", "outcomes", "regressions_total", "top_kl", "created_at",
+    }  # fmt: skip
+    assert data["runs"][1]["outcomes"]["broke"] == 1
+    assert data["has_more"] is False
+    # The newest run first, then the newest run that has regressions
+    assert data["next_actions"] == ["difflens show run_new --json", "difflens show run_old --json"]
+
+    plain = runner.invoke(cli_app, command)
+    assert plain.exit_code == EXIT_OK
+    assert "run_new" in plain.stdout and "run_old" in plain.stdout
+
+
+def test_cli_list_limit_and_dead_worker(cli_store: RunStore) -> None:
+    dead = _make_rich_bundle("run_dead")
+    dead.status = "running"
+    dead.worker_pid = 999999
+    cli_store.save_run(dead)
+    done = _make_rich_bundle("run_done")
+    done.created_at = "2020-01-01T00:00:00+00:00"
+    cli_store.save_run(done)
+
+    code, data = _invoke_json("list", "--limit", "1")
+    assert code == EXIT_OK
+    assert [(r["run_id"], r["status"]) for r in data["runs"]] == [("run_dead", "failed")]
+    assert data["has_more"] is True
+
+
+def test_cli_bare_skill_prints_the_same_text_as_show() -> None:
+    bare = runner.invoke(cli_app, ["skill"])
+    assert bare.exit_code == EXIT_OK
+    assert bare.stdout == runner.invoke(cli_app, ["skill", "show"]).stdout
+    assert bare.stdout.startswith("---\nname: difflens")
+
+
+def test_skill_commands_exist_in_the_cli() -> None:
+    """Every command and flag that the skill shows must be real, so an agent can copy it."""
+    from typer.main import get_command
+
+    from difflens.skill import read_skill_text
+
+    text = read_skill_text()
+    assert len(text.splitlines()) < 100
+    root = get_command(cli_app)
+    lines = [ln for block in re.findall(r"```bash\n(.*?)```", text, re.DOTALL) for ln in block.splitlines() if ln.strip()]
+    lines += re.findall(r"`(difflens [^`]+)`", text)
+    assert len(lines) > 15
+    for line in lines:
+        program, command, *words = shlex.split(line)
+        assert program == "difflens"
+        flags = {opt for param in root.commands[command].params for opt in param.opts}  # type: ignore[attr-defined]
+        assert {w for w in words if w.startswith("--")} <= flags, line
+
+
+@pytest.mark.parametrize("args", [[], ["--port", "9001"]])
+def test_cli_bare_command_in_a_pipe_prints_a_hint(tmp_path: Path, args: list[str]) -> None:
+    """Without a terminal, no window and no server may start, because an agent would wait forever."""
+    res = subprocess.run(
+        [sys.executable, "-m", "difflens.cli", *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "DIFFLENS_HOME": str(tmp_path)},
+    )
+    assert res.returncode == EXIT_OK, res.stderr
+    for command in ("difflens list --json", "difflens skill", "difflens check", "difflens diff", "difflens serve --no-open"):
+        assert command in res.stdout
+
+
+@pytest.mark.parametrize(
+    ("ref", "suggested"),
+    [
+        ("g1.b.t999", "difflens show run_nf g1.b.t1 --lens --json"),
+        ("g1.a.t1", "difflens show run_nf g1.b.t1 --lens --json"),  # scores exist only for side b
+        ("t1.b.t0", "difflens show run_nf t1 --json"),  # this prompt has no token scores
+        ("g9.b.t0", None),
+        ("g9", None),
+        ("g1.t1", "difflens show run_nf g1.b.t1 --json"),
+    ],
+)
+def test_cli_show_unknown_ref_fails(cli_store: RunStore, ref: str, suggested: str | None) -> None:
+    cli_store.save_run(_make_rich_bundle("run_nf"))
+    code, data = _invoke_json("show", "run_nf", ref, "--lens")
+    assert code == EXIT_RUNTIME_ERROR
+    _assert_error(data, "NOT_FOUND")
+    assert data["available_prompt_ids"] == ["g1", "t1"]
+    if ref != "t1.b.t0":
+        assert data["available_token_refs"] == ["g1.b.t1", "g1.b.t0"]
+    if suggested is not None:
+        assert data["suggested_command"] == suggested
+    # The suggested command must work
+    assert runner.invoke(cli_app, shlex.split(data["suggested_command"])[1:]).exit_code == EXIT_OK
+
+    plain = runner.invoke(cli_app, ["show", "run_nf", ref])
+    assert plain.exit_code == EXIT_RUNTIME_ERROR
+    assert "Try: difflens show run_nf" in plain.stderr
+
+
+def test_cli_errors_share_one_envelope(cli_store: RunStore, tmp_path: Path) -> None:
+    cli_store.save_run(_make_rich_bundle("run_env"))
+    for args in (["show", "nope"], ["status", "nope"], ["wait", "nope"], ["export", "nope"], ["annotate", "nope", "g1"], ["pin", "nope", "g1"]):
+        code, data = _invoke_json(*args)
+        assert code == EXIT_RUNTIME_ERROR, args
+        _assert_error(data, "RUN_NOT_FOUND")
+        assert data["suggested_command"] == "difflens list --json"
+        assert data["available_run_ids"] == ["run_env"]
+
+    for args in (["annotate", "run_env", "g9"], ["pin", "run_env", "g9", "--suite", str(tmp_path / "s.jsonl")]):
+        code, data = _invoke_json(*args)
+        assert code == EXIT_RUNTIME_ERROR, args
+        _assert_error(data, "NOT_FOUND")
+
+    # Errors from the argument parser
+    for args, suggested in (
+        (["show"], "difflens list --json"),
+        (["lst"], "difflens list --json"),
+        (["check", "a"], "difflens check --help"),
+        (["list", "--bogus"], "difflens list --help"),
+        (["check", "a", "b", "--dtype", "int4"], "difflens check --help"),
+        (["diff", "--results", "a.jsonl,b.jsonl"], "difflens diff --help"),
+        (["diff"], "difflens diff --help"),
+    ):
+        code, data = _invoke_json(*args)
+        assert code == EXIT_USAGE_ERROR, args
+        _assert_error(data, "USAGE_ERROR")
+        assert data["suggested_command"] == suggested
+
+    # --lens and --snippet without a token ref
+    for args in (["run_env", "--lens"], ["run_env", "g1", "--lens"]):
+        code, data = _invoke_json("show", *args)
+        assert code == EXIT_USAGE_ERROR
+        _assert_error(data, "USAGE_ERROR")
+        assert data["suggested_command"] == "difflens show run_env g1.b.t1 --lens --json"
+
+
+def test_cli_wait_failed_run_keeps_remedies(cli_store: RunStore) -> None:
+    failed = _make_rich_bundle("run_oom")
+    failed.status = "failed"
+    failed.error = StructuredError(
+        error_code="OUT_OF_MEMORY",
+        message="CUDA out of memory",
+        remedies=[RemedyOption(flag="--sequential", preserves_measurement=True, note="One model at a time.")],
+    )
+    cli_store.save_run(failed)
+    code, data = _invoke_json("wait", "run_oom")
+    assert code == EXIT_INFRA_OR_PREFLIGHT
+    _assert_error(data, "OUT_OF_MEMORY")
+    assert data["remedies"][0]["flag"] == "--sequential"
+    assert data["run_id"] == "run_oom" and data["status"] == "failed"
+
+
+def test_cli_check_is_never_ok_and_unsafe(cli_store: RunStore, fake_gpu: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    ckpt = tmp_path / "ckpt"
+    _write_fake_checkpoint(ckpt)
+
+    # A Hub ID that does not exist looks like one that is not downloaded yet
+    code, data = _invoke_json("check", "no-such-org/no-such-model", str(ckpt))
+    assert code == EXIT_INFRA_OR_PREFLIGHT
+    _assert_error(data, "PREFLIGHT_UNVERIFIED")
+    assert "no-such-org/no-such-model" in data["message"]
+    assert data["execution_plan"]["safe"] is False
+    assert data["suggested_command"] == "hf download no-such-org/no-such-model config.json"
+
+    code, data = _invoke_json("check", str(tmp_path / "missing"), str(ckpt))
+    assert code == EXIT_INFRA_OR_PREFLIGHT
+    _assert_error(data, "PREFLIGHT_FAILED")
+    assert data["execution_plan"]["safe"] is False
+    assert any(f["code"] == "CHECKPOINT_NOT_FOUND" for f in data["findings"])
+
+    code, plan = _invoke_json("diff", "no-such-org/no-such-model", str(ckpt), "--plan")
+    assert code == EXIT_INFRA_OR_PREFLIGHT
+    assert plan["ok"] is False and plan["execution_plan"]["safe"] is False
+
+    code, data = _invoke_json("check", str(ckpt), str(ckpt), "--dtype", "float32")
+    assert code == EXIT_OK
+    assert data["ok"] is True and data["execution_plan"]["safe"] is True
+    assert data["execution_plan"]["dtype"] == "fp32"
+    assert data["next_actions"] == [f"difflens diff {ckpt} {ckpt} --dtype fp32 --async --json"]
+
+
+def _make_deep_internals(gaps: list[float], *, summary: str, split: int) -> TokenInternals:
+    n = len(gaps)
+    totals = [0.1 * (i % 5) - 0.2 for i in range(n)]
+    totals[-1] = -3.0
+    return TokenInternals(
+        token_ref="g1.b.t1",
+        prompt_id="g1",
+        side="b",
+        token_pos=1,
+        token_a_id=101,
+        token_a_text='{"city":',
+        token_b_id=202,
+        token_b_text="Sure!",
+        delta_logit_lens=[
+            LayerLensPoint(
+                layer=i, logit_a_token_a=1.0, logit_a_token_b=1.0, logit_b_token_a=1.0, logit_b_token_b=1.0 + g,
+                delta_logit_diff=g, top_promoted_token="Sure!", top_demoted_token='{"city":',
+            )
+            for i, g in enumerate(gaps)
+        ],  # fmt: skip
+        inflection_layer=split,
+        inflection_summary=summary,
+        residual_shift=[LayerResidualPoint(layer=i, norm_a=1.0, norm_b=1.0, l2_delta=float(i)) for i in range(n)],
+        block_dla=[LayerDLAPoint(layer=i, attn_delta_logit=0.0, mlp_delta_logit=t, total_delta_logit=t) for i, t in enumerate(totals)],
+        dla_summary=f"Peak: L{n - 1} MLP (16% of logit shift)",
+        peak_layer_band=[n - 1],
+    )
+
+
+def test_cli_lens_json_is_bounded_and_full_is_complete(cli_store: RunStore) -> None:
+    bundle = _make_rich_bundle("run_lens")
+    # The largest single step is at L21, but the gap grows long before it
+    gaps = [0.1 * i for i in range(14)] + [2.8, 2.9, 3.7, 3.8, 6.5, 5.5, 10.1, 15.6, 16.0, 14.1, 16.5, 17.9, 19.3, 16.7, 16.0, 11.9]
+    bundle.prompts[0].internals = {
+        "g1.b.t1": _make_deep_internals(gaps, summary="Flat L0-L20 -> Splits at L21 (+5.50 logit)", split=21)
+    }
+    bundle.prompts[0].lockstep_tokens[1].top_k_a = [
+        TokenCandidate(token_id=i, token_text=f"tok{i}", prob=0.1 / (i + 1), rank=i + 1) for i in range(20)
+    ]
+    cli_store.save_run(bundle)
+
+    res = runner.invoke(cli_app, ["show", "run_lens", "g1.b.t1", "--lens", "--json"])
+    assert res.exit_code == EXIT_OK, res.output
+    assert len(res.stdout) < 2600
+    data = json.loads(res.stdout)
+    assert data["ok"] is True
+    assert data["evidence_type"] == "observational"
+    assert data["token_a"] == {"token_id": 101, "untrusted_model_output": '{"city":'}
+    assert data["token_b"] == {"token_id": 202, "untrusted_model_output": "Sure!"}
+    assert len(data["top_k_a"]) == 5 and data["top_k_a"][0]["untrusted_model_output"] == "tok0"
+    assert data["kl"] == 2.45
+    # Old runs named the layer with the largest step (L21). The gap stays at its final scale from L20.
+    assert data["inflection_layer"] == 20
+    assert data["largest_step_layer"] == 21
+    assert data["inflection_summary"].startswith("Not flat L0-L19 (gap up to 6.50) -> Splits at L20 (gap +10.10 logit")
+    assert "-3.00" in data["dla_summary"] and "against token_b" in data["dla_summary"]
+    assert [c["layer"] for c in data["layer_checkpoints"]] == [0, 19, 20, 26, 29]
+    assert all(x["total"] > 0 for x in data["layers_toward_token_b"]) and len(data["layers_toward_token_b"]) == 3
+    assert all(x["total"] < 0 for x in data["layers_toward_token_a"]) and data["layers_toward_token_a"][0]["layer"] == 29
+    assert not {"delta_logit_lens", "residual_shift", "block_dla"} & set(data)
+    assert data["next_actions"][0] == "difflens show run_lens g1.b.t1 --lens --full --json"
+
+    code, full = _invoke_json("show", "run_lens", "g1.b.t1", "--lens", "--full")
+    assert code == EXIT_OK
+    assert all(len(full[key]) == len(gaps) for key in ("delta_logit_lens", "residual_shift", "block_dla"))
+    assert full["inflection_summary"] == data["inflection_summary"]
+
+    # Flat layers are still called flat, and a gap that is only noise is not a split
+    for values, expected_layer, expected_text in (
+        ([0.0, 0.1, 0.1, 9.0], 3, "Flat L0-L2 -> Splits at L3"),
+        ([0.0, 0.1, 0.1, 0.4], None, "No meaningful split"),
+    ):
+        bundle.prompts[0].internals = {
+            "g1.b.t1": _make_deep_internals(values, summary="Flat L0-L2 -> Splits at L3 (+8.90 logit)", split=3)
+        }
+        cli_store.save_run(bundle)
+        _, data = _invoke_json("show", "run_lens", "g1.b.t1", "--lens")
+        assert data["inflection_layer"] == expected_layer
+        assert expected_text in data["inflection_summary"]
+
+
+def test_old_runs_get_the_same_inflection_as_new_runs() -> None:
+    """`show` copies the rules of the engine for old runs, because the engine needs torch."""
+    from difflens.cli import _describe_inflection
+    from difflens.engine.diff_engine import _summarize_inflection
+
+    rng = random.Random(7)
+    for _ in range(300):
+        scale = rng.choice([0.1, 1.0, 20.0])
+        gaps = [rng.uniform(-scale, scale) for _ in range(rng.randint(1, 12))]
+        cached = _make_deep_internals(gaps, summary="Flat L0 -> Splits at L1 (+1.00 logit)", split=0)
+        end = cached.delta_logit_lens[-1]
+        end.logit_a_token_a = rng.uniform(-2, 2)
+        differ = (end.logit_a_token_b - end.logit_a_token_a) * (end.logit_b_token_b - end.logit_b_token_a) < 0
+        assert _describe_inflection(cached) == _summarize_inflection(gaps, choices_differ_at_end=differ)
+
+    cached.inflection_summary, cached.largest_step_layer = "Flat L0 -> Splits at L1 (gap +1.00 logit)", 1
+    assert _describe_inflection(cached)[2] == cached.inflection_summary
+
+
+def test_cli_uncached_token_says_how_to_compute_layers(cli_store: RunStore) -> None:
+    cli_store.save_run(_make_rich_bundle("run_unc"))
+    code, data = _invoke_json("show", "run_unc", "g1.b.t0", "--lens")
+    assert code == EXIT_OK
+    assert data["internals_cached"] is False
+    assert data["next_actions"][0] == "difflens show run_unc g1.b.t1 --lens --json"
+    assert "--from-run run_unc --top-n-internals 20" in data["next_actions"][1]
+
+
+def test_cli_sync_diff_reuses_a_finished_run(
+    cli_store: RunStore, fake_gpu: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import difflens.engine.diff_engine as de_mod
+
+    ckpt_a, ckpt_b = tmp_path / "ckpt_a", tmp_path / "ckpt_b"
+    _write_fake_checkpoint(ckpt_a)
+    _write_fake_checkpoint(ckpt_b)
+    runs: list[str] = []
+
+    class FakeEngine:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def run_diff(self, *args: Any, run_id: str, **kwargs: Any) -> RunBundle:
+            runs.append(run_id)
+            return _make_rich_bundle(run_id)
+
+        def unload(self) -> None:
+            pass
+
+    monkeypatch.setattr(de_mod, "DiffEngine", FakeEngine)
+    cmd = ("diff", str(ckpt_a), str(ckpt_b))
+
+    code, first = _invoke_json(*cmd)
+    assert code == EXIT_OK
+    assert first["ok"] is True and first["reused_cache"] is False
+    code, second = _invoke_json(*cmd)
+    assert code == EXIT_OK
+    assert second["reused_cache"] is True and second["run_id"] == first["run_id"]
+    assert len(runs) == 1
+
+    # The plan and a background job find the same run
+    _, plan = _invoke_json(*cmd, "--plan")
+    assert plan["cached_run_id"] == first["run_id"]
+    _, background = _invoke_json(*cmd, "--async")
+    assert background["run_id"] == first["run_id"] and background["reused_cache"] is True
+
+    # --force, other settings, and other weights each start a new run
+    assert _invoke_json(*cmd, "--force")[1]["reused_cache"] is False
+    assert _invoke_json(*cmd, "--max-tokens", "9")[1]["reused_cache"] is False
+    (ckpt_b / "generation_config.json").write_text("{}", encoding="utf-8")
+    assert _invoke_json(*cmd)[1]["reused_cache"] is False
+    assert len(runs) == 4
+
+
+def test_cli_sync_diff_frees_the_gpu_lease_when_the_engine_does_not_start(
+    cli_store: RunStore, fake_gpu: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import difflens.engine.diff_engine as de_mod
+
+    ckpt = tmp_path / "ckpt"
+    _write_fake_checkpoint(ckpt)
+
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(de_mod, "DiffEngine", broken)
+    code, data = _invoke_json("diff", str(ckpt), str(ckpt))
+    assert code == EXIT_INFRA_OR_PREFLIGHT
+    _assert_error(data, "OUT_OF_MEMORY")
+    assert data["remedies"][0]["preserves_measurement"] is True
+    assert data["suggested_command"] == f"difflens diff {ckpt} {ckpt} --sequential --json"
+    assert not list((cli_store.home / "leases").glob("*.lock"))
+
+
+@pytest.mark.parametrize("args", [["show", "run_nt", "g1.b.t1", "--snippet"], ["show", "../bad", "--json"], ["list", "--json"]])
+def test_cli_read_commands_do_not_import_torch(cli_store: RunStore, args: list[str]) -> None:
+    """In some agent sandboxes `import torch` aborts the process, so commands that only read must not need it."""
+    cli_store.save_run(_make_rich_bundle("run_nt"))
+    script = (
+        "import sys; sys.modules['torch'] = None\n"
+        "from difflens.cli import app\n"
+        "try: app(sys.argv[1:])\n"
+        "except SystemExit as exc: print('EXIT', exc.code)\n"
+    )
+    res = subprocess.run([sys.executable, "-c", script, *args], capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    assert f"EXIT {EXIT_RUNTIME_ERROR if '../bad' in args else EXIT_OK}" in res.stdout
+    assert "Traceback" not in res.stderr
+
+
+# ---------------------------------------------------------------------------
+# API: bad input, changed checkpoints, engine cleanup
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def api_store(tmp_path: Path) -> RunStore:
+    return RunStore(home=tmp_path / "api_home")
+
+
+@pytest.fixture
+def api_client(api_store: RunStore) -> TestClient:
+    client = TestClient(create_app(store=api_store, auth_token="tok"), raise_server_exceptions=False)
+    client.headers["X-DiffLens-Token"] = "tok"
+    return client
+
+
+def test_api_bad_input_returns_4xx(api_store: RunStore, api_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-13: each of these requests returned a plain 500."""
+    api_store.save_run(_make_rich_bundle("run_bad"))
+    pa, pb = _write_results_pair(tmp_path)
+
+    # Pin into a folder that does not exist yet, and into `~`
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.chdir(tmp_path)
+    for suite_path in (str(tmp_path / "new" / "folder" / "suite.yaml"), "~/pins/suite.jsonl"):
+        res = api_client.post("/api/runs/run_bad/pin", json={"prompt_id": "g1", "suite_path": suite_path})
+        assert res.status_code == 200, res.text
+        assert Path(res.json()["suite_path"]).is_file()
+    assert (tmp_path / "user" / "pins" / "suite.jsonl").is_file()
+    assert not (tmp_path / "~").exists()
+
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_yaml.write_text("suite: [unclosed", encoding="utf-8")
+    bad_rows = tmp_path / "rows.jsonl"
+    bad_rows.write_text('["not", "an", "object"]\n', encoding="utf-8")
+    bad_json = tmp_path / "suite.json"
+    bad_json.write_text("5", encoding="utf-8")
+    half_emoji = tmp_path / "emoji.jsonl"
+    half_emoji.write_text('{"id": "g1", "prompt": "Return JSON", "output": "\\ud83d"}\n', encoding="utf-8")
+
+    results = {"results_a_path": str(pa), "results_b_path": str(pb)}
+    models = {"model_a": "/tmp/a", "model_b": "/tmp/b"}
+    for path, body, expected in (
+        ("/api/runs/run_bad/pin", {"prompt_id": "g1", "suite_path": str(bad_yaml)}, 400),
+        ("/api/runs/run_bad/pin", {"prompt_id": "g1", "suite_path": str(tmp_path)}, 400),
+        ("/api/runs/run_bad/pin", {"prompt_id": "\ud83d"}, 404),
+        ("/api/runs/results-diff", {**results, "results_b_path": str(tmp_path)}, 400),
+        ("/api/runs/results-diff", {**results, "results_b_path": str(tmp_path / "none.jsonl")}, 404),
+        ("/api/runs/results-diff", {**results, "run_id": "../x"}, 400),
+        ("/api/runs/results-diff", {**results, "run_id": "x" * 300}, 422),
+        ("/api/runs/results-diff", {**results, "results_b_path": str(half_emoji)}, 400),
+        ("/api/runs/results-diff", {**results, "suite_path": str(bad_rows)}, 400),
+        ("/api/runs/results-diff", {**results, "suite_path": str(bad_yaml)}, 400),
+        ("/api/runs/diff", {**models, "suite": str(bad_rows)}, 400),
+        ("/api/runs/diff", {**models, "suite": str(bad_json)}, 400),
+        ("/api/runs/diff", {**models, "suite": "\ud83d.jsonl"}, 400),
+    ):
+        # `json.dumps` escapes the half emoji, as a browser does
+        res = api_client.post(path, content=json.dumps(body), headers={"Content-Type": "application/json"})
+        assert res.status_code == expected, (body, res.text)
+        assert res.json()["detail"]
+    assert api_client.get("/api/runs/run_bad/tokens/g1.b.t99/snippet").status_code == 400
+    assert [r["run_id"] for r in api_store.list_run_summaries()] == ["run_bad"]
+
+
+class _StubEngine:
+    """Stands in for DiffEngine. `failure` is raised by the next use."""
+
+    failure: Exception | None = None
+    before_return: Any = None
+    models: list[weakref.ref[Any]] = []
+    alive_at_unload: list[bool] = []
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def compute_internals_for_prompt(self, prompt_result: Any, token_pos: int, side: str = "b") -> TokenInternals:
+        model = type("Model", (), {})()  # a local variable, as in the real engine
+        _StubEngine.models.append(weakref.ref(model))
+        if _StubEngine.failure is not None:
+            raise _StubEngine.failure
+        if _StubEngine.before_return is not None:
+            _StubEngine.before_return()
+        return TokenInternals(
+            token_ref=f"{prompt_result.prompt_id}.{side}.t{token_pos}", prompt_id=prompt_result.prompt_id, token_pos=token_pos,
+            token_a_id=1, token_a_text="a", token_b_id=2, token_b_text="b",
+        )  # fmt: skip
+
+    def rebranch(self, *args: Any, **kwargs: Any) -> RebranchResult:
+        raise _StubEngine.failure or AssertionError("not expected")
+
+    def unload(self) -> None:
+        _StubEngine.alive_at_unload.append(any(ref() is not None for ref in _StubEngine.models))
+
+
+@pytest.fixture
+def live_run(api_store: RunStore, fake_gpu: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Saves the run `run_live` with preflight data. Returns the folder of its Model B."""
+    from difflens.preflight import run_preflight
+
+    ckpt_a, ckpt_b = tmp_path / "live_a", tmp_path / "live_b"
+    _write_fake_checkpoint(ckpt_a)
+    _write_fake_checkpoint(ckpt_b)
+    bundle = _make_rich_bundle("run_live")
+    bundle.model_a = ModelRef(raw=str(ckpt_a), kind="local", path=str(ckpt_a))
+    bundle.model_b = ModelRef(raw=str(ckpt_b), kind="local", path=str(ckpt_b))
+    bundle.preflight = run_preflight(bundle.model_a, bundle.model_b)
+    api_store.save_run(bundle)
+    monkeypatch.setattr("difflens.engine.diff_engine.DiffEngine", _StubEngine)
+    for name, value in (("failure", None), ("before_return", None), ("models", []), ("alive_at_unload", [])):
+        monkeypatch.setattr(_StubEngine, name, value)
+    return ckpt_b
+
+
+INTERNALS_URL = "/api/runs/run_live/tokens/g1.b.t0/internals"
+
+
+def _leases(store: RunStore) -> list[Path]:
+    return list((store.home / "leases").glob("*.lock"))
+
+
+def test_api_live_work_refuses_changed_checkpoints(api_store: RunStore, api_client: TestClient, live_run: Path) -> None:
+    """P0-3: layers from new weights must never be saved beside the tokens of an old run."""
+    (live_run / "generation_config.json").write_text("{}", encoding="utf-8")
+    for res in (
+        api_client.get(INTERNALS_URL),
+        api_client.post("/api/runs/run_live/tokens/g1.b.t0/rebranch", json={"forced_token_id": 5}),
+    ):
+        assert res.status_code == 409, res.text
+        assert res.json()["detail"]["error_code"] == "CHECKPOINT_CHANGED"
+        assert "Model B" in res.json()["detail"]["message"]
+    assert _StubEngine.models == [] and _leases(api_store) == []
+
+
+def test_api_live_work_refuses_checkpoints_that_change_while_loading(
+    api_store: RunStore, api_client: TestClient, live_run: Path
+) -> None:
+    _StubEngine.before_return = lambda: (live_run / "generation_config.json").write_text("{}", encoding="utf-8")
+    res = api_client.get(INTERNALS_URL)
+    assert res.status_code == 409, res.text
+    assert "g1.b.t0" not in api_store.load_run("run_live").prompts[0].internals
+    assert _leases(api_store) == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [(RuntimeError("CUDA out of memory"), 503), (RuntimeError("broken kernel"), 500), (ValueError("bad config"), 400)],
+)
+def test_api_engine_failure_frees_models_and_lease(
+    api_store: RunStore, api_client: TestClient, live_run: Path, failure: Exception, expected: int
+) -> None:
+    """P0-4: the traceback must not keep the models alive while the engine unloads."""
+    _StubEngine.failure = failure
+    res = api_client.get(INTERNALS_URL)
+    assert res.status_code == expected, res.text
+    assert _StubEngine.alive_at_unload == [False]
+    assert _leases(api_store) == []
+    assert api_client.app.state.active_engine is None  # type: ignore[attr-defined]
+
+    # The next request starts again with a new engine
+    _StubEngine.failure = None
+    assert api_client.get(INTERNALS_URL).status_code == 200
+    assert len(_leases(api_store)) == 1
+
+    # Bad input does not unload an engine that works
+    _StubEngine.failure = ValueError("bad token")
+    assert api_client.post("/api/runs/run_live/tokens/g1.b.t0/rebranch", json={"forced_token_id": 5}).status_code == 400
+    assert api_client.app.state.active_engine is not None  # type: ignore[attr-defined]
+    assert api_client.post("/api/worker/unload").json() == {"unloaded": True}
+    assert _leases(api_store) == []
