@@ -32,6 +32,7 @@ from difflens.engine.hooks import (
     clamp_token_ids,
     input_vocab_size,
     project_linear_delta_to_vocab,
+    project_linear_deltas_for_tokens,
     project_to_vocab,
 )
 from difflens.engine.loader import (
@@ -891,44 +892,55 @@ def _project_trace_data(
     token_a_id: int,
     token_b_id: int,
 ) -> _SideInternalsData:
+    num_layers = len(trace.layer_residuals)
     layer_logits: list[torch.Tensor] = []
-    attn_dla_logits: list[torch.Tensor | None] = []
-    mlp_dla_logits: list[torch.Tensor | None] = []
+    attn_dla_logits: list[torch.Tensor | None] = [None] * num_layers
+    mlp_dla_logits: list[torch.Tensor | None] = [None] * num_layers
 
-    v_size = int(trace.final_logits.shape[0])
-    use_fp16 = v_size > 16384
+    if trace.lens_available and num_layers > 0:
+        v_size = int(trace.final_logits.shape[0])
+        use_fp16 = v_size > 16384
 
-    for idx in range(len(trace.layer_residuals)):
-        if trace.lens_available:
-            proj = project_to_vocab(accessor, trace.layer_residuals[idx])
-            layer_logits.append(proj.half() if use_fp16 else proj)
+        # Batch residual logit lens across layers and reuse last_layer_logits from capture verification
+        if trace.last_layer_logits is not None:
+            if num_layers > 1:
+                prev_proj = project_to_vocab(accessor, torch.stack(trace.layer_residuals[:-1], dim=0))
+                if use_fp16:
+                    prev_proj = prev_proj.half()
+                layer_logits = [prev_proj[i] for i in range(num_layers - 1)]
+            last_p = trace.last_layer_logits
+            layer_logits.append(last_p.half() if use_fp16 else last_p)
+        else:
+            all_proj = project_to_vocab(accessor, torch.stack(trace.layer_residuals, dim=0))
+            if use_fp16:
+                all_proj = all_proj.half()
+            layer_logits = [all_proj[i] for i in range(num_layers)]
 
+        # Batch all attention and MLP deltas into a single 2-token projection
+        dla_slots: list[tuple[str, int]] = []
+        dla_vecs: list[torch.Tensor] = []
+        for idx in range(num_layers):
             attn_delta = trace.attn_deltas[idx]
             if attn_delta is not None:
-                scaled = trace.apply_frozen_final_norm(attn_delta)
-                full_p = project_linear_delta_to_vocab(accessor, scaled)
-                va = float(full_p[token_a_id].item()) if token_a_id < full_p.shape[0] else 0.0
-                vb = float(full_p[token_b_id].item()) if token_b_id < full_p.shape[0] else 0.0
-                attn_dla_logits.append(
-                    torch.tensor([va if math.isfinite(va) else 0.0, vb if math.isfinite(vb) else 0.0], dtype=torch.float32)
-                )
-            else:
-                attn_dla_logits.append(None)
-
+                dla_slots.append(("attn", idx))
+                dla_vecs.append(trace.apply_frozen_final_norm(attn_delta))
             mlp_delta = trace.mlp_deltas[idx]
             if mlp_delta is not None:
-                scaled = trace.apply_frozen_final_norm(mlp_delta)
-                full_p = project_linear_delta_to_vocab(accessor, scaled)
-                va = float(full_p[token_a_id].item()) if token_a_id < full_p.shape[0] else 0.0
-                vb = float(full_p[token_b_id].item()) if token_b_id < full_p.shape[0] else 0.0
-                mlp_dla_logits.append(
-                    torch.tensor([va if math.isfinite(va) else 0.0, vb if math.isfinite(vb) else 0.0], dtype=torch.float32)
-                )
-            else:
-                mlp_dla_logits.append(None)
-        else:
-            attn_dla_logits.append(None)
-            mlp_dla_logits.append(None)
+                dla_slots.append(("mlp", idx))
+                dla_vecs.append(trace.apply_frozen_final_norm(mlp_delta))
+
+        if dla_vecs:
+            projected = project_linear_deltas_for_tokens(
+                accessor,
+                torch.stack(dla_vecs, dim=0),
+                (token_a_id, token_b_id),
+            )
+            projected = torch.where(torch.isfinite(projected), projected, torch.zeros_like(projected))
+            for row_idx, (kind, layer_idx) in enumerate(dla_slots):
+                if kind == "attn":
+                    attn_dla_logits[layer_idx] = projected[row_idx]
+                else:
+                    mlp_dla_logits[layer_idx] = projected[row_idx]
 
     return _SideInternalsData(
         final_logits=trace.final_logits,

@@ -743,11 +743,15 @@ def _apply_logit_postprocess(
 
 
 def project_to_vocab(accessor: ModelAccessor, hidden_vec: torch.Tensor) -> torch.Tensor:
-    """Apply `final_norm`, optional `project_out`, `lm_head`, and logit scaling/softcapping in float32."""
+    """Apply `final_norm`, optional `project_out`, `lm_head`, and logit scaling/softcapping in float32.
+
+    Supports 1D `[H]` (returns `[V]`) or batched 2D `[L, H]` (returns `[L, V]`).
+    """
     dev, _ = _module_device_dtype(accessor.lm_head)
+    was_1d = hidden_vec.ndim == 1
     with torch.no_grad():
         x = hidden_vec.to(device=dev, dtype=torch.float32)
-        if x.ndim == 1:
+        if was_1d:
             x = x.unsqueeze(0)
         if accessor.final_norm is not None:
             x = _apply_final_norm_fp32(accessor.final_norm, x)
@@ -755,18 +759,75 @@ def project_to_vocab(accessor: ModelAccessor, hidden_vec: torch.Tensor) -> torch
             x = _apply_lm_head_fp32(accessor.project_out, x, include_bias=True)
         logits = _apply_lm_head_fp32(accessor.lm_head, x, include_bias=True)
         logits = _apply_logit_postprocess(accessor, logits, linear_only=False)
-        return logits.squeeze(0).detach().to(device="cpu", dtype=torch.float32)
+        if was_1d:
+            logits = logits.squeeze(0)
+        return logits.detach().to(device="cpu", dtype=torch.float32)
 
 
 def project_linear_delta_to_vocab(accessor: ModelAccessor, scaled_delta: torch.Tensor) -> torch.Tensor:
-    """Project an already norm-scaled delta vector through optional `project_out` + `lm_head` in float32 without bias."""
+    """Project an already norm-scaled delta vector (or `[N, H]` batch) through optional `project_out` + `lm_head` in float32 without bias."""
     dev, _ = _module_device_dtype(accessor.lm_head)
+    was_1d = scaled_delta.ndim == 1
     with torch.no_grad():
         x = scaled_delta.to(device=dev, dtype=torch.float32)
-        if x.ndim == 1:
+        if was_1d:
             x = x.unsqueeze(0)
         if accessor.project_out is not None:
             x = _apply_lm_head_fp32(accessor.project_out, x, include_bias=False)
         out = _apply_lm_head_fp32(accessor.lm_head, x, include_bias=False)
         out = _apply_logit_postprocess(accessor, out, linear_only=True)
-        return out.squeeze(0).detach().to(device="cpu", dtype=torch.float32)
+        if was_1d:
+            out = out.squeeze(0)
+        return out.detach().to(device="cpu", dtype=torch.float32)
+
+
+def project_linear_deltas_for_tokens(
+    accessor: ModelAccessor,
+    scaled_deltas: torch.Tensor,
+    token_ids: list[int] | tuple[int, ...],
+) -> torch.Tensor:
+    """Project `[N, H]` (or `[H]`) norm-scaled deltas onto only `token_ids` in float32 without bias.
+
+    For plain `nn.Linear` `lm_head` modules, selects only the requested vocabulary rows instead of
+    materializing the full `[N, V]` projection. Out-of-range token IDs return `0.0`.
+    """
+    dev, _ = _module_device_dtype(accessor.lm_head)
+    was_1d = scaled_deltas.ndim == 1
+    n_toks = len(token_ids)
+    with torch.no_grad():
+        x = scaled_deltas.to(device=dev, dtype=torch.float32)
+        if was_1d:
+            x = x.unsqueeze(0)
+        n_rows = int(x.shape[0])
+        if n_rows == 0 or n_toks == 0:
+            empty = torch.zeros((n_rows, n_toks), dtype=torch.float32)
+            return empty.squeeze(0) if was_1d else empty
+
+        if accessor.project_out is not None:
+            x = _apply_lm_head_fp32(accessor.project_out, x, include_bias=False)
+
+        lm_head = accessor.lm_head
+        is_plain_linear = isinstance(lm_head, nn.Linear) and not hasattr(lm_head, "lora_A")
+        if is_plain_linear:
+            weight = lm_head.weight
+            vocab_size = int(weight.shape[0])
+            valid_positions = [i for i, tid in enumerate(token_ids) if 0 <= int(tid) < vocab_size]
+            result = torch.zeros((n_rows, n_toks), dtype=torch.float32)
+            if valid_positions:
+                idx = torch.tensor([int(token_ids[i]) for i in valid_positions], dtype=torch.long, device=weight.device)
+                w_rows = weight.index_select(0, idx).detach().to(dtype=torch.float32)
+                proj = F.linear(x.to(device=weight.device, dtype=torch.float32), w_rows)
+                proj = _apply_logit_postprocess(accessor, proj, linear_only=True).detach().to(device="cpu", dtype=torch.float32)
+                for col_idx, out_pos in enumerate(valid_positions):
+                    result[:, out_pos] = proj[:, col_idx]
+            return result.squeeze(0) if was_1d else result
+
+        full = _apply_lm_head_fp32(lm_head, x, include_bias=False)
+        full = _apply_logit_postprocess(accessor, full, linear_only=True).detach().to(device="cpu", dtype=torch.float32)
+        vocab_size = int(full.shape[-1])
+        result = torch.zeros((n_rows, n_toks), dtype=torch.float32)
+        for out_pos, tid in enumerate(token_ids):
+            t_int = int(tid)
+            if 0 <= t_int < vocab_size:
+                result[:, out_pos] = full[:, t_int]
+        return result.squeeze(0) if was_1d else result

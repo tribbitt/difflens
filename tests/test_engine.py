@@ -1462,3 +1462,62 @@ def test_read_adapter_config_checks_hf_cache_without_importing_peft(
     monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", _fake_cache_lora)
     ref_lora = ModelRef(raw="org/lora-model", kind="hf_hub", path="org/lora-model")
     assert loader_mod._read_adapter_config(ref_lora) == {"peft_type": "LORA", "r": 8}
+
+
+def test_batched_projection_and_two_row_dla_match_per_row(tiny_checkpoints: dict[str, Path | int]) -> None:
+    """Batched residual projection and 2-row DLA match per-row projection across edge cases."""
+    from difflens.engine.hooks import (
+        ModelAccessor,
+        capture_position_trace,
+        project_linear_delta_to_vocab,
+        project_linear_deltas_for_tokens,
+        project_to_vocab,
+    )
+    from difflens.engine.diff_engine import _project_trace_data
+    from difflens.engine.loader import load_model_pair
+
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
+    handle = load_model_pair(ref_a, ref_b, dtype="fp32", device="cpu")
+    try:
+        with handle.use_model("a") as model:
+            acc = ModelAccessor(model)
+            inp = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+            trace = capture_position_trace(model, inp, target_pos=3, accessor=acc)
+            assert trace.last_layer_logits is not None
+
+            # 1-row 2D input must preserve 2D shape [1, V] (e.g. 1-layer models)
+            one_row = project_to_vocab(acc, trace.layer_residuals[0].unsqueeze(0))
+            assert one_row.ndim == 2 and one_row.shape[0] == 1
+            assert torch.allclose(one_row[0], project_to_vocab(acc, trace.layer_residuals[0]), atol=1e-6)
+
+            # Batched _project_trace_data matches per-row projection (including OOV token ID)
+            tok_a, tok_b = 1, acc.vocab_size + 5
+            data = _project_trace_data(acc, trace, tok_a, tok_b)
+            for idx, r in enumerate(trace.layer_residuals):
+                ref_logits = project_to_vocab(acc, r)
+                assert torch.allclose(data.layer_logits[idx], ref_logits, atol=1e-5)
+            for idx, d in enumerate(trace.attn_deltas):
+                if d is not None:
+                    full_p = project_linear_delta_to_vocab(acc, trace.apply_frozen_final_norm(d))
+                    assert data.attn_dla_logits[idx] is not None
+                    assert torch.allclose(data.attn_dla_logits[idx][0], full_p[tok_a], atol=1e-5)
+                    assert float(data.attn_dla_logits[idx][1].item()) == 0.0  # OOV token -> 0.0
+
+            # Fallback path when lm_head is wrapped (non-plain nn.Linear)
+            orig_head = acc.lm_head
+            class _WrappedHead(torch.nn.Module):
+                def __init__(self, inner: torch.nn.Module) -> None:
+                    super().__init__()
+                    self.inner = inner
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    return self.inner(x)
+
+            acc.lm_head = _WrappedHead(orig_head)
+            deltas = torch.stack([trace.apply_frozen_final_norm(d) for d in trace.attn_deltas if d is not None])
+            wrapped_out = project_linear_deltas_for_tokens(acc, deltas, (1, 2, acc.vocab_size + 3))
+            acc.lm_head = orig_head
+            plain_out = project_linear_deltas_for_tokens(acc, deltas, (1, 2, acc.vocab_size + 3))
+            assert torch.allclose(wrapped_out, plain_out, atol=1e-5)
+    finally:
+        handle.unload()
