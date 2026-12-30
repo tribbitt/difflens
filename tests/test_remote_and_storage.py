@@ -2618,3 +2618,63 @@ def test_model_load_failure_records_side_in_error_details(
     assert failed_bundle.error.error_code == "MODEL_NOT_FOUND"
     assert failed_bundle.error.details["side"] == "b"
     assert store.list_run_summaries()[0]["error_code"] == "MODEL_NOT_FOUND"
+
+
+def test_spawned_worker_processes_are_reaped_without_zombies(tmp_path: Path) -> None:
+    """Finished and cancelled worker subprocesses are reaped automatically without leaving zombies."""
+    import difflens.jobs as jobs_mod
+    from difflens.jobs import _register_spawned_proc, cancel_job
+
+    def _is_zombie_or_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    # 1) Normal exit (even when nobody polls get_job_status after exit)
+    proc_done = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.05)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    _register_spawned_proc("run_reap_done", proc_done)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and (
+        "run_reap_done" in jobs_mod._SPAWNED_PROCS or _is_zombie_or_alive(proc_done.pid)
+    ):
+        time.sleep(0.02)
+    assert "run_reap_done" not in jobs_mod._SPAWNED_PROCS
+    assert proc_done.returncode == 0
+    assert not _is_zombie_or_alive(proc_done.pid)
+
+    # 2) Cancelled long-running worker (SIGTERM -> exits shortly after cancel_job returns)
+    store = RunStore(home=tmp_path / "store")
+    bundle = _make_sample_bundle(run_id="run_reap_cancel", fingerprint="fp_reap_cancel")
+    bundle.status = "running"
+    proc_cancel = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    _register_spawned_proc("run_reap_cancel", proc_cancel)
+    bundle.worker_pid = proc_cancel.pid
+    store.save_run(bundle)
+
+    assert cancel_job("run_reap_cancel", store=store) is True
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and (
+        "run_reap_cancel" in jobs_mod._SPAWNED_PROCS or _is_zombie_or_alive(proc_cancel.pid)
+    ):
+        time.sleep(0.02)
+    assert "run_reap_cancel" not in jobs_mod._SPAWNED_PROCS
+    assert proc_cancel.returncode is not None
+    assert not _is_zombie_or_alive(proc_cancel.pid)

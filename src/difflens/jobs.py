@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -53,8 +54,41 @@ from difflens.specs import (
 from difflens.storage import RunStore, _atomic_write_json, get_store
 
 # Track detached worker Popen handles spawned by this process so get_job_status
-# immediately reaps exited children instead of leaving zombies behind.
+# and daemon reaper threads reap exited children immediately without leaving zombies.
 _SPAWNED_PROCS: dict[str, subprocess.Popen[Any]] = {}
+_SPAWNED_PROCS_LOCK = threading.Lock()
+
+
+def _register_spawned_proc(run_id: str, proc: subprocess.Popen[Any]) -> None:
+    """Track a spawned worker and reap it on a daemon waiter thread as soon as it exits."""
+    with _SPAWNED_PROCS_LOCK:
+        _SPAWNED_PROCS[run_id] = proc
+
+    def _reaper() -> None:
+        try:
+            proc.wait()
+        except Exception:
+            pass
+        finally:
+            with _SPAWNED_PROCS_LOCK:
+                if _SPAWNED_PROCS.get(run_id) is proc:
+                    _SPAWNED_PROCS.pop(run_id, None)
+
+    threading.Thread(target=_reaper, name=f"difflens-reap-{run_id}", daemon=True).start()
+
+
+def _reap_finished_procs() -> None:
+    """Poll and drop any already-exited entries in `_SPAWNED_PROCS` (e.g. if injected directly)."""
+    with _SPAWNED_PROCS_LOCK:
+        items = list(_SPAWNED_PROCS.items())
+    for rid, proc in items:
+        try:
+            if proc.poll() is not None:
+                with _SPAWNED_PROCS_LOCK:
+                    if _SPAWNED_PROCS.get(rid) is proc:
+                        _SPAWNED_PROCS.pop(rid, None)
+        except Exception:
+            continue
 
 
 def _coerce_model_ref(raw: Any, base_model: str | None = None) -> ModelRef:
@@ -362,7 +396,7 @@ def start_async_diff_job(params: dict[str, Any], store: RunStore | None = None) 
         )
         raise
 
-    _SPAWNED_PROCS[run_id] = proc
+    _register_spawned_proc(run_id, proc)
     bundle.worker_pid = proc.pid
     active_store.save_run(bundle)
     return bundle
@@ -372,10 +406,8 @@ def get_job_status(run_id: str, store: RunStore | None = None) -> dict[str, Any]
     """Return compact status for a job, detecting unexpected local worker termination."""
     active_store = store or get_store()
 
-    # Reap any locally spawned child process immediately so zombies don't fool liveness checks
-    proc = _SPAWNED_PROCS.get(run_id)
-    if proc is not None and proc.poll() is not None:
-        _SPAWNED_PROCS.pop(run_id, None)
+    # Reap any already-exited locally spawned child processes so zombies don't linger
+    _reap_finished_procs()
 
     status_data = active_store.read_status(run_id)
     worker_pid = status_data.get("worker_pid")
@@ -457,9 +489,7 @@ def cancel_job(run_id: str, store: RunStore | None = None) -> bool:
             except (ProcessLookupError, OSError):
                 pass
 
-    proc = _SPAWNED_PROCS.get(run_id)
-    if proc is not None and proc.poll() is not None:
-        _SPAWNED_PROCS.pop(run_id, None)
+    _reap_finished_procs()
 
     bundle.status = "cancelled"
     if bundle.started_at:
