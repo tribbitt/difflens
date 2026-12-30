@@ -1837,3 +1837,46 @@ def test_model_load_errors_map_to_stable_codes_with_short_messages_and_raw_detai
     assert failed.error is not None
     assert failed.error.error_code == "MODEL_NOT_FOUND"
     assert "raw_error" in failed.error.details
+
+
+def test_delete_run_uses_index_lock_and_removes_status_sidecar(tmp_path: Path) -> None:
+    """Concurrent delete_run and save_run never drop a surviving run from index.json, and status.json is removed."""
+    store = RunStore(home=tmp_path / "store")
+    for i in range(15):
+        store.save_run(_make_sample_bundle(run_id=f"run_del_{i}", fingerprint=f"fp_del_{i}"))
+    assert store.status_file("run_del_0").is_file()
+
+    errors: list[BaseException] = []
+
+    def _deleter() -> None:
+        try:
+            for i in range(15):
+                assert store.delete_run(f"run_del_{i}") is True
+        except BaseException as exc:
+            errors.append(exc)
+
+    def _saver() -> None:
+        try:
+            for i in range(15):
+                store.save_run(_make_sample_bundle(run_id=f"run_keep_{i}", fingerprint=f"fp_keep_{i}"))
+        except BaseException as exc:
+            errors.append(exc)
+
+    t_del = threading.Thread(target=_deleter)
+    t_save = threading.Thread(target=_saver)
+    t_del.start()
+    t_save.start()
+    t_del.join(timeout=15)
+    t_save.join(timeout=15)
+    assert not errors
+
+    # Every saved run must still be present in index.json; every deleted run (and its status.json) must be gone
+    index = store._read_index()
+    for i in range(15):
+        assert f"run_keep_{i}" in index["runs"]
+        assert f"run_del_{i}" not in index["runs"]
+        assert not store.status_file(f"run_del_{i}").exists()
+        with pytest.raises(FileNotFoundError):
+            store.read_status(f"run_del_{i}")
+    summary_ids = {row["run_id"] for row in store.list_run_summaries(limit=100)}
+    assert summary_ids == {f"run_keep_{i}" for i in range(15)}

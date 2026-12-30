@@ -718,28 +718,29 @@ class RunStore:
         return bundle
 
     def delete_run(self, run_id: str) -> bool:
-        """Delete a stored run and remove its entries from index.json."""
+        """Delete a stored run (including status/live sidecars) and update index.json under the index lock."""
         rdir = self.run_dir(run_id)
-        existed = rdir.exists()
-        if existed:
-            shutil.rmtree(rdir)
+        with self._index_lock():
+            existed = rdir.exists()
+            if existed:
+                shutil.rmtree(rdir)
 
-        index = self._read_index()
-        removed_from_index = index["runs"].pop(run_id, None) is not None
+            index = self._read_index()
+            removed_from_index = index["runs"].pop(run_id, None) is not None
 
-        # Clean up any fingerprint pointers referencing this run_id
-        stale_fps = [fp for fp, rid in index["fingerprints"].items() if rid == run_id]
-        for fp in stale_fps:
-            del index["fingerprints"][fp]
-            # Repoint to another remaining run with the same fingerprint if available
-            for other_id, meta in index["runs"].items():
-                if isinstance(meta, dict) and meta.get("fingerprint") == fp:
-                    index["fingerprints"][fp] = other_id
-                    break
+            # Clean up any fingerprint pointers referencing this run_id
+            stale_fps = [fp for fp, rid in index["fingerprints"].items() if rid == run_id]
+            for fp in stale_fps:
+                del index["fingerprints"][fp]
+                # Repoint to another remaining run with the same fingerprint if available
+                for other_id, meta in index["runs"].items():
+                    if isinstance(meta, dict) and meta.get("fingerprint") == fp:
+                        index["fingerprints"][fp] = other_id
+                        break
 
-        if existed or removed_from_index or stale_fps:
-            self._write_index(index)
-        return existed or removed_from_index
+            if existed or removed_from_index or stale_fps:
+                self._write_index(index)
+            return existed or removed_from_index
 
 
 DEFAULT_PREFS: dict[str, Any] = {
