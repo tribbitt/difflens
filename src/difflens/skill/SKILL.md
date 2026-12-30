@@ -35,7 +35,7 @@ difflens wait <run_id> --timeout 100 --json
 
 - `check` exits `0` only if the diff is safe to start. On exit `11`, read `error_code`, `findings`, and `remedies`.
 - `PREFLIGHT_UNVERIFIED` means that a Hub model is not on this machine, or that its size is unknown. `suggested_command` gets only its small config file, which proves that the ID exists. When one side's size is unknown, `execution_plan.estimate_partial` is `true` and `unknown_vram_sides` lists the unmeasured side(s).
-- Stable model load failures use `MODEL_NOT_FOUND`, `MODEL_ACCESS_DENIED`, or `MODEL_OFFLINE_NOT_CACHED` (raw backend text is in `details.raw_error`). LoRA base revision mismatches use `LORA_BASE_REVISION_MISMATCH`.
+- Stable model load failures use `MODEL_NOT_FOUND`, `MODEL_ACCESS_DENIED`, or `MODEL_NETWORK_UNAVAILABLE` (raw backend text is in `details.raw_error`). LoRA base revision mismatches use `LORA_BASE_REVISION_MISMATCH`.
 - `--async` returns a `run_id` at once. If `wait` ends with `WAIT_TIMEOUT`, the job still runs: wait again.
 - `reused_cache: true` means that a finished run had the same inputs. Add `--force` to run again.
 - For models on an SSH host, use `host:path` for both, and run `difflens doctor <host> --json` first.

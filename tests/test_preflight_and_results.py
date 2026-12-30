@@ -1561,3 +1561,17 @@ def test_preflight_handles_long_names_null_bytes_and_symlink_loops_without_500(
             body = resp.json()
             assert body["ok"] is False
             assert any(f["code"] == "CHECKPOINT_NOT_FOUND" for f in body["findings"])
+
+
+def test_skill_md_error_codes_exist_in_source() -> None:
+    """Every ALL_CAPS error/finding code mentioned in SKILL.md must exist in the Python source."""
+    import re
+
+    src_root = Path(__file__).resolve().parents[1] / "src" / "difflens"
+    skill_text = (src_root / "skill" / "SKILL.md").read_text(encoding="utf-8")
+    documented_codes = sorted(set(re.findall(r"`([A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+)`", skill_text)))
+    assert documented_codes, "Expected error codes in SKILL.md"
+
+    all_py_source = "\n".join(p.read_text(encoding="utf-8") for p in src_root.rglob("*.py"))
+    missing = [code for code in documented_codes if f'"{code}"' not in all_py_source and f"'{code}'" not in all_py_source]
+    assert not missing, f"SKILL.md names error codes not found in src/difflens: {missing}"
