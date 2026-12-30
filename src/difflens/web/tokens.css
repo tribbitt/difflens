@@ -30,6 +30,7 @@
   --primary-hover: light-dark(#2a2f3a, #ffffff);
   --on-primary: light-dark(#ffffff, #0b0c0f);
   --focus: light-dark(#111318, #f1f3f7);
+  --focus-soft: light-dark(rgba(17, 19, 24, 0.14), rgba(241, 243, 247, 0.2));
 
   /* Models */
   --side-a: light-dark(#3b4372, #b8bfdf);
@@ -83,10 +84,13 @@
   --s4: 16px;
   --s5: 24px;
 
+  /* A part inside another one has the radius of that one minus the space between them: 12, 8 at 4px, 6 at 2px. */
   --r-small: 4px;
-  --r-control: 7px;
-  --r-panel: 10px;
+  --r-inner: 6px;
+  --r-control: 8px;
+  --r-panel: 12px;
   --h-control: 28px;
+  --h-large: 36px;
   --h-topbar: 44px;
   --w-sidebar: 228px;
   --w-rail: 52px;
@@ -94,10 +98,23 @@
   --w-xray: 372px;
 
   /* Elevation. Panels use a hairline, not a shadow. Only floating things have one. */
-  --shadow-pop: 0 12px 32px light-dark(rgba(15, 23, 42, 0.14), rgba(0, 0, 0, 0.62));
+  --shadow-pop: 0 1px 2px light-dark(rgba(15, 23, 42, 0.06), rgba(0, 0, 0, 0.3)), 0 12px 32px light-dark(rgba(15, 23, 42, 0.14), rgba(0, 0, 0, 0.55));
   --shadow-control: 0 1px 2px light-dark(rgba(15, 23, 42, 0.06), rgba(0, 0, 0, 0.28));
-  --fast: 90ms cubic-bezier(0.2, 0, 0, 1);
+  /* Behind a dialog. The same dark tint in both themes, so the page steps back and keeps its colors. */
+  --scrim: light-dark(rgba(15, 23, 42, 0.22), rgba(0, 0, 0, 0.5));
+
+  /*
+   * Motion. Use one of these for each transition and animation. --fast is for a change of state, such as a hover color.
+   * --enter and --exit are for a part that comes or goes, with opacity and translate only. --slide is for a part that
+   * changes place. Never delay an action for motion.
+   */
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --fast: 90ms var(--ease);
+  --enter: 140ms var(--ease);
+  --exit: 90ms var(--ease);
+  --slide: 180ms var(--ease);
 }
+@media (prefers-reduced-motion: reduce) { :root { --fast: 0s; --enter: 0s; --exit: 0s; --slide: 0s; } }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
 

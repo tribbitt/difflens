@@ -81,7 +81,6 @@ const FL = (() => {
     layers: "M8 2l6 3-6 3-6-3zM2 8l6 3 6-3M2 11l6 3 6-3",
     theme: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 2v12M8 5h4.5M8 8h6M8 11h4.5",
     guide: "M8 4.5C6.5 3.3 4.5 3 2.5 3v9.5c2 0 4 .3 5.5 1.5 1.5-1.2 3.5-1.5 5.5-1.5V3c-2 0-4 .3-5.5 1.5zM8 4.5V14",
-    keyboard: "M1.5 4h13v8h-13zM4 6.5h.01M6.7 6.5h.01M9.3 6.5h.01M12 6.5h.01M5 9.5h6",
     copy: "M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3",
     pin: "M6 2.5h4M7 2.5v4L4.5 9.5h7L9 6.5v-4M8 9.5v4",
     note: "M3 13l.7-3L10.5 3.2l2.3 2.3L6 12.3z",
@@ -302,6 +301,31 @@ const FL = (() => {
   const isTyping = (target) =>
     target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
 
+  // ---------------------------------------------------------------- motion
+
+  /** Resolves when the CSS motion of `el` is over, or at once if it has none. */
+  const motionOf = (el) => Promise.allSettled(el.getAnimations().map((motion) => motion.finished));
+
+  /** Play the way out of `el`. The caller, or the browser, takes it away after that. */
+  function leave(el) {
+    el.classList.add("is-leaving");
+    return motionOf(el);
+  }
+
+  // Safari drops a dialog or a popover when it closes, also if CSS has a transition for that. So keep each one with its own
+  // `display` until it is out. For the page it is closed at once: the focus, the keys and the clicks do not wait.
+  globalThis.document?.addEventListener("beforetoggle", async (ev) => {
+    const el = ev.target;
+    const turn = (el.leaveTurn = (el.leaveTurn || 0) + 1);
+    if (ev.newState === "closed") {
+      el.style.display = getComputedStyle(el).display;
+      await leave(el);
+      if (el.leaveTurn !== turn) return; // it is open again
+    }
+    el.classList.remove("is-leaving");
+    el.style.display = "";
+  }, { capture: true });
+
   // ---------------------------------------------------------------- saved settings
 
   /**
@@ -378,6 +402,6 @@ const FL = (() => {
 
   return {
     h, s, fill, icon, ICONS, isNum, num, signed, kl, pct, arrows, plural, tokenText, modelName, timeAgo, duration,
-    chip, kbd, tokenChip, segmented, diffText, showTip, hideTip, copyText, isTyping, prefs,
+    chip, kbd, tokenChip, segmented, diffText, showTip, hideTip, copyText, isTyping, motionOf, leave, prefs,
   };
 })();

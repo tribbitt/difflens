@@ -2,9 +2,11 @@
 
 /* Live app: session, sidebar, top bar, routes, SSE updates, and the command palette. */
 (() => {
-  const { h, icon, fill, modelName, timeAgo, kbd, prefs } = FL;
+  const { h, icon, fill, timeAgo, kbd, motionOf, prefs } = FL;
   const byId = (id) => document.getElementById(id);
   const appEl = document.querySelector(".app");
+  const workspace = document.querySelector(".workspace");
+  const sidebar = document.querySelector(".sidebar");
   const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
   const LIVE = new Set(["queued", "running"]);
   const FILTER_FROM = 12; // the run list gets a filter above this many runs
@@ -57,9 +59,39 @@
     if (session === next) return;
     session = next;
     renderHost();
+    renderSessionBar();
+    clearTimeout(retryTimer);
+    if (next === "offline") retrySoon(2000);
     const panel = byId("host-panel");
     if (panel.matches(":popover-open")) renderHostPanel();
     else if (next === "locked") panel.showPopover();
+  }
+
+  function renderSessionBar() {
+    const [text, action, run] = {
+      offline: ["The DiffLens server is offline. This page connects again when it is back.", "Try again", reconnect],
+      locked: ["This page needs a session token.", "Enter token", () => byId("host-panel").showPopover()],
+    }[session] || [];
+    byId("session-bar").hidden = !text;
+    fill(byId("session-bar"), text && [icon("alert"), h("span", null, text), h("button", { type: "button", class: "btn", onclick: run }, action)]);
+  }
+
+  let retryTimer = null;
+  /** Ask again until the server answers. A hidden page waits, and asks when it shows again. */
+  function retrySoon(delay) {
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(async () => {
+      if (document.hidden) return;
+      const isBack = await fetch("/api/health").then((res) => res.ok, () => false);
+      if (session !== "offline") return;
+      if (isBack) reconnect();
+      else retrySoon(Math.min(delay * 2, 10_000));
+    }, delay);
+  }
+
+  function reconnect() {
+    runsLoaded = false; // the list can be old by now
+    return start();
   }
 
   // ---------------------------------------------------------------- toasts
@@ -69,7 +101,12 @@
     const toast = h("div", { class: "toast" }, icon(...look), h("span", null, text));
     byId("toasts").append(toast);
     while (byId("toasts").children.length > 3) byId("toasts").firstChild.remove();
-    setTimeout(() => toast.remove(), kind === "bad" ? 9000 : 4000);
+    const leave = async () => {
+      if (toast.matches(":hover")) { setTimeout(leave, 1000); return; } // someone reads it
+      await FL.leave(toast);
+      toast.remove();
+    };
+    setTimeout(leave, kind === "bad" ? 9000 : 4000);
   }
   const notifyError = (err) => { if (session === "ok") notify(err.message, "bad"); }; // the sidebar shows a lost session
 
@@ -103,7 +140,7 @@
     if (session === "locked") { fill(panel, tokenForm()); panel.querySelector("input").focus(); return; }
     if (session === "offline") {
       fill(panel, h("h3", null, "Server is offline"), h("p", null, "Start DiffLens again, and then try again here."),
-        h("div", { class: "host-actions" }, h("button", { type: "button", class: "btn", onclick: () => { panel.hidePopover(); start(); } }, "Try again")));
+        h("div", { class: "host-actions" }, h("button", { type: "button", class: "btn", onclick: () => { panel.hidePopover(); reconnect(); } }, "Try again")));
       return;
     }
     const packages = ["torch", "transformers", "peft"].map((name) => report?.packages?.[name] && `${name} ${report.packages[name]}`).filter(Boolean);
@@ -166,18 +203,56 @@
 
   // ---------------------------------------------------------------- sidebar: settings
 
+  const label = (button, text) => { button.title = text; button.setAttribute("aria-label", text); };
   const THEMES = { system: "System", light: "Light", dark: "Dark" };
   const setTheme = (theme) => prefs.set("theme", theme);
   const toggleGuide = () => prefs.set("guide", !prefs.get("guide"));
-  const toggleSidebar = () => prefs.set("sidebar", prefs.get("sidebar") === "full" ? "rail" : "full");
+
+  // A window that is too narrow for the full sidebar shows the rail, and the full sidebar opens over the page.
+  // These are the widths of shell.css.
+  const narrow = matchMedia("(max-width: 900px)");
+  const narrowForXray = matchMedia("(max-width: 1239px)");
+  const isRailForced = () => narrow.matches || (narrowForXray.matches && appEl.dataset.xray === "open");
+
+  function openDrawer() {
+    appEl.dataset.drawer = "open";
+    (byId("run-list").querySelector('[aria-current="page"]') || byId("new-comparison")).focus({ preventScroll: true });
+  }
+
+  async function closeDrawer() {
+    if (appEl.dataset.drawer !== "open") return;
+    appEl.dataset.drawer = "closing";
+    await motionOf(sidebar);
+    if (appEl.dataset.drawer === "closing") delete appEl.dataset.drawer;
+  }
+
+  function toggleSidebar() {
+    if (appEl.dataset.drawer === "open") { closeDrawer(); return; }
+    if (isRailForced()) { openDrawer(); return; }
+    const before = workspace.offsetLeft;
+    prefs.set("sidebar", prefs.get("sidebar") === "full" ? "rail" : "full");
+    slide([workspace, sidebar], before - workspace.offsetLeft);
+  }
+
+  let slides = 0;
+  /** The layout is already the new one. Move the parts from where they were, so that only the compositor works. */
+  async function slide(parts, from) {
+    const turn = ++slides;
+    for (const el of parts) {
+      el.classList.remove("is-sliding");
+      el.style.setProperty("--slide-from", `${from}px`);
+    }
+    void workspace.offsetWidth; // starts the motion again after a fast second click
+    parts.forEach((el) => el.classList.add("is-sliding"));
+    await motionOf(workspace);
+    if (turn === slides) parts.forEach((el) => el.classList.remove("is-sliding"));
+  }
 
   function renderSettings() {
-    const [theme, guide, sidebar] = ["theme", "guide", "toggle-sidebar"].map(byId);
-    const label = (button, text) => { button.title = text; button.setAttribute("aria-label", text); };
+    const [theme, guide] = ["theme", "guide"].map(byId);
     label(theme, "Switch between light and dark");
     label(guide, `Guide notes: ${prefs.get("guide") ? "on" : "off"}`);
     guide.setAttribute("aria-pressed", String(prefs.get("guide")));
-    label(sidebar, `${prefs.get("sidebar") === "full" ? "Collapse" : "Expand"} the sidebar (${isMac ? "⌘" : "Ctrl+"}\\)`);
   }
 
   // ---------------------------------------------------------------- sidebar: runs
@@ -185,7 +260,7 @@
   let runs = [];
   let runsLoaded = false;
   let pollTimer = null;
-  let drawnRuns = "";
+  const drawnRuns = new Map(); // run_id to its row in the list, `{ key, el }`
   const runCache = new Map();
   const MAX_RUN_CACHE = 24;
   const runHash = (runId, ...rest) => `#run/${[runId, ...rest].filter(Boolean).map(encodeURIComponent).join("/")}`;
@@ -221,28 +296,33 @@
         notify(`${names.a} → ${names.b}: ${headline}`, tone === "bad" ? "bad" : undefined);
       }
     }
-    clearTimeout(pollTimer);
-    if (runs.some((row) => LIVE.has(row.status))) pollTimer = setTimeout(pollRuns, 3000);
+    pollSoon(3000);
     return runs;
+  }
+
+  const hasLiveRuns = () => runs.some((row) => LIVE.has(row.status));
+
+  function pollSoon(delay) {
+    clearTimeout(pollTimer);
+    if (hasLiveRuns() && !document.hidden) pollTimer = setTimeout(pollRuns, delay); // `resume` starts it again
   }
 
   /** Follow the runs that are not on screen. Asking for the status also marks a run as failed if its process died. */
   async function pollRuns() {
     const others = runs.filter((row) => LIVE.has(row.status) && row.run_id !== current?.run_id);
     await Promise.allSettled(others.map((row) => api(`/api/runs/${encodeURIComponent(row.run_id)}/status`)));
-    loadRuns().catch(() => { pollTimer = setTimeout(pollRuns, 10_000); });
+    loadRuns().catch(() => pollSoon(10_000));
   }
 
   /** Color of the dot of a run. A run is never green just because it finished. The line under the name says the same in words. */
   const runTone = (row, tone) => (LIVE.has(row.status) ? "is-live" : { bad: "is-bad", warn: "is-warn", change: "is-warn", good: "is-good" }[tone] || "muted");
 
   /** `isRepeated` is true when another run has a Model B of the same name. Only then the line needs the name of A. */
-  function runItem(row, isRepeated) {
+  function runItem(row, isRepeated, when) {
     const { names, headline, tone } = FL.explain.summarizeRunRow(row);
     const { completed_prompts: done = 0, total_prompts: planned = 0 } = row.progress || {};
     const isLive = LIVE.has(row.status);
-    const when = timeAgo(row.created_at);
-    return h("a", { class: "run-item", href: runHash(row.run_id), title: `${names.a} → ${names.b}\n${headline}\n${row.run_id}, ${when}`, "aria-current": page === "run" && row.run_id === current?.run_id ? "page" : null },
+    return h("a", { class: "run-item", href: runHash(row.run_id), title: `${names.a} → ${names.b}\n${headline}\n${row.run_id}, ${when}` },
       h("i", { class: `run-dot ${runTone(row, tone)}` }),
       h("span", { class: "run-name truncate" }, names.b), h("span", { class: "run-when" }, isLive ? "" : when.replace(/^just | ago$/g, "")),
       h("span", { class: "run-line truncate" }, isRepeated ? `${headline} · vs ${names.a}` : headline),
@@ -251,22 +331,30 @@
 
   const runText = (row) => { const { names, headline } = FL.explain.summarizeRunRow(row); return `${names.a} ${names.b} ${headline} ${row.run_id}`.toLowerCase(); };
 
-  function renderRuns({ force = false } = {}) {
+  /** Draw the list. A row that did not change keeps its element, so a poll does not move the focus or the tooltip. */
+  function renderRuns() {
     const list = byId("run-list");
     const filter = byId("run-filter");
     filter.hidden = runs.length <= FILTER_FROM;
     const words = filter.hidden ? [] : filter.value.toLowerCase().split(/\s+/).filter(Boolean);
-    // The poll often brings nothing new. Skip that, so it does not move the focus or the tooltip.
-    const key = JSON.stringify([runs, words, page, current?.run_id]);
-    if (key === drawnRuns && !force) return;
-    drawnRuns = key;
     const shown = runs.filter((row) => words.every((w) => runText(row).includes(w)));
     shown.sort((a, b) => LIVE.has(b.status) - LIVE.has(a.status)); // the sort is stable, so the newest stay first
     const names = runs.map((row) => FL.explain.summarizeRunRow(row).names.b);
     const isRepeated = ({ names: { b } }) => names.indexOf(b) !== names.lastIndexOf(b);
     const focused = list.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
-    fill(list, shown.length ? shown.map((row) => runItem(row, isRepeated(FL.explain.summarizeRunRow(row)))) : h("p", { class: "run-empty" }, runs.length ? "No matches." : "No runs yet."));
-    if (focused) [...list.children].find((el) => el.getAttribute("href") === focused)?.focus();
+    const rows = shown.map((row) => {
+      const when = timeAgo(row.created_at);
+      const needsA = isRepeated(FL.explain.summarizeRunRow(row));
+      const key = JSON.stringify([row, needsA, when]);
+      if (drawnRuns.get(row.run_id)?.key !== key) drawnRuns.set(row.run_id, { key, el: runItem(row, needsA, when) });
+      return drawnRuns.get(row.run_id).el;
+    });
+    if (!rows.length && runsLoaded) rows.push(h("p", { class: "run-empty" }, runs.length ? "No matches." : "No runs yet."));
+    rows.forEach((el, i) => { if (list.children[i] !== el) list.insertBefore(el, list.children[i] || null); });
+    while (list.children.length > rows.length) list.lastChild.remove();
+    if (drawnRuns.size > runs.length) for (const id of [...drawnRuns.keys()]) if (!runs.some((row) => row.run_id === id)) drawnRuns.delete(id);
+    markSidebarRun(page === "run" ? current?.run_id : null);
+    if (focused && document.activeElement === document.body) [...list.children].find((el) => el.getAttribute("href") === focused)?.focus();
   }
 
   /** Put the state of the open run into its row, without a request. */
@@ -284,6 +372,7 @@
   let stream = null;
   let refreshTimer = null;
   let loadTurn = 0; // changes when the user goes to another page, so a late answer is dropped
+  let isBehind = false; // the open run changed while the page was hidden
 
   function stopStream() {
     stream?.close();
@@ -308,7 +397,14 @@
     // Highlight the clicked sidebar item immediately so navigation feels instant.
     markSidebarRun(runId);
     const cached = runCache.get(runId);
-    const run = cached || await api(`/api/runs/${encodeURIComponent(runId)}`);
+    const slow = setTimeout(() => { if (turn === loadTurn) workspace.setAttribute("aria-busy", "true"); }, 150);
+    let run;
+    try {
+      run = cached || await api(`/api/runs/${encodeURIComponent(runId)}`);
+    } finally {
+      clearTimeout(slow);
+      if (turn === loadTurn) workspace.removeAttribute("aria-busy");
+    }
     if (turn !== loadTurn) return;
     cacheRun(run);
     closeRun();
@@ -376,12 +472,14 @@
     source.addEventListener("progress", (ev) => {
       const data = JSON.parse(ev.data);
       if (stream !== source) return;
+      if (document.hidden) { isBehind = true; return; }
       if (current.status !== data.status) refreshSoon(0);
       else setRun({ ...current, progress: data.progress });
     });
     source.addEventListener("prompt", (ev) => {
       const { prompt_id: id } = JSON.parse(ev.data);
-      if (stream === source && !(current.prompts || []).some((p) => p.prompt_id === id)) refreshSoon();
+      if (document.hidden) isBehind = true;
+      else if (stream === source && !(current.prompts || []).some((p) => p.prompt_id === id)) refreshSoon();
     });
     source.addEventListener("done", () => { if (stream === source) { stopStream(); refreshRun(); } });
     source.addEventListener("error", () => {
@@ -389,7 +487,7 @@
       if (stream !== source || source.readyState !== EventSource.CLOSED) return;
       const poll = async () => {
         if (stream !== source) return;
-        await refreshRun();
+        if (!document.hidden) await refreshRun();
         if (stream === source) setTimeout(poll, 2000);
       };
       poll();
@@ -442,12 +540,13 @@
     page = name;
     appEl.dataset.page = name;
     for (const id of ["new", "run"]) byId(`view-${id}`).hidden = id !== name;
-    if (name === "new") { loadTurn++; closeRun(); }
+    if (name === "new") { loadTurn++; closeRun(); workspace.removeAttribute("aria-busy"); }
     FL.hideTip();
     if (name === "new") byId("new-comparison").setAttribute("aria-current", "page");
     else byId("new-comparison").removeAttribute("aria-current");
     renderTopbar();
     renderRuns();
+    requestAnimationFrame(() => { appEl.dataset.started = ""; }); // from now on, a page fades in
   }
 
   const DTYPES = { bf16: "bfloat16", fp16: "float16", fp32: "float32" };
@@ -463,12 +562,18 @@
 
   function setTitle(text) {
     const title = `DiffLens — ${text}`;
+    if (document.title === title) return;
     document.title = title;
     FL.desktop.setTitle(title)?.catch?.(() => {}); // the window keeps its old title
   }
 
+  let drawnTopbar = "";
   function renderTopbar() {
-    const search = h("button", { type: "button", class: "search", onclick: openPalette }, icon("search"), h("span", null, "Search"), kbd(isMac ? "⌘K" : "Ctrl K"));
+    // A live run calls this for each prompt. Draw only what is new, so a button keeps its focus.
+    const key = JSON.stringify(page === "run" ? [current.run_id, LIVE.has(current.status), !current.prompts?.length, runtime(current)] : [page, launcher.mode]);
+    if (key === drawnTopbar) return;
+    drawnTopbar = key;
+    const search = h("button", { type: "button", class: "search", "aria-label": "Search", title: `Search (${isMac ? "⌘" : "Ctrl+"}K)`, onclick: openPalette }, icon("search"), h("span", null, "Search"), kbd(isMac ? "⌘K" : "Ctrl K"));
     if (page !== "run") {
       setTitle("New comparison");
       fill(byId("topbar"), h("span", { class: "topbar-title pywebview-drag-region" }, "New comparison"),
@@ -490,6 +595,7 @@
   }
 
   async function route() {
+    closeDrawer();
     const [name, ...rest] = location.hash.slice(1).split("/");
     const args = rest.map((part) => { try { return decodeURIComponent(part); } catch { return part; } });
     try {
@@ -511,6 +617,7 @@
     } catch (err) {
       notifyError(err);
       if (page === null) showPage("new");
+      else renderRuns(); // marks the page that stays
       // Without a session, keep the address, because `start` opens it after the user connects.
       if (session === "ok") history.replaceState(null, "", page === "run" ? runHash(current.run_id) : "#new");
     }
@@ -527,7 +634,7 @@
     add("Go to", "Keyboard shortcuts", openShortcuts, "", "?");
     for (const [theme, name] of Object.entries(THEMES)) if (theme !== prefs.get("theme")) add("Settings", `Use the ${name.toLowerCase()} theme`, () => setTheme(theme));
     add("Settings", `Turn guide notes ${prefs.get("guide") ? "off" : "on"}`, toggleGuide);
-    add("Settings", `${prefs.get("sidebar") === "full" ? "Collapse" : "Expand"} the sidebar`, toggleSidebar, "", isMac ? "⌘\\" : "Ctrl \\");
+    add("Settings", "Show or hide the sidebar", toggleSidebar, "", isMac ? "⌘\\" : "Ctrl \\");
     add("Settings", "Unload models", () => unload(), "Frees GPU memory (VRAM)");
     for (const row of runs) {
       const { names, headline } = FL.explain.summarizeRunRow(row);
@@ -579,7 +686,7 @@
   function openShortcuts() {
     const dialog = byId("shortcuts");
     const command = (key) => (isMac ? `⌘${key}` : `Ctrl+${key}`);
-    const keys = [[command("K"), "Search"], FL.desktop.available && [command("N"), "New comparison"], [command("\\"), "Collapse or expand the sidebar"], ...FL.RunView.KEYS, ["?", "Show this list"]].filter(Boolean);
+    const keys = [[command("K"), "Search"], FL.desktop.available && [command("N"), "New comparison"], [command("\\"), "Show or hide the sidebar"], ...FL.RunView.KEYS, ["?", "Show this list"]].filter(Boolean);
     fill(dialog,
       h("div", { class: "dialog-head" }, h("h2", null, "Keyboard shortcuts"), h("div", { class: "spacer" }), h("button", { type: "button", class: "btn btn-icon", "aria-label": "Close", onclick: () => dialog.close() }, icon("close"))),
       h("dl", null, keys.map(([key, text]) => [h("dt", null, key.split(" / ").map((k) => [kbd(k), " "])), h("dd", null, text)])));
@@ -598,9 +705,9 @@
   fill(byId("toggle-sidebar"), icon("sidebar"));
   fill(byId("theme"), icon("theme"));
   fill(byId("guide"), icon("guide"));
-  fill(byId("open-shortcuts"), icon("keyboard"));
   fill(byId("new-comparison"), icon("plus"), h("span", null, "New comparison"));
   byId("new-comparison").title = "New comparison";
+  label(byId("toggle-sidebar"), `Show or hide the sidebar (${isMac ? "⌘" : "Ctrl+"}\\)`);
   // The native window takes ⌘N. A browser keeps it for itself.
   FL.desktop.onReady(() => byId("new-comparison").append(kbd(isMac ? "⌘N" : "Ctrl N")));
   // An empty part of these bars moves the native window. pywebview also starts a move from what is inside, so stop that.
@@ -618,7 +725,15 @@
   byId("toggle-sidebar").addEventListener("click", toggleSidebar);
   byId("theme").addEventListener("click", prefs.flipTheme);
   byId("guide").addEventListener("click", toggleGuide);
-  byId("open-shortcuts").addEventListener("click", openShortcuts);
+  for (const query of [narrow, narrowForXray]) query.addEventListener("change", closeDrawer);
+  document.addEventListener("pointerdown", (ev) => { if (!sidebar.contains(ev.target) && !ev.target.closest("[popover], dialog")) closeDrawer(); });
+  // At the window, before the page: Escape closes the sidebar, and not the X-ray under it.
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape" || appEl.dataset.drawer !== "open" || document.querySelector(":popover-open, dialog[open]")) return;
+    ev.stopPropagation();
+    closeDrawer();
+    byId("toggle-sidebar").focus();
+  }, { capture: true });
   byId("run-filter").addEventListener("input", () => renderRuns());
   FL.controls.popover(byId("host"), byId("host-panel"), { beforeOpen: openHostPanel });
   document.querySelectorAll("dialog").forEach((dialog) => dialog.addEventListener("click", (ev) => { if (ev.target === dialog) dialog.close(); }));
@@ -632,8 +747,28 @@
     if (ev.key === "?" && !FL.isTyping(ev.target)) { openShortcuts(); return; }
   });
   window.addEventListener("hashchange", route);
-  setInterval(() => renderRuns({ force: true }), 60_000); // the times in the list
-  FL.desktop.onReady(() => renderTopbar()); // the first title came before the native calls worked
+  FL.desktop.onReady(() => FL.desktop.setTitle(document.title).catch(() => {})); // the first title came before the native calls worked
+
+  // The times in the list. A hidden page does no work, and catches up when it shows again.
+  let clock = null;
+  function tick() {
+    clearTimeout(clock);
+    renderRuns();
+    clock = setTimeout(tick, 60_000);
+  }
+  function resume() {
+    tick();
+    if (session === "offline") retrySoon(0);
+    else if (hasLiveRuns()) loadRuns().catch(notifyError);
+    if (isBehind && stream) refreshSoon(0);
+    isBehind = false;
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) { resume(); return; }
+    clearTimeout(clock);
+    clearTimeout(pollTimer);
+  });
+  clock = setTimeout(tick, 60_000);
 
   fetch("/api/health").then((r) => r.json()).then((d) => { version = d.version; }).catch(() => {});
   start();
