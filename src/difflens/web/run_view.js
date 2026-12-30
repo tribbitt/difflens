@@ -253,7 +253,7 @@ FL.RunView = class RunView {
       counts.changed > 0 && stat(counts.changed, "changed", "The answers differ", "", "changed"),
       // Eval files: rows whose ID is in one file only. They have no result, so they are not in the list.
       ["a", "b"].map((key) => this.run.coverage?.[`unmatched_${key}`] > 0 && stat(this.run.coverage[`unmatched_${key}`], `only in ${key.toUpperCase()}`, `Rows that only file ${key.toUpperCase()} has, so they could not be compared`, "is-warn")),
-      median !== null && stat(...[[null, "No difference"], ["Tiny", "difference"], ["Noticeable", "difference"], ["Strong", "difference"]][level.step],
+      median !== null && stat(...(level.key === "identical" ? [null, "No difference"] : [[null, "Near-zero difference"], ["Tiny", "difference"], ["Noticeable", "difference"], ["Strong", "difference"]][level.step]),
         `Typical prompt: ${level.label.toLowerCase()}, median ${level.klText}`, level.step ? "" : "is-zero"));
   }
 
@@ -483,12 +483,6 @@ FL.RunView = class RunView {
     }, icon(name), h("span", null, text));
     const summary = explain.summarizePrompt(p, this.run);
     const format = explain.formatNote(p, this.run);
-    // The token section below has the disagreements. Only name the token here if a sentence about its layers follows.
-    const isOwn = (text) => !/^(Biggest disagreement|The models never disagreed)/.test(text);
-    const more = summary.details.filter(isOwn);
-    const last = summary.details.length - 1;
-    const hasInside = summary.top?.isFlip && last >= 0 && isOwn(summary.details[last]) && !isOwn(summary.details[last - 1] ?? "");
-    const inside = hasInside && `Inside the models, at token ${summary.top.token.pos + 1}: ${more.pop()}`;
 
     // The prompt list already shows the outcome as a badge. Here the sentence says it, with the same tone.
     const { tone, label } = summary.status;
@@ -500,8 +494,8 @@ FL.RunView = class RunView {
       this.state.form && this.renderForm(),
       this.annotationList(p),
       h("div", { class: `summary is-${tone}` },
-        h("p", { class: "summary-text" }, h("span", { class: "summary-mark", role: "img", "aria-label": label, title: label }, icon(RunView.MARKS[tone])), summary.text),
-        more.map((text) => h("p", null, text)), inside && h("p", { class: "is-inside" }, inside)),
+        // The outcome only. The token section and the X-ray say where and how the models differ.
+        h("p", { class: "summary-text" }, h("span", { class: "summary-mark", role: "img", "aria-label": label, title: label }, icon(RunView.MARKS[tone])), summary.text)),
       format && this.formatBanner(p, format),
       summary.note && h("p", { class: "notice" }, icon("alert"), summary.note),
       this.promptBlock(p, format),
@@ -799,9 +793,10 @@ FL.RunView = class RunView {
     const hasAlt = change === "flip" && !isMuted;
     const el = h("span", {
       class: ["tok", !isMuted && level.tintClass, hasAlt && "has-alt", t.pos === this.state.pos && "is-cursor"].filter(Boolean).join(" "), "data-pos": t.pos,
-    }, hasAlt ? h("span", { class: "alt" }, h("ruby", null, shown.slice(0, cut), h("rt", null, RunView.clip(tokenText(this.side === "a" ? t.top1_text_b : t.top1_text_a))))) : shown.slice(0, cut), shown.slice(cut));
+    }, hasAlt ? h("span", { class: "alt" }, h("ruby", null, shown.slice(0, cut), h("rt", null, RunView.clip(tokenText(this.side === "a" ? t.top1_text_b : t.top1_text_a))))) : shown.slice(0, cut));
     this.tokenEls.set(t.pos, el);
-    return el;
+    // The line break and what follows it stay outside the box, so its fill and ring sit on one line.
+    return cut < shown.length ? [el, shown.slice(cut)] : el;
   }
 
   wireStream(stream) {

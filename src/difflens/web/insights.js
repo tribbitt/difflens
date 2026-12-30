@@ -97,7 +97,7 @@ FL.insights = (() => {
     if (answer === null) return ["The answer could not be measured."];
     const facts = `KL ${FL.kl(think)} and ${FL.kl(answer)}`;
     const [low, high] = [Math.min(think, answer), Math.max(think, answer)];
-    if (level(high).step === 0) return [`Reasoning and answer are the same (${facts}).`];
+    if (level(high).step === 0) return [`Reasoning and answer both differ by near zero (${facts}).`];
     if (high < 1.5 * low) return [`Reasoning and answer changed equally (${facts}).`];
     return [`${think > answer ? "Reasoning changed more than the answer" : "The answer changed more than the reasoning"} (${facts}).`];
   }
@@ -216,7 +216,7 @@ FL.insights = (() => {
     if (unreliable) return view("unreliable", UNRELIABLE);
     if (!shape.aligned) return view("not_aligned", [`${mismatch(shape)}, so their layers do not line up.`]);
     if (sameChoice) {
-      return view("same", gapAt(points[widest]) < SAME_LEAN ? ["No split. The models stay together at every layer."]
+      return view("same", gapAt(points[widest]) < SAME_LEAN ? ["No split. The two lines stay close at every layer."]
         : [`No split. The models are furthest apart at layer ${points[widest].layer}.`]);
     }
 
@@ -294,7 +294,7 @@ FL.insights = (() => {
 
   const apart = (v) => (v < 0.001 ? "less than 0.1%" : `${(v * 100).toFixed(1)}%`);
 
-  const lateDrift = (layer, peak) => `Same through layer ${layer}, then up to ${apart(peak)} apart`;
+  const lateDrift = (layer, peak) => `Within ${STATE_MATCH * 100}% through layer ${layer}, then up to ${apart(peak)} apart`;
 
   /**
    * Distance between the hidden states of A and B after each layer, as a share of the size of A's.
@@ -317,7 +317,7 @@ FL.insights = (() => {
     if (!known.length) return { ...view("empty", ["The internal state of this token cannot be compared."]), comparable: false };
     const firstApart = points.findIndex((p) => p.distance === null || p.distance > STATE_MATCH);
     const peak = Math.max(...known.map((p) => p.distance));
-    if (firstApart < 0) return view("matched", ["Same at every layer."], points[points.length - 1].layer, peak);
+    if (firstApart < 0) return view("matched", [`Within ${STATE_MATCH * 100}% at every layer.`], points[points.length - 1].layer, peak);
     if (firstApart > 0) {
       const last = points[firstApart - 1].layer;
       return view("late", [`${lateDrift(last, peak)}.`], last, peak);
@@ -358,7 +358,7 @@ FL.insights = (() => {
           : states.kind === "apart" ? ["Their internal states differ, but the choice does not."] : [];
       return result("no_change", outcome, how);
     }
-    const lead = states.matchedThrough === null ? [] : [`Internal state is the same through layer ${states.matchedThrough}. `];
+    const lead = states.matchedThrough === null ? [] : [`Internal state is within ${STATE_MATCH * 100}% through layer ${states.matchedThrough}. `];
     const push = pushes(internals, run);
     const how = push.kind === "unavailable" ? [] : push.comparable ? push.headline : [];
     return result(seen.kind === "unclear" ? "unclear" : "located", [...lead, ...seen.headline], how);

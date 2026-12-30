@@ -61,7 +61,7 @@ FL.charts = (() => {
   /** Bar for one KL value on the fixed scale, with its level in words. `level` is from `explainDivergenceLevel`. */
   function klMeter(level) {
     const title = level.kl === null ? level.detail : `${level.label}, ${level.klText}. The bar is full at KL ${I.KL_FULL}.`;
-    const fill = level.step ? I.klFraction(level.kl) : 0; // a sliver would look like a stray mark next to "Identical"
+    const fill = level.step ? I.klFraction(level.kl) : 0; // a sliver would look like a stray mark next to "Near zero"
     return h("span", { class: `kl-meter ${level.kl === null ? "is-unknown" : ""}`, title },
       h("span", null, level.shortLabel),
       h("i", { class: "kl-track" }, h("i", { style: { width: `${fill * 100}%` } })));

@@ -228,12 +228,14 @@ FL.explain = (() => {
   }
 
   // The first two steps have no tint. If "Tiny nudge" had one, a normal run would color almost every token.
+  // Each text says what the number is, and no more: "Identical" is only for a KL of exactly 0.
   const LEVELS = [
-    { key: "identical", step: 0, label: "Practically identical", shortLabel: "Identical", tintClass: "", detail: "The predictions match so closely that the difference does not matter." },
-    { key: "tiny", step: 1, label: "Tiny nudge", shortLabel: "Tiny", tintClass: "", detail: "The odds moved a little. The top choice almost never changes at this size." },
-    { key: "noticeable", step: 2, label: "Noticeable shift", shortLabel: "Noticeable", tintClass: "is-moderate", detail: "The odds clearly moved. The top choice sometimes changes." },
+    { key: "near_zero", step: 0, label: "Near zero", shortLabel: "Near zero", tintClass: "", detail: "The odds differ, but by less than the noise floor." },
+    { key: "tiny", step: 1, label: "Tiny nudge", shortLabel: "Tiny", tintClass: "", detail: "The odds moved a little." },
+    { key: "noticeable", step: 2, label: "Noticeable shift", shortLabel: "Noticeable", tintClass: "is-moderate", detail: "The odds clearly moved." },
     { key: "strong", step: 3, label: "Strong difference", shortLabel: "Strong", tintClass: "is-large", detail: "The models give very different odds for the next token." },
   ];
+  const IDENTICAL = { ...LEVELS[0], key: "identical", label: "Identical", shortLabel: "Identical", detail: "The odds are the same." };
   const UNMEASURED = { key: "unmeasured", step: null, label: "Not measured", shortLabel: "Not measured", tintClass: "is-unknown", detail: "This comparison has no per-token scores.", kl: null, klText: "–" };
   const INVALID = { key: "invalid", step: null, label: "Invalid numbers", shortLabel: "Invalid", tintClass: "is-unknown", detail: "A model gave NaN or Inf here, so its odds are not real.", kl: null, klText: "–" };
 
@@ -246,7 +248,8 @@ FL.explain = (() => {
     if ((value === null || value === undefined) && !token) return { ...UNMEASURED };
     if (!isNum(value) || value === INVALID_KL) return { ...INVALID };
     let level = LEVELS[3];
-    if (value <= Math.max(noiseFloor || 0, KL_FLOOR)) level = LEVELS[0];
+    if (value <= 0) level = IDENTICAL;
+    else if (value <= Math.max(noiseFloor || 0, KL_FLOOR)) level = LEVELS[0];
     else if (value < KL_TINY) level = LEVELS[1];
     else if (value < KL_STRONG) level = LEVELS[2];
     const detail = token && level.step === 3 && (token.is_rank1_flip
@@ -323,10 +326,12 @@ FL.explain = (() => {
 
   /**
    * What both models read while their tokens were scored, when the chat formats differ, or null. Both read the
-   * writer's format then, so the other model's odds are for a format that it did not answer in.
+   * writer's format then, so the other model's odds are for a format that it did not answer in. `isShort` gives
+   * a few words for the X-ray, which sits next to the full sentence.
    */
-  function lockstepFormatNote(p, run) {
+  function lockstepFormatNote(p, run, { isShort = false } = {}) {
     if (p.lockstep_source === "none" || !p.lockstep_tokens?.length || p.rendered_prompt_match !== false) return null;
+    if (isShort) return `Both models read ${p.lockstep_source === "a" ? "A" : "B"}'s chat format here.`;
     const n = names(run);
     const [writer, reader] = p.lockstep_source === "a" ? [n.a, n.b] : [n.b, n.a];
     return `Both models read ${writer}'s chat format here. ${reader} wrote its own answer in its own format.`;
@@ -378,7 +383,7 @@ FL.explain = (() => {
     fixed: { label: "Fixed", tone: "good", hint: "Failed in A, passed in B" },
     both_failed: { label: "Both failed", tone: "warn", hint: "Failed in A and in B" },
     changed: { label: "Changed", tone: "change", hint: "The answers differ" },
-    same: { label: "Same", tone: "neutral", hint: "The answers are the same" },
+    same: { label: "Same", tone: "neutral", hint: "The same text, not counting spaces and line breaks" },
   };
 
   /** Outcome of one prompt. The key "broke" is also in saved runs and shows as "Regressed". `_prompt_outcome` in storage.py uses the same rules for the run list. */
@@ -392,14 +397,7 @@ FL.explain = (() => {
   /** A check that A passed and B failed inside a prompt that both failed. `check_delta` does not show it. */
   const lostCheck = (p, rows = checkRows(p)) => (p.check_delta === "fail->fail" && !(p.k_samples > 1) && rows.find((r) => r.a === true && r.b === false)) || null;
 
-  /** One sentence on where inside the models a token was decided. Null if insights.js is not loaded. */
-  function insideText(internals, run) {
-    const inside = internals && FL.insights?.summarizeInternals(internals, run);
-    if (!inside || ["not_aligned", "not_available"].includes(inside.kind)) return null;
-    return ["located", "unclear"].includes(inside.kind) ? inside.where : inside.how;
-  }
-
-  /** What changed on one prompt. `text` is one sentence. `details` has up to three more. */
+  /** What changed on one prompt, in one sentence. The token section and the X-ray say where. */
   function summarizePrompt(p, run) {
     const n = names(run);
     const status = promptStatus(p);
@@ -422,25 +420,13 @@ FL.explain = (() => {
       const lost = lostCheck(p, rows);
       text = lost ? `Both failed. Only ${n.b} ${lost.failed}.` : `${upper(shared ? shared.bothFailed : "both models failed")}.`;
     } else if (status.key === "same") {
-      text = "Both wrote the same answer.";
+      text = p.text_a === p.text_b ? "Both wrote the same answer." : "Both wrote the same answer, apart from spaces and line breaks.";
     } else {
-      text = overlap(p) >= SMALL_EDIT ? "Only a few words differ."
+      text = overlap(p) >= SMALL_EDIT ? "Most of the words are the same."
         : p.check_delta === "pass->pass" ? "Both passed, with different answers." : "Different answers. No check says which is better.";
     }
 
-    const details = [];
-    const top = rankedTokens(p, run)[0] || null;
-    if (status.key !== "unreliable") {
-      if (top?.isFlip) {
-        details.push(`Biggest disagreement: ${summarizeTokenFlip(top.token, n.a, n.b, { side: top.side }).text}`);
-        const inside = insideText(p.internals?.[top.ref], run);
-        if (inside) details.push(inside);
-      } else if (top) {
-        const mean = promptLevel(p, run);
-        details.push(`The models never disagreed on the next token. Average difference: ${mean.label.toLowerCase()} (${mean.klText}).`);
-      }
-    }
-    return { status, title: promptTitle(p), text, details, top, note: p.sample_caution || null };
+    return { status, title: promptTitle(p), text, note: p.sample_caution || null };
   }
 
   // ---------------------------------------------------------------- setup
@@ -640,7 +626,7 @@ FL.explain = (() => {
     } else if (different.some((p) => overlap(p) < SMALL_EDIT)) {
       [level, tone, headline] = ["behavior_changed", "change", answersDiffer(different.length, total)];
     } else if (different.length) {
-      [level, tone, headline] = ["minor_shift", "neutral", `Only a few words differ, on ${share(different.length, total)}`];
+      [level, tone, headline] = ["minor_shift", "neutral", `Most words match, on ${share(different.length, total)}`];
     } else if (!quiet) {
       [level, tone, headline] = ["minor_shift", "neutral", "Same answers, odds shifted"];
     } else {
@@ -750,14 +736,10 @@ FL.explain = (() => {
     adapter: { title: "Adapter", text: "A small set of changes on top of a base model.", technical: "LoRA" },
   };
 
-  /** launcher.js still reads `setup`. The run view has no guide notes. */
-  const GUIDE_NOTES = {
-    setup: "DiffLens checks both models before anything loads, so problems show up now and not in the results.",
-  };
 
 
   return {
-    GLOSSARY, GUIDE_NOTES,
+    GLOSSARY,
     names, promptTitle, percent, tokenName, plainText, adoptMemos,
     overlap, repeatedPhrase, ending, checkRows, checkShorthand,
     tokenKl, promptKl, explainDivergenceLevel, promptLevel,

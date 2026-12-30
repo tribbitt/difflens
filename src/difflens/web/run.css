@@ -124,8 +124,6 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .summary.is-good .summary-mark { color: var(--good); }
 .summary.is-warn .summary-mark { color: var(--warn); }
 .summary.is-change .summary-mark { color: var(--ink-2); }
-/* The open X-ray says the same sentence. */
-.has-xray .summary .is-inside { display: none; }
 .notice p { min-width: 0; }
 .asked > summary { width: fit-content; font-weight: 500; color: var(--ink-2); }
 .asked > summary:hover { color: var(--ink); }
