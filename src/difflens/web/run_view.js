@@ -184,9 +184,14 @@ FL.RunView = class RunView {
     if (focusKey) this.els.story.querySelector(focusKey)?.focus({ preventScroll: true });
   }
 
-  /** Open one part under the story strip, or none. */
-  setPanel(panel) {
+  /** Open one part under the story strip, or none. A part that closes plays its way out first. */
+  async setPanel(panel) {
+    const open = this.els.story.querySelector(".story-panel");
     this.state.panel = panel;
+    if (open && !panel) {
+      await FL.leave(open);
+      if (this.state.panel !== panel) return; // opened again in the meantime
+    }
     this.renderStory();
   }
 
@@ -276,7 +281,7 @@ FL.RunView = class RunView {
         : `greedy, at most ${sampling.max_new_tokens} tokens`],
       isGpu && ["Thresholds", `confident flip: margin of ${num(thresholds.confident_flip_margin)} in A. Noise floor: KL ${kl(run.noise_floor_kl)}`],
       run.verdict && ["Engine verdict", FL.arrows(run.verdict)],
-      run.error && ["Error", `${run.error.error_code}: ${run.error.message}`],
+      run.error && ["Error", `${run.error.error_code}: ${run.error.details?.raw_error || run.error.message}`],
       run.error?.remedies?.length > 0 && ["Fixes for the CLI", run.error.remedies.map((r) => `${r.flag}: ${r.note}`).join("\n")],
       run.coverage?.untested_note && ["Not covered", run.coverage.untested_note],
       ["Run", `${run.run_id}, ${new Date(run.created_at).toLocaleString()}`],
@@ -428,8 +433,11 @@ FL.RunView = class RunView {
     return FL.h("span", { class: `badge is-${tone}`, title: hint }, label);
   }
 
+  /** Scroll and size reads come before the new prompt is drawn, so the browser lays out the page once, and not again for each read. */
   selectPrompt(id) {
     if (!this.promptById(id)) return;
+    const row = this.rows.get(id)?.el;
+    if (row?.isConnected) this.reveal(row, this.listEls.list);
     if (id !== this.state.promptId) {
       if (!this.matches(this.promptById(id))) this.setView({ filter: "all" });
       this.xray.cancelRequest();
@@ -439,14 +447,12 @@ FL.RunView = class RunView {
       Object.assign(this.state, { promptId: id, pos: null, form: null });
       this.openBlocks.clear();
       this.isPromptOpen = false;
-      this.renderDetail();
       this.els.detail.scrollTop = 0;
+      this.renderDetail();
       RunView.fadeIn(this.els.detail);
       this.autoOpenXray();
       if (matchMedia("(max-width: 760px)").matches) this.els.detail.scrollIntoView();
     }
-    const row = this.rows.get(id)?.el;
-    if (row?.isConnected) this.reveal(row, this.listEls.list);
     this.host.onSelect?.(id, this.isXrayOpen && this.token ? this.refOf(this.token) : null);
   }
 
@@ -1081,10 +1087,18 @@ FL.RunView = class RunView {
     if (card && card.top < rect.bottom) FL.showTip(content, rect);
   }
 
-  /** A short fade for content that changed in place. It starts visible, so it never hides what the user asked for. */
+  /**
+   * A short fade for content that changed in place, with the time of --enter, which is 0 for reduced motion. It starts
+   * visible, so it never hides what the user asked for.
+   */
   static fadeIn(el) {
-    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    el.animate({ opacity: [0.55, 1] }, { duration: 140, easing: "cubic-bezier(0.2, 0, 0, 1)" });
+    // Read once: reading a style after the content changed would make the browser work it all out at once.
+    if (!RunView.enter) {
+      const [time, ...ease] = getComputedStyle(document.documentElement).getPropertyValue("--enter").trim().split(" ");
+      RunView.enter = { duration: parseFloat(time) * (time.endsWith("ms") ? 1 : 1000) || 0, easing: ease.join(" ") || "ease-out" };
+      matchMedia("(prefers-reduced-motion: reduce)").addEventListener("change", () => { RunView.enter = null; }, { once: true });
+    }
+    if (RunView.enter.duration > 0) el.animate({ opacity: [0.55, 1] }, RunView.enter);
   }
 
   /** Order of prompt IDs, with numbers by value: "p2" before "p10". */

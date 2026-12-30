@@ -44,9 +44,6 @@ FL.charts = (() => {
   const parts = (list) => list.map((part) => (typeof part === "string" ? part : FL.tokenChip(part.token)));
   const headline = (list, cls = "") => h("p", { class: `headline ${cls}` }, parts(list));
 
-  /** One line that teaches. Only shown in Guide Mode, so never put a warning here. */
-  const guideNote = (key) => h("p", { class: "guide-note" }, FL.explain.GUIDE_NOTES[key]);
-
   const side = (key) => h("span", { class: `side is-${key}` }, key.toUpperCase());
 
   /** Names of the two compared tokens for an axis. Shows hidden spaces when only they differ. */
@@ -464,5 +461,5 @@ FL.charts = (() => {
     });
   }
 
-  return { parts, headline, guideNote, side, klMeter, klTrace, sparkline, choicesTable, layerScope, leanChart, deltaChart, pushChart, driftChart };
+  return { parts, headline, side, klMeter, klTrace, sparkline, choicesTable, layerScope, leanChart, deltaChart, pushChart, driftChart };
 })();

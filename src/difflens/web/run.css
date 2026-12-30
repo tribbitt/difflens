@@ -4,9 +4,6 @@
  *
  * A pane never grows the page. The story takes what it needs, and each pane under it scrolls inside.
  */
-/* Only launcher.js still has guide notes. */
-.guide-note { font-size: var(--fs-small); line-height: 16px; color: var(--ink-2); }
-:root[data-guide="off"] .guide-note { display: none; }
 
 .run { container: run / inline-size; display: grid; grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr); height: 100%; min-width: 0; min-height: 0; }
 /* Fixed rows: a hidden progress bar must not move the panes into a row that does not grow. */
@@ -48,7 +45,8 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .caret { transform: rotate(90deg); transition: transform var(--fast); }
 [aria-expanded="true"] > .caret { transform: rotate(-90deg); }
 .story-panel { display: grid; gap: var(--s3); max-height: 38vh; padding: var(--s1) var(--s4) var(--s3) 52px; overflow: auto; }
-@media (prefers-reduced-motion: no-preference) { .story-panel { transition: opacity var(--fast), translate var(--fast); } @starting-style { .story-panel { opacity: 0; translate: 0 -4px; } } }
+.story-panel { --rise: -4px; transition: opacity var(--enter), translate var(--enter); }
+@starting-style { .story-panel { opacity: 0; translate: 0 var(--rise); } }
 .takeaways { display: grid; gap: 2px; }
 .takeaways li { display: grid; grid-template-columns: 12px minmax(0, 1fr); max-width: 1120px; }
 .takeaways li::before { content: ""; width: 4px; height: 4px; margin-top: 8px; background: var(--ink-3); border-radius: 50%; }
@@ -86,10 +84,10 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .prompts-head { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 6px; flex: none; padding: var(--s2) var(--s2) var(--s1); }
 .prompt-list { position: relative; flex: 1; min-height: 0; padding: var(--s1) var(--s2) var(--s3); overflow: auto; }
 .prompt-list:first-child { padding-top: var(--s2); }
-.prompt-row { display: grid; gap: 6px; width: 100%; padding: 8px 10px; border-radius: var(--r-control); transition: background-color var(--fast), box-shadow var(--fast); }
+.prompt-row { display: grid; gap: 6px; width: 100%; padding: 8px 10px; border-radius: var(--r-control); transition: background-color var(--fast); }
 .prompt-row + .prompt-row { margin-top: 2px; }
 .prompt-row:hover { background: var(--bg-hover); }
-.prompt-row[aria-current="true"] { background: var(--bg-active); box-shadow: inset 2px 0 0 var(--ink); }
+.prompt-row[aria-current="true"] { background: var(--bg-active); }
 .prompt-row:focus-visible { outline-offset: -2px; }
 .prompt-title { display: -webkit-box; overflow: hidden; line-height: 18px; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .prompt-row[aria-current="true"] .prompt-title { font-weight: 500; }
@@ -135,7 +133,8 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .prompt-text { max-height: 260px; }
 .block { display: grid; gap: var(--s2); min-width: 0; }
 .block > * { min-width: 0; }
-.section-head { display: flex; align-items: center; gap: 6px; min-height: 28px; }
+/* Wraps in a narrow pane, so a switch or a stepper never sticks out of it. */
+.section-head { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; min-height: 28px; }
 .section-head h3 { font-size: var(--fs-body); }
 .section-head .switch { align-items: center; margin-left: var(--s2); font-size: var(--fs-small); color: var(--ink-2); white-space: nowrap; }
 .section-head .switch input { margin: 0; }
@@ -181,7 +180,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 
 /* ---- tokens */
 
-.agreement { margin-left: var(--s1); font-weight: 400; font-variant-numeric: tabular-nums; }
+.agreement { margin-left: var(--s1); font-weight: 400; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .stepper { display: flex; align-items: center; font-size: var(--fs-small); color: var(--ink-2); white-space: nowrap; }
 .stepper > span { min-width: 80px; text-align: center; }
 
@@ -207,7 +206,8 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .trace-title { font-size: var(--fs-small); line-height: 16px; font-weight: 500; color: var(--ink-2); cursor: help; }
 .trace-head .legend { color: var(--ink-3); }
 /* 35px is the least that keeps the small text off the fill and the ring of the line above it. */
-.stream { padding: 18px 16px 14px; font: var(--fs-body)/36px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-panel); border: 1px solid var(--line); border-radius: var(--r-panel); }
+/* Off screen, a long text is not laid out until it scrolls near. */
+.stream { content-visibility: auto; contain-intrinsic-size: auto 400px; padding: 18px 16px 14px; font: var(--fs-body)/36px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-panel); border: 1px solid var(--line); border-radius: var(--r-panel); }
 .stream:focus-visible { outline-offset: -2px; }
 
 /*
@@ -252,10 +252,8 @@ rt { padding: 0 2px 5px; white-space: nowrap; font: var(--fs-small)/1 var(--mono
 /* ---- X-ray panel */
 
 .xray { display: flex; flex-direction: column; background: var(--bg-panel); border-left: 1px solid var(--line); }
-@media (prefers-reduced-motion: no-preference) {
-  .xray { transition: opacity 140ms cubic-bezier(0.2, 0, 0, 1), translate 140ms cubic-bezier(0.2, 0, 0, 1); }
-  @starting-style { .xray { opacity: 0; translate: 8px 0; } }
-}
+.xray { transition: opacity var(--enter), translate var(--enter); }
+@starting-style { .xray { opacity: 0; translate: 8px 0; } }
 .xray-head { display: flex; align-items: center; gap: var(--s2); flex: none; min-height: 46px; padding: var(--s2) var(--s2) var(--s2) var(--s4); background: var(--bg-panel); border-bottom: 1px solid var(--line); }
 .xray-head h2 { font-size: var(--fs-title); }
 .xray-back { display: none; min-width: 0; max-width: 45%; margin-left: calc(-1 * var(--s2)); padding: 0 var(--s2) 0 var(--s1); }
