@@ -2101,7 +2101,7 @@ class DiffEngine:
                 if pr is None:
                     pr = _failed_prompt_result(item, prompt_errors[idx])
                 prompt_results.append(pr)
-                self._emit_prompt_done(on_progress, pr, idx, total, t_start)
+                self._emit_prompt_done(on_progress, pr, len(prompt_results), total, t_start)
 
             if not deferred_a:
                 prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
@@ -2182,7 +2182,7 @@ class DiffEngine:
                 if pr is None:
                     pr = _failed_prompt_result(entry.item, prompt_errors[entry.idx])
                 prompt_results.append(pr)
-                self._emit_prompt_done(on_progress, pr, entry.idx, total, t_start)
+                self._emit_prompt_done(on_progress, pr, len(prompt_results), total, t_start)
 
     def _seq_phase_b_internals(
         self,
@@ -2234,20 +2234,20 @@ class DiffEngine:
         self,
         on_progress: ProgressCallback | None,
         pr: PromptDiffResult,
-        idx: int,
+        completed: int,
         total: int,
         t_start: float,
     ) -> None:
         elapsed = time.monotonic() - t_start
-        eta = (elapsed / (idx + 1)) * (total - idx - 1) if total > idx + 1 else 0.0
+        eta = (elapsed / completed) * (total - completed) if completed > 0 and total > completed else 0.0
         vram_used, vram_total = get_vram_stats(self.handle.device)
         verb = "Completed" if pr.error is None else "Could not run"
         self._emit_progress(
             on_progress,
             RunProgress(
                 stage="running",
-                message=f"{verb} prompt {idx + 1}/{total} ({pr.prompt_id})",
-                completed_prompts=idx + 1,
+                message=f"{verb} prompt {completed}/{total} ({pr.prompt_id})",
+                completed_prompts=completed,
                 total_prompts=total,
                 eta_sec=round(eta, 2),
                 vram_used_gb=vram_used,
@@ -2491,7 +2491,7 @@ class DiffEngine:
                 if pr is None:
                     pr = _failed_prompt_result(item, prompt_errors[idx])
                 prompt_results.append(pr)
-                self._emit_prompt_done(on_progress, pr, idx, total, t_start)
+                self._emit_prompt_done(on_progress, pr, len(prompt_results), total, t_start)
 
             prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
             candidates = _select_top_n_candidates(prompt_results, top_n_internals)

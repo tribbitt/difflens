@@ -658,7 +658,10 @@ def main():
             # A Hub base is not inspected here, so its template stays unknown (None)
             tok_dir = base_dir if base_dir.is_dir() else None
     tok_cfg = read_json(tok_dir / "tokenizer_config.json") if tok_dir is not None and tok_dir.is_dir() else None
+    special_map = read_json(tok_dir / "special_tokens_map.json") if tok_dir is not None and tok_dir.is_dir() else None
     added_tok = read_json(tok_dir / "added_tokens.json") if tok_dir is not None and tok_dir.is_dir() else None
+    tok_json = read_json(tok_dir / "tokenizer.json") if tok_dir is not None and tok_dir.is_dir() else None
+    result["tokenizer_inspected"] = any(x is not None for x in (tok_cfg, special_map, added_tok, tok_json))
 
     st_files = sorted(path.glob("*.safetensors")) if path.is_dir() else []
     bin_files = sorted(list(path.glob("*.bin")) + list(path.glob("*.pt"))) if path.is_dir() else []
@@ -754,13 +757,41 @@ def main():
         if result["pad_token_id"] is None and isinstance(tok_cfg.get("pad_token_id"), int):
             result["pad_token_id"] = tok_cfg.get("pad_token_id")
 
+    def _extract_tok_str(val):
+        if isinstance(val, str):
+            return val
+        if isinstance(val, dict) and isinstance(val.get("content"), str):
+            return val["content"]
+        return None
+
+    def _norm_tok_list(val):
+        if val is None:
+            return []
+        if isinstance(val, str):
+            return [val]
+        if isinstance(val, dict):
+            return [t for v in val.values() if (t := _extract_tok_str(v)) is not None]
+        if isinstance(val, list):
+            return [_extract_tok_str(x) or str(x) for x in val]
+        return []
+
     added = set()
     if isinstance(added_tok, dict):
         added.update(str(k) for k in added_tok.keys())
-    if isinstance(tok_cfg, dict) and isinstance(tok_cfg.get("added_tokens_decoder"), dict):
-        for entry in tok_cfg["added_tokens_decoder"].values():
-            if isinstance(entry, dict) and "content" in entry:
-                added.add(str(entry["content"]))
+    if isinstance(tok_cfg, dict):
+        atd = tok_cfg.get("added_tokens_decoder")
+        if isinstance(atd, dict):
+            for entry in atd.values():
+                if isinstance(entry, dict) and isinstance(entry.get("content"), str):
+                    added.add(entry["content"])
+        added.update(_norm_tok_list(tok_cfg.get("additional_special_tokens")))
+        added.update(_norm_tok_list(tok_cfg.get("extra_special_tokens")))
+    if isinstance(special_map, dict):
+        added.update(_norm_tok_list(special_map.get("additional_special_tokens")))
+    if isinstance(tok_json, dict) and isinstance(tok_json.get("added_tokens"), list):
+        for entry in tok_json["added_tokens"]:
+            if isinstance(entry, dict) and isinstance(entry.get("content"), str):
+                added.add(entry["content"])
     result["added_tokens"] = sorted(added)
 
     if not result["has_chat_template"] and tok_dir is not None and (tok_dir / "chat_template.jinja").is_file():
@@ -909,6 +940,7 @@ def probe_remote_checkpoint(
         eos_token_id=data.get("eos_token_id"),
         pad_token_id=data.get("pad_token_id"),
         added_tokens=list(data.get("added_tokens") or []),
+        tokenizer_inspected=data.get("tokenizer_inspected"),
         base_model_name_or_path=base_model,
         lora_r=data.get("lora_r"),
         lora_alpha=data.get("lora_alpha"),

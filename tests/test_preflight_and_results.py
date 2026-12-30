@@ -1590,3 +1590,45 @@ def test_skill_md_error_codes_exist_in_source() -> None:
     all_py_source = "\n".join(p.read_text(encoding="utf-8") for p in src_root.rglob("*.py"))
     missing = [code for code in documented_codes if f'"{code}"' not in all_py_source and f"'{code}'" not in all_py_source]
     assert not missing, f"SKILL.md names error codes not found in src/difflens: {missing}"
+
+
+def test_uncached_hub_main_does_not_match_arbitrary_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bare Hub ID whose `main` ref is not cached must not match an arbitrary snapshot SHA."""
+    from difflens.specs import compare_model_identities
+
+    hub_cache = tmp_path / "hf_cache"
+    sha = "a" * 40
+    snap = hub_cache / "models--org--demo" / "snapshots" / sha
+    snap.mkdir(parents=True)
+    # Intentionally do NOT write refs/main
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(hub_cache))
+
+    assert compare_model_identities("org/demo", str(snap)) == "different_revision"
+    assert compare_model_identities("org/demo@main", str(snap)) == "different_revision"
+    assert compare_model_identities("org/demo", "org/demo") == "same"
+    assert compare_model_identities("org/demo", "org/demo@v2") == "different_revision"
+
+
+def test_ssh_remote_probe_collects_v5_added_tokens_and_tokenizer_inspected(tmp_path: Path) -> None:
+    """The SSH remote probe script collects transformers 5.x added tokens and reports tokenizer_inspected."""
+    import subprocess
+    import sys
+    from difflens.remote.ssh import _REMOTE_CHECKPOINT_PROBE_SCRIPT
+
+    ckpt = _make_hf_safetensors_ckpt(tmp_path / "v5_ckpt")
+    # Remove v4 tokenizer_config.json decoder and write v5 format (extra_special_tokens + tokenizer.json)
+    _write_json(ckpt / "tokenizer_config.json", {"extra_special_tokens": ["<|v5_extra|>"]})
+    _write_json(ckpt / "special_tokens_map.json", {"additional_special_tokens": [{"content": "<|map_tok|>"}]})
+    _write_json(ckpt / "tokenizer.json", {"added_tokens": [{"id": 100, "content": "<|tok_json_tok|>"}]})
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _REMOTE_CHECKPOINT_PROBE_SCRIPT, str(ckpt), ""],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout)
+    assert data["tokenizer_inspected"] is True
+    assert set(data["added_tokens"]) >= {"<|v5_extra|>", "<|map_tok|>", "<|tok_json_tok|>"}

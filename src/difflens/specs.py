@@ -363,7 +363,7 @@ def _extract_hub_identity(path_or_id: str, explicit_revision: str | None = None)
             inline_rev = rev_part
     if _HF_HUB_RE.match(s):
         rev = explicit_revision or inline_rev
-        resolved = resolve_hub_commit(s, rev) or rev
+        resolved = resolve_hub_commit(s, rev) or rev or "main"
         return s, resolved
     return None
 

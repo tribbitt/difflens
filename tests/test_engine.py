@@ -1897,3 +1897,44 @@ def test_segment_mapping_fuzz_exact_for_byte_level_and_byte_fallback_tokenizers(
         [bf_vocab[f"<0x{b:02X}>"] for b in ch.encode("utf-8")] for ch in ("日", "😀", "é", "語", "ẞ")
     ] + [[bf_vocab[f"<0x{b:02X}>"] for b in "😀".encode("utf-8")[:2]]]
     _run_fuzz(bf_tok, bf_chunks, n_cases=400, expect_fast=False)
+
+
+def test_sequential_deferred_empty_b_progress_counts_are_monotonic(
+    tiny_checkpoints: dict[str, Path | int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When middle prompts produce empty Model B completions and defer to Phase 3, completed_prompts is 1..N."""
+    from difflens.engine import diff_engine as de_mod
+    from difflens.engine.diff_engine import _GenOutput, _PromptSideGen
+
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
+    prompts = [PromptItem(id=f"p{i}", prompt=f"hello {i}") for i in range(5)]
+    orig_gen = de_mod._generate_for_prompt
+    b_call_idx = {"n": 0}
+
+    def _fake_gen(model, tokenizer, prompt_ids, sampling, device):
+        out = orig_gen(model, tokenizer, prompt_ids, sampling, device)
+        # First 5 calls are Phase 1 (Model B); force prompts 1, 2, 3 to emit 0 tokens so they defer to Phase 3
+        n = b_call_idx["n"]
+        b_call_idx["n"] += 1
+        if n in (1, 2, 3):
+            empty = _GenOutput(text="", token_ids=[], stop_reason="eos")
+            return _PromptSideGen(primary=empty, all_outputs=[empty])
+        return out
+
+    monkeypatch.setattr(de_mod, "_generate_for_prompt", _fake_gen)
+    progress_counts: list[int] = []
+    engine = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=True)
+    try:
+        bundle = engine.run_diff(
+            prompts,
+            sampling=SamplingConfig(max_new_tokens=3),
+            top_n_internals=0,
+            on_progress=lambda prog, pr: progress_counts.append(prog.completed_prompts) if pr is not None else None,
+        )
+    finally:
+        engine.unload()
+
+    assert len(bundle.prompts) == 5
+    assert progress_counts == [1, 2, 3, 4, 5]
