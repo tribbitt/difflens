@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 import os
@@ -85,6 +86,35 @@ def _validate_run_id(run_id: str) -> str:
 
 
 _TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+def _legacy_annotation_id(raw: dict[str, Any], index: int) -> str:
+    """Deterministic stable ID for annotations loaded from older files that lack an `id` field."""
+    key = json.dumps(
+        [
+            index,
+            raw.get("prompt_id", ""),
+            raw.get("label", "expected_change"),
+            raw.get("note", ""),
+            raw.get("author", "user"),
+            raw.get("created_at", ""),
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return f"ann_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _parse_annotations(raw_anns: list[Any]) -> list[Annotation]:
+    out: list[Annotation] = []
+    for idx, item in enumerate(raw_anns):
+        if isinstance(item, dict) and not str(item.get("id") or "").strip():
+            patched = dict(item)
+            patched["id"] = _legacy_annotation_id(item, idx)
+            out.append(Annotation.model_validate(patched))
+        else:
+            out.append(Annotation.model_validate(item))
+    return out
 
 
 class RunStore:
@@ -289,7 +319,7 @@ class RunStore:
             try:
                 raw_anns = json.loads(afile.read_text(encoding="utf-8"))
                 if isinstance(raw_anns, list):
-                    return [Annotation.model_validate(a) for a in raw_anns]
+                    return _parse_annotations(raw_anns)
             except Exception:
                 return []
         return []
@@ -400,9 +430,20 @@ class RunStore:
     def _bundle_with_annotations(self, run_id: str, raw: dict[str, Any]) -> RunBundle:
         from difflens.checks import normalize_bundle_inflection
 
-        bundle = RunBundle.model_validate(raw)
         if self.annotations_file(run_id).is_file():
+            patched_raw = dict(raw)
+            patched_raw["annotations"] = []
+            bundle = RunBundle.model_validate(patched_raw)
             bundle.annotations = self._read_annotations_unlocked(run_id)
+        else:
+            if isinstance(raw.get("annotations"), list):
+                patched_raw = dict(raw)
+                patched_raw["annotations"] = [
+                    a.model_dump(mode="json") for a in _parse_annotations(raw["annotations"])
+                ]
+                bundle = RunBundle.model_validate(patched_raw)
+            else:
+                bundle = RunBundle.model_validate(raw)
         return normalize_bundle_inflection(bundle)
 
     def read_status(self, run_id: str) -> dict[str, Any]:
@@ -687,6 +728,15 @@ class RunStore:
         live["updated_at"] = utcnow_iso()
         _atomic_write_json(self.live_file(run_id), live, compact=True)
 
+    def _load_annotations_for_write_unlocked(self, run_id: str) -> list[Annotation]:
+        if not self.run_file(run_id).is_file():
+            raise FileNotFoundError(f"Run '{run_id}' not found in {self.runs_dir}")
+        if self.annotations_file(run_id).is_file():
+            return self._read_annotations_unlocked(run_id)
+        raw, _ = self._read_run_json(run_id)
+        raw_anns = raw.get("annotations")
+        return _parse_annotations(raw_anns) if isinstance(raw_anns, list) else []
+
     def add_annotation(self, run_id: str, annotation: Annotation) -> RunBundle:
         """Append an annotation to annotations.json under per-run lock without clobbering run.json."""
         with self._run_lock(run_id):
@@ -699,6 +749,51 @@ class RunStore:
             )
             bundle.annotations = anns
         return bundle
+
+    def update_annotation(
+        self,
+        run_id: str,
+        annotation_id: str,
+        *,
+        label: str | None = None,
+        note: str | None = None,
+        author: str | None = None,
+    ) -> Annotation:
+        """Replace an existing annotation's editable fields under the per-run lock."""
+        with self._run_lock(run_id):
+            anns = self._load_annotations_for_write_unlocked(run_id)
+            for idx, existing in enumerate(anns):
+                if existing.id == annotation_id:
+                    updated = Annotation.model_validate(
+                        {
+                            "id": existing.id,
+                            "prompt_id": existing.prompt_id,
+                            "label": existing.label if label is None else label,
+                            "note": existing.note if note is None else note,
+                            "author": existing.author if author is None else author,
+                            "created_at": existing.created_at,
+                        }
+                    )
+                    anns[idx] = updated
+                    _atomic_write_json(
+                        self.annotations_file(run_id),
+                        [a.model_dump(mode="json") for a in anns],
+                    )
+                    return updated
+        raise KeyError(f"Annotation '{annotation_id}' not found in run '{run_id}'")
+
+    def delete_annotation(self, run_id: str, annotation_id: str) -> bool:
+        """Delete an annotation by ID under the per-run lock. Returns True if removed."""
+        with self._run_lock(run_id):
+            anns = self._load_annotations_for_write_unlocked(run_id)
+            kept = [a for a in anns if a.id != annotation_id]
+            if len(kept) == len(anns):
+                return False
+            _atomic_write_json(
+                self.annotations_file(run_id),
+                [a.model_dump(mode="json") for a in kept],
+            )
+            return True
 
     def export_bundle(self, run_id: str, dest: Path | str) -> Path:
         """Export a run as a standalone `.difflens` JSON bundle."""

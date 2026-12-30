@@ -1948,3 +1948,98 @@ def test_load_run_normalizes_legacy_inflection_and_preflight_layer_mismatch(tmp_
     assert ti_m.inflection_layer is None
     assert ti_m.largest_step_layer is None
     assert "No aligned split" in ti_m.inflection_summary
+
+
+def test_annotation_stable_ids_legacy_load_update_delete_and_api_routes(tmp_path: Path) -> None:
+    """Annotations have stable IDs, load from legacy ID-less files, and support PUT/DELETE with Unicode and newlines."""
+    from fastapi.testclient import TestClient
+    from difflens.api import create_app
+
+    store = RunStore(home=tmp_path / "store")
+    bundle = _make_sample_bundle(run_id="run_ann_crud", fingerprint="fp_ann_crud")
+    store.save_run(bundle)
+
+    # 1. Legacy annotations.json without `id` fields must still load with deterministic stable IDs
+    legacy_note = "Line 1: café 東京 🚀\nLine 2: α + β → γ"
+    store.annotations_file("run_ann_crud").write_text(
+        json.dumps(
+            [
+                {
+                    "prompt_id": "p1",
+                    "label": "investigate",
+                    "note": legacy_note,
+                    "author": "alice",
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded1 = store.load_run("run_ann_crud")
+    loaded2 = store.load_run("run_ann_crud")
+    assert len(loaded1.annotations) == 1
+    legacy_id = loaded1.annotations[0].id
+    assert legacy_id.startswith("ann_")
+    assert legacy_id == loaded2.annotations[0].id
+    assert loaded1.annotations[0].note == legacy_note
+
+    # 2. Edit and delete via API routes (PUT & DELETE /api/runs/{run_id}/annotations/{id})
+    app = create_app(store=store, auth_token="tok")
+    client = TestClient(app)
+    hdrs = {"X-DiffLens-Token": "tok"}
+
+    # Add a second annotation via POST
+    multiline_unicode = "First line — 日本語\nSecond line: naïve résumé\nThird: 🔬"
+    r_post = client.post(
+        "/api/runs/run_ann_crud/annotations",
+        json={"prompt_id": "p1", "label": "regression", "note": multiline_unicode, "author": "bob"},
+        headers=hdrs,
+    )
+    assert r_post.status_code == 200, r_post.text
+    created = r_post.json()
+    assert created["id"].startswith("ann_")
+    assert created["id"] != legacy_id
+    assert created["note"] == multiline_unicode
+
+    # Update the legacy annotation via PUT (fixing a typo, preserving line breaks + Unicode)
+    fixed_note = "Fixed typo: café 東京 ✨\nStill line 2\nLine 3"
+    r_put = client.put(
+        f"/api/runs/run_ann_crud/annotations/{legacy_id}",
+        json={"label": "expected_change", "note": fixed_note},
+        headers=hdrs,
+    )
+    assert r_put.status_code == 200, r_put.text
+    updated = r_put.json()
+    assert updated["id"] == legacy_id
+    assert updated["prompt_id"] == "p1"
+    assert updated["label"] == "expected_change"
+    assert updated["note"] == fixed_note
+    assert updated["author"] == "alice"
+    assert updated["created_at"] == "2026-01-01T00:00:00+00:00"
+
+    # Reload confirms both annotations survived with exact Unicode & line breaks
+    after_put = store.load_run("run_ann_crud")
+    assert [a.id for a in after_put.annotations] == [legacy_id, created["id"]]
+    assert after_put.annotations[0].note == fixed_note
+    assert after_put.annotations[1].note == multiline_unicode
+
+    # Delete the created annotation via DELETE
+    r_del = client.delete(f"/api/runs/run_ann_crud/annotations/{created['id']}", headers=hdrs)
+    assert r_del.status_code == 200, r_del.text
+    assert r_del.json() == {"deleted": True, "id": created["id"]}
+    assert [a.id for a in store.load_run("run_ann_crud").annotations] == [legacy_id]
+
+    # Deleting again or updating a missing ID returns 404
+    assert client.delete(f"/api/runs/run_ann_crud/annotations/{created['id']}", headers=hdrs).status_code == 404
+    assert (
+        client.put(
+            "/api/runs/run_ann_crud/annotations/ann_missing",
+            json={"note": "x"},
+            headers=hdrs,
+        ).status_code
+        == 404
+    )
+    assert (
+        client.delete("/api/runs/run_missing/annotations/ann_missing", headers=hdrs).status_code == 404
+    )

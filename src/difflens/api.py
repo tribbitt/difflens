@@ -371,6 +371,12 @@ class AnnotationCreateRequest(BaseModel):
     author: str = "user"
 
 
+class AnnotationUpdateRequest(BaseModel):
+    label: Literal["expected_change", "regression", "noise", "investigate", "other"] | None = None
+    note: str | None = None
+    author: str | None = None
+
+
 class PinRequest(BaseModel):
     prompt_id: str
     suite_path: str = "difflens.yaml"
@@ -1148,6 +1154,38 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
         )
         app.state.store.add_annotation(run_id, ann)
         return ann.model_dump()
+
+    @app.put("/api/runs/{run_id}/annotations/{annotation_id}", dependencies=[Depends(verify_token)])
+    def api_update_annotation(
+        run_id: str, annotation_id: str, req: AnnotationUpdateRequest
+    ) -> dict[str, Any]:
+        try:
+            updated = app.state.store.update_annotation(
+                run_id,
+                annotation_id,
+                label=req.label,
+                note=req.note,
+                author=req.author,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found") from exc
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404, detail=f"Annotation '{annotation_id}' not found"
+            ) from exc
+        return updated.model_dump()
+
+    @app.delete("/api/runs/{run_id}/annotations/{annotation_id}", dependencies=[Depends(verify_token)])
+    def api_delete_annotation(run_id: str, annotation_id: str) -> dict[str, Any]:
+        try:
+            deleted = app.state.store.delete_annotation(run_id, annotation_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found") from exc
+        if not deleted:
+            raise HTTPException(
+                status_code=404, detail=f"Annotation '{annotation_id}' not found"
+            )
+        return {"deleted": True, "id": annotation_id}
 
     @app.post("/api/runs/{run_id}/pin", dependencies=[Depends(verify_token)])
     def api_pin_prompt(run_id: str, req: PinRequest) -> dict[str, Any]:

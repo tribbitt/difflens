@@ -4,12 +4,17 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any, Literal
+import uuid
 
 from pydantic import BaseModel, Field
 
 
 def utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _new_annotation_id() -> str:
+    return f"ann_{uuid.uuid4().hex[:12]}"
 
 
 # ---------------------------------------------------------------------------
@@ -414,6 +419,7 @@ class PromptDiffResult(BaseModel):
 
 
 class Annotation(BaseModel):
+    id: str = Field(default_factory=_new_annotation_id)
     prompt_id: str
     label: Literal["expected_change", "regression", "noise", "investigate", "other"] = "expected_change"
     note: str = ""
