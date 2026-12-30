@@ -55,6 +55,7 @@ from difflens.schemas import (
     TokenInternals,
     TopKDeltaItem,
 )
+from difflens.specs import parse_model_ref
 from difflens.storage import RunStore
 
 runner = CliRunner()
@@ -1471,20 +1472,19 @@ def test_b1_b2_b3_run_summary_outcomes_prefs_and_recent_models(
 
     r_get = client.get("/api/prefs", headers=headers)
     assert r_get.status_code == 200
-    assert r_get.json() == {"theme": "system", "guide": False, "sidebar": "full"}
+    assert r_get.json() == {"theme": "system", "sidebar": "full"}
 
     r_put = client.put(
         "/api/prefs",
         headers=headers,
-        json={"theme": "light", "guide": False, "sidebar": "rail", "unknown_key": "ignored"},
+        json={"theme": "light", "sidebar": "rail", "unknown_key": "ignored"},
     )
     assert r_put.status_code == 200
-    assert r_put.json() == {"theme": "light", "guide": False, "sidebar": "rail"}
+    assert r_put.json() == {"theme": "light", "sidebar": "rail"}
 
     r_idx = client.get(f"/?token={token}")
     assert r_idx.status_code == 200
     assert 'data-theme="light"' in r_idx.text
-    assert 'data-guide="off"' in r_idx.text
     assert 'data-sidebar="rail"' in r_idx.text
 
     # B2: Recent models joins run models + HF cache
@@ -2132,3 +2132,23 @@ def test_api_engine_failure_frees_models_and_lease(
     assert api_client.app.state.active_engine is not None  # type: ignore[attr-defined]
     assert api_client.post("/api/worker/unload").json() == {"unloaded": True}
     assert _leases(api_store) == []
+
+
+def test_delete_run_refuses_a_live_run(tmp_path: Path) -> None:
+    store = RunStore(home=tmp_path / "home")
+    client = TestClient(create_app(store=store, auth_token="t"))
+    headers = {"X-DiffLens-Token": "t"}
+    ref = {"model_a": parse_model_ref("/a"), "model_b": parse_model_ref("/b")}
+    store.save_run(RunBundle(run_id="run_done", fingerprint="f1", status="completed", **ref))
+    # The process of this test is alive, so the run counts as live.
+    store.save_run(RunBundle(run_id="run_live", fingerprint="f2", status="running", worker_pid=os.getpid(), **ref))
+
+    assert client.delete("/api/runs/run_done").status_code == 401
+    refused = client.delete("/api/runs/run_live", headers=headers)
+    assert refused.status_code == 409
+    assert "Cancel it first" in refused.json()["detail"]
+
+    assert client.delete("/api/runs/run_done", headers=headers).json() == {"run_id": "run_done", "deleted": True}
+    assert not store.run_dir("run_done").exists()
+    assert [row["run_id"] for row in client.get("/api/runs", headers=headers).json()["runs"]] == ["run_live"]
+    assert client.delete("/api/runs/run_done", headers=headers).status_code == 404

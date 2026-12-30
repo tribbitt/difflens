@@ -609,7 +609,6 @@ class RunStore:
 
 DEFAULT_PREFS: dict[str, Any] = {
     "theme": "system",
-    "guide": False,
     "sidebar": "full",
 }
 
@@ -621,9 +620,6 @@ def _sanitize_prefs(raw: Any) -> dict[str, Any]:
     theme = raw.get("theme")
     if theme in {"system", "light", "dark"}:
         out["theme"] = theme
-    guide = raw.get("guide")
-    if isinstance(guide, bool):
-        out["guide"] = guide
     sidebar = raw.get("sidebar")
     if sidebar in {"full", "rail"}:
         out["sidebar"] = sidebar
@@ -647,7 +643,7 @@ def save_prefs(updates: dict[str, Any], home: str | Path | None = None) -> dict[
     base = load_prefs(home)
     merged = dict(base)
     if isinstance(updates, dict):
-        for key in ("theme", "guide", "sidebar"):
+        for key in ("theme", "sidebar"):
             if key in updates:
                 merged[key] = updates[key]
     sanitized = _sanitize_prefs(merged)

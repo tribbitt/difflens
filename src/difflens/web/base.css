@@ -65,6 +65,7 @@ details[open] > summary .twist, [aria-expanded="true"] > .twist { transform: rot
 .btn-icon { width: var(--h-control); padding: 0; }
 .btn-icon:is([aria-pressed="true"], [aria-expanded="true"]) { background: var(--bg-active); color: var(--ink); }
 .btn:disabled { opacity: 0.45; }
+.btn-danger { color: var(--bad); }
 .btn-primary:disabled { opacity: 1; background: var(--bg-active); color: var(--ink-3); box-shadow: none; }
 .link { color: inherit; font-weight: 500; text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
 .link:hover { text-decoration-color: currentColor; }
@@ -86,9 +87,8 @@ kbd { flex: none; min-width: 18px; padding: 0 5px; font-family: var(--sans); lin
 .input::-webkit-inner-spin-button { display: none; }
 .field { display: grid; gap: var(--s1); min-width: 0; align-content: start; }
 .field-label { display: flex; align-items: center; gap: 6px; font-size: var(--fs-small); line-height: 16px; color: var(--ink-2); }
-.hint, .guide { font-size: var(--fs-small); line-height: 16px; color: var(--ink-3); }
-.guide { display: none; color: var(--ink-2); }
-:root[data-guide="on"] .guide { display: block; }
+.hint { font-size: var(--fs-small); line-height: 16px; color: var(--ink-3); }
+.guide-note { display: none; }
 
 .switch { display: flex; align-items: flex-start; gap: var(--s2); cursor: pointer; }
 .switch input {

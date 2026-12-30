@@ -80,7 +80,7 @@ const FL = (() => {
     scan: "M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3M4.5 8h7",
     layers: "M8 2l6 3-6 3-6-3zM2 8l6 3 6-3M2 11l6 3 6-3",
     theme: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 2v12M8 5h4.5M8 8h6M8 11h4.5",
-    guide: "M8 4.5C6.5 3.3 4.5 3 2.5 3v9.5c2 0 4 .3 5.5 1.5 1.5-1.2 3.5-1.5 5.5-1.5V3c-2 0-4 .3-5.5 1.5zM8 4.5V14",
+    trash: "M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.6 8.5h6.8l.6-8.5M6.7 7v3.5M9.3 7v3.5",
     copy: "M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3",
     pin: "M6 2.5h4M7 2.5v4L4.5 9.5h7L9 6.5v-4M8 9.5v4",
     note: "M3 13l.7-3L10.5 3.2l2.3 2.3L6 12.3z",
@@ -329,14 +329,14 @@ const FL = (() => {
   // ---------------------------------------------------------------- saved settings
 
   /**
-   * Settings: `theme` ("system", "light", "dark"), `guide` (true or false) and `sidebar` ("full", "rail").
+   * Settings: `theme` ("system", "light", "dark") and `sidebar` ("full", "rail").
    *
-   * The current value is on <html> as `data-theme`, `data-guide` ("on" or "off") and `data-sidebar`, and CSS reads it
+   * The current value is on <html> as `data-theme` and `data-sidebar`, and CSS reads it
    * there. The live server puts the saved values there when it sends the page. The offline report has no server, so it
    * reads localStorage. The native window clears localStorage when it closes, so the live app must call `connect`.
    */
   const prefs = (() => {
-    const KNOWN = { theme: ["system", "light", "dark"], guide: [false, true], sidebar: ["full", "rail"] }; // default first
+    const KNOWN = { theme: ["system", "light", "dark"], sidebar: ["full", "rail"] }; // default first
     const data = globalThis.document?.documentElement.dataset ?? {}; // the tests load this file without a page
     const values = {};
     const listeners = new Set();
@@ -344,15 +344,14 @@ const FL = (() => {
     let unsaved = {};
     let isSaving = false;
 
-    const toText = (value) => (typeof value === "boolean" ? (value ? "on" : "off") : value);
-    const fromText = (key, text) => KNOWN[key].find((value) => toText(value) === text);
+    const known = (key, value) => (KNOWN[key].includes(value) ? value : undefined);
     // Storage can be missing or blocked (private window, file page), so each access can fail.
     const stored = (key) => { try { return localStorage.getItem(`difflens.${key}`); } catch { return null; } };
-    const store = (key, text) => { try { localStorage.setItem(`difflens.${key}`, text); } catch { /* The setting lasts until the page closes. */ } };
+    const store = (key, value) => { try { localStorage.setItem(`difflens.${key}`, value); } catch { /* The setting lasts until the page closes. */ } };
 
     for (const key of Object.keys(KNOWN)) {
-      values[key] = fromText(key, data[key]) ?? fromText(key, stored(key)) ?? KNOWN[key][0];
-      data[key] = toText(values[key]);
+      values[key] = known(key, data[key]) ?? known(key, stored(key)) ?? KNOWN[key][0];
+      data[key] = values[key];
     }
 
     /** Send the unsaved settings, one request at a time, so an old value never replaces a newer one. */
@@ -381,8 +380,8 @@ const FL = (() => {
         if (!KNOWN[key]?.includes(value)) throw new RangeError(`Unknown setting: ${key} = ${value}`);
         if (values[key] === value) return;
         values[key] = value;
-        data[key] = toText(value);
-        store(key, data[key]);
+        data[key] = value;
+        store(key, value);
         if (key === "theme") FL.desktop?.setTheme?.(value);
         listeners.forEach((fn) => fn(key, value));
         unsaved[key] = value;

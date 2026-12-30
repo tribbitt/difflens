@@ -678,7 +678,6 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
             prefs = load_prefs(getattr(request.app.state.store, "home", None))
             attrs = (
                 f' data-theme="{prefs["theme"]}"'
-                f' data-guide="{"on" if prefs["guide"] else "off"}"'
                 f' data-sidebar="{prefs["sidebar"]}"'
             )
             html = html.replace("<html", f"<html{attrs}", 1)
@@ -1035,6 +1034,22 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"run_id": run_id, "cancelled": ok}
+
+    @app.delete("/api/runs/{run_id}", dependencies=[Depends(verify_token)])
+    def api_delete_run(run_id: str) -> dict[str, Any]:
+        from difflens.jobs import _SPAWNED_PROCS, get_job_status
+
+        try:
+            run_status = get_job_status(run_id, store=app.state.store)["status"]
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        # A worker that still stops after a cancel could write its files again.
+        proc = _SPAWNED_PROCS.get(run_id)
+        if run_status in {"queued", "running"} or (proc is not None and proc.poll() is None):
+            raise HTTPException(status_code=409, detail="This run is still running. Cancel it first.")
+        return {"run_id": run_id, "deleted": app.state.store.delete_run(run_id)}
 
     # ------------------------------------------------------------------
     # Prompts, Token Internals, Re-branch, Repro Snippet

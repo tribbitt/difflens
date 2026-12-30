@@ -30,6 +30,8 @@
     return typeof text === "string" && text ? text : `The server answered with HTTP ${status}`;
   }
 
+  const sizes = new WeakMap(); // an answer of the server to its size in bytes
+
   async function api(path, { method = "GET", body, signal } = {}) {
     const headers = {};
     if (token) headers["X-DiffLens-Token"] = token;
@@ -50,6 +52,7 @@
     }
     setSession("ok");
     if (!res.ok) throw new Error(errorText(payload, res.status));
+    if (isJson && payload) sizes.set(payload, Number(res.headers.get("content-length")) || 0);
     return payload;
   }
   prefs.connect(api);
@@ -206,7 +209,6 @@
   const label = (button, text) => { button.title = text; button.setAttribute("aria-label", text); };
   const THEMES = { system: "System", light: "Light", dark: "Dark" };
   const setTheme = (theme) => prefs.set("theme", theme);
-  const toggleGuide = () => prefs.set("guide", !prefs.get("guide"));
 
   // A window that is too narrow for the full sidebar shows the rail, and the full sidebar opens over the page.
   // These are the widths of shell.css.
@@ -248,34 +250,34 @@
     if (turn === slides) parts.forEach((el) => el.classList.remove("is-sliding"));
   }
 
-  function renderSettings() {
-    const [theme, guide] = ["theme", "guide"].map(byId);
-    label(theme, "Switch between light and dark");
-    label(guide, `Guide notes: ${prefs.get("guide") ? "on" : "off"}`);
-    guide.setAttribute("aria-pressed", String(prefs.get("guide")));
-  }
-
   // ---------------------------------------------------------------- sidebar: runs
 
   let runs = [];
   let runsLoaded = false;
   let pollTimer = null;
   const drawnRuns = new Map(); // run_id to its row in the list, `{ key, el }`
-  const runCache = new Map();
-  const MAX_RUN_CACHE = 24;
+  const runCache = new Map(); // run_id to `{ run, bytes }`, the last used at the end
+  const MAX_CACHED_RUNS = 24;
+  const MAX_CACHED_BYTES = 32 * 2 ** 20;
   const runHash = (runId, ...rest) => `#run/${[runId, ...rest].filter(Boolean).map(encodeURIComponent).join("/")}`;
 
   function cacheRun(run) {
     if (!run?.run_id) return;
-    if (LIVE.has(run.status)) { runCache.delete(run.run_id); return; }
+    const bytes = sizes.get(run) ?? runCache.get(run.run_id)?.bytes ?? 0; // the view can change a run that it got from here
     runCache.delete(run.run_id);
-    runCache.set(run.run_id, run);
-    if (runCache.size > MAX_RUN_CACHE) runCache.delete(runCache.keys().next().value);
+    if (LIVE.has(run.status)) return;
+    runCache.set(run.run_id, { run, bytes });
+    let total = [...runCache.values()].reduce((sum, entry) => sum + entry.bytes, 0);
+    for (const [id, entry] of runCache) {
+      if (total <= MAX_CACHED_BYTES && runCache.size <= MAX_CACHED_RUNS) break;
+      runCache.delete(id); // also the new one, if it alone is too large
+      total -= entry.bytes;
+    }
   }
 
   function markSidebarRun(runId) {
     const target = runId ? runHash(runId) : null;
-    for (const el of byId("run-list").children) {
+    for (const el of byId("run-list").querySelectorAll(".run-item")) {
       if (el.getAttribute("href") === target) el.setAttribute("aria-current", "page");
       else el.removeAttribute("aria-current");
     }
@@ -286,12 +288,16 @@
   function holdTabStop(at = null) {
     const rows = [...byId("run-list").querySelectorAll(".run-item")];
     const stop = at || rows.find((el) => el.hasAttribute("aria-current")) || rows[0];
-    for (const el of rows) el.tabIndex = el === stop ? 0 : -1;
+    for (const el of rows) {
+      el.tabIndex = el === stop ? 0 : -1;
+      if (el.nextElementSibling) el.nextElementSibling.tabIndex = el.tabIndex; // its delete button
+    }
   }
 
   function moveInRuns(ev) {
     const rows = [...byId("run-list").querySelectorAll(".run-item")];
     const at = rows.indexOf(document.activeElement);
+    if (at >= 0 && (ev.key === "Delete" || ev.key === "Backspace")) { ev.preventDefault(); rows[at].nextElementSibling?.click(); return; }
     const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: rows.length - 1 }[ev.key];
     if (at < 0 || to === undefined || ev.metaKey || ev.ctrlKey || ev.altKey) return;
     ev.preventDefault();
@@ -337,16 +343,65 @@
   /** Color of the dot of a run. A run is never green just because it finished. The line under the name says the same in words. */
   const runTone = (row, tone) => (LIVE.has(row.status) ? "is-live" : { bad: "is-bad", warn: "is-warn", change: "is-warn", good: "is-good" }[tone] || "muted");
 
-  /** `isRepeated` is true when another run has a Model B of the same name. Only then the line needs the name of A. */
-  function runItem(row, isRepeated, when) {
+  /** `detail` is what tells this run from the ones that look the same, or empty. */
+  function runItem(row, detail, when) {
     const { names, headline, tone } = FL.explain.summarizeRunRow(row);
     const { completed_prompts: done = 0, total_prompts: planned = 0 } = row.progress || {};
     const isLive = LIVE.has(row.status);
-    return h("a", { class: "run-item", href: runHash(row.run_id), title: `${names.a} → ${names.b}\n${headline}\n${row.run_id}, ${when}` },
+    const line = [headline, detail].filter(Boolean).join(" · ");
+    const link = h("a", { class: "run-item", href: runHash(row.run_id), title: `${names.a} → ${names.b}\n${headline}\n${row.run_id}, ${when}` },
       h("i", { class: `run-dot ${runTone(row, tone)}` }),
       h("span", { class: "run-name truncate" }, names.b), h("span", { class: "run-when" }, isLive ? "" : when.replace(/^just | ago$/g, "")),
-      h("span", { class: "run-line truncate" }, isRepeated ? `${headline} · vs ${names.a}` : headline),
+      h("span", { class: "run-line truncate" }, line),
       isLive && h("div", { class: `meter ${done ? "" : "is-waiting"}` }, h("i", { style: { width: `${planned ? (100 * done) / planned : 0}%` } })));
+    return h("div", { class: "run-row" }, link,
+      !isLive && h("button", { type: "button", class: "btn btn-icon run-delete", title: "Delete this run", "aria-label": `Delete the run ${names.a} → ${names.b}`, onclick: () => confirmDelete(row) }, icon("trash")));
+  }
+
+  /** For runs with the same Model B, name Model A. If that is the same, too, give the number of prompts if it differs. */
+  function detailOf(row, allNames) {
+    const { a, b } = FL.explain.summarizeRunRow(row).names;
+    const sameB = runs.filter((_, i) => allNames[i].b === b);
+    if (sameB.length < 2) return "";
+    const count = (r) => r.total_prompts || r.progress?.total_prompts || 0;
+    const twins = runs.filter((_, i) => allNames[i].b === b && allNames[i].a === a);
+    const parts = [];
+    if (twins.length < sameB.length) parts.push(`vs ${a}`);
+    if (count(row) && twins.some((r) => count(r) !== count(row))) parts.push(FL.plural(count(row), "prompt"));
+    return parts.join(" · ");
+  }
+
+  /** A deleted run cannot be made again without its models, so ask first. */
+  function confirmDelete(row) {
+    const { names, headline } = FL.explain.summarizeRunRow(row);
+    const dialog = byId("confirm");
+    const cancel = h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel");
+    fill(dialog,
+      h("div", { class: "confirm-body" }, h("h2", { id: "confirm-title" }, "Delete this run?"),
+        h("p", null, `${names.a} → ${names.b}`, h("br"), h("span", { class: "muted" }, `${headline}, ${timeAgo(row.created_at)}`)),
+        h("p", null, "This removes its answers and measurements from the disk. The models stay.")),
+      h("div", { class: "dialog-foot" }, h("div", { class: "spacer" }), cancel,
+        h("button", { type: "button", class: "btn btn-danger", onclick: () => { dialog.close(); deleteRun(row); } }, "Delete")));
+    dialog.showModal();
+    cancel.focus();
+  }
+
+  async function deleteRun({ run_id: runId }) {
+    try {
+      await api(`/api/runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
+    } catch (err) {
+      notifyError(err);
+      return;
+    }
+    const at = runs.findIndex((row) => row.run_id === runId);
+    runCache.delete(runId);
+    runs = runs.filter((row) => row.run_id !== runId);
+    const next = runs[Math.min(at, runs.length - 1)];
+    if (page === "run" && current?.run_id === runId) location.replace(next ? runHash(next.run_id) : "#new"); // Back must not lead to the deleted run
+    renderRuns();
+    if (next) byId("run-list").querySelector(`[href="${CSS.escape(runHash(next.run_id))}"]`)?.focus();
+    notify("The run is deleted");
+    loadRuns().catch(notifyError);
   }
 
   const runText = (row) => { const { names, headline } = FL.explain.summarizeRunRow(row); return `${names.a} ${names.b} ${headline} ${row.run_id}`.toLowerCase(); };
@@ -359,14 +414,13 @@
     const words = filter.hidden ? [] : filter.value.toLowerCase().split(/\s+/).filter(Boolean);
     const shown = runs.filter((row) => words.every((w) => runText(row).includes(w)));
     shown.sort((a, b) => LIVE.has(b.status) - LIVE.has(a.status)); // the sort is stable, so the newest stay first
-    const names = runs.map((row) => FL.explain.summarizeRunRow(row).names.b);
-    const isRepeated = ({ names: { b } }) => names.indexOf(b) !== names.lastIndexOf(b);
+    const allNames = runs.map((row) => FL.explain.summarizeRunRow(row).names);
     const focused = list.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
     const rows = shown.map((row) => {
       const when = timeAgo(row.created_at);
-      const needsA = isRepeated(FL.explain.summarizeRunRow(row));
-      const key = JSON.stringify([row, needsA, when]);
-      if (drawnRuns.get(row.run_id)?.key !== key) drawnRuns.set(row.run_id, { key, el: runItem(row, needsA, when) });
+      const detail = detailOf(row, allNames);
+      const key = JSON.stringify([row, detail, when]);
+      if (drawnRuns.get(row.run_id)?.key !== key) drawnRuns.set(row.run_id, { key, el: runItem(row, detail, when) });
       return drawnRuns.get(row.run_id).el;
     });
     if (!rows.length && runsLoaded) rows.push(h("p", { class: "run-empty" }, runs.length ? "No matches." : "No runs yet."));
@@ -374,7 +428,7 @@
     while (list.children.length > rows.length) list.lastChild.remove();
     if (drawnRuns.size > runs.length) for (const id of [...drawnRuns.keys()]) if (!runs.some((row) => row.run_id === id)) drawnRuns.delete(id);
     markSidebarRun(page === "run" ? current?.run_id : null);
-    if (focused && document.activeElement === document.body) [...list.children].find((el) => el.getAttribute("href") === focused)?.focus();
+    if (focused && document.activeElement === document.body) [...list.querySelectorAll(".run-item")].find((el) => el.getAttribute("href") === focused)?.focus();
   }
 
   /** Put the state of the open run into its row, without a request. */
@@ -416,7 +470,7 @@
     const turn = ++loadTurn;
     // Highlight the clicked sidebar item immediately so navigation feels instant.
     markSidebarRun(runId);
-    const cached = runCache.get(runId);
+    const cached = runCache.get(runId)?.run;
     const slow = setTimeout(() => { if (turn === loadTurn) workspace.setAttribute("aria-busy", "true"); }, 150);
     let run;
     try {
@@ -658,11 +712,12 @@
     const list = [];
     const add = (group, text, run, note, key) => list.push({ group, text, run, note, key });
     if (page === "run") list.push(...(view?.searchCommands?.() || []));
+    const openRow = page === "run" && !LIVE.has(current.status) && runs.find((row) => row.run_id === current.run_id);
+    if (openRow) list.splice(list.findLastIndex((c) => c.group === "This run") + 1, 0, { group: "This run", text: "Delete this run", run: () => confirmDelete(openRow) });
     add("Go to", "New comparison", () => { location.hash = "#new"; });
     add("Go to", "Compare eval files", () => { location.hash = "#new"; launcher.setMode("results"); });
     add("Go to", "Keyboard shortcuts", openShortcuts, "", "?");
     for (const [theme, name] of Object.entries(THEMES)) if (theme !== prefs.get("theme")) add("Settings", `Use the ${name.toLowerCase()} theme`, () => setTheme(theme));
-    add("Settings", `Turn guide notes ${prefs.get("guide") ? "off" : "on"}`, toggleGuide);
     add("Settings", "Show or hide the sidebar", toggleSidebar, "", isMac ? "⌘\\" : "Ctrl \\");
     add("Settings", "Unload models", () => unload(), "Frees GPU memory (VRAM)");
     for (const row of runs) {
@@ -733,9 +788,9 @@
 
   fill(byId("toggle-sidebar"), icon("sidebar"));
   fill(byId("theme"), icon("theme"));
-  fill(byId("guide"), icon("guide"));
   fill(byId("new-comparison"), icon("plus"), h("span", null, "New comparison"));
   byId("new-comparison").title = "New comparison";
+  label(byId("theme"), "Switch between light and dark");
   label(byId("toggle-sidebar"), `Show or hide the sidebar (${isMac ? "⌘" : "Ctrl+"}\\)`);
   // The native window takes ⌘N. A browser keeps it for itself.
   FL.desktop.onReady(() => byId("new-comparison").append(kbd(isMac ? "⌘N" : "Ctrl N")));
@@ -747,13 +802,10 @@
     bar.addEventListener("mousedown", (ev) => { if (isControl(ev)) ev.stopPropagation(); });
     bar.addEventListener("dblclick", (ev) => { if (!isControl(ev)) FL.desktop.zoomWindow().catch(() => {}); }); // the window keeps its size
   }
-  renderSettings();
   renderHost();
-  prefs.subscribe(renderSettings);
 
   byId("toggle-sidebar").addEventListener("click", toggleSidebar);
   byId("theme").addEventListener("click", prefs.flipTheme);
-  byId("guide").addEventListener("click", toggleGuide);
   for (const query of [narrow, narrowForXray]) query.addEventListener("change", closeDrawer);
   document.addEventListener("pointerdown", (ev) => { if (!sidebar.contains(ev.target) && !ev.target.closest("[popover], dialog")) closeDrawer(); });
   // At the window, before the page: Escape closes the sidebar, and not the X-ray under it.
