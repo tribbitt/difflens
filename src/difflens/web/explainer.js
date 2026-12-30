@@ -596,11 +596,20 @@ FL.explain = (() => {
     return null;
   }
 
-  /** A progress message from the engine in plain words. Unknown text comes back as it is, and steps the stage says already come back empty. */
-  function progressMessage(text) {
+  /**
+   * A progress message from the engine in plain words. Unknown text comes back as it is, and steps that the stage or
+   * the count already say come back empty. `run` names a prompt by its first words and not by its ID.
+   */
+  function progressMessage(text, run = null) {
     const raw = String(text ?? "").trim();
+    const title = (id) => {
+      const p = (run?.prompts || []).find((q) => q.prompt_id === id);
+      return p ? `"${promptTitle(p, 40)}"` : "a prompt";
+    };
     const rules = [
-      [/^(Completed|Could not run) prompt (?:\d+\/\d+ )?\(?([^()]+?)\)?$/, (m) => `${m[1] === "Completed" ? "Finished" : "Could not run"} ${m[2]}`],
+      [/^Completed prompt /, () => ""], // the count above says it
+      [/^Could not run prompt (?:\d+\/\d+ )?\(?([^()]+?)\)?$/, (m) => `Could not run ${title(m[1])}`],
+      [/check regressions? across|->/, () => ""], // the engine's verdict at the end. The headline says it once the run is done.
       [/^Precomputing X-ray internals for top (\d+) diverged token\(s\)/, (m) => `Saving layers for ${plural(Number(m[1]), "token")}`],
       [/^Capturing X-ray internals \(Model ([AB])\) for (\d+) token\(s\)/, (m) => `Saving Model ${m[1]}'s layers for ${plural(Number(m[2]), "token")}`],
       [/^Sequential pass 1\/3/, () => "Model A writes its answers, step 1 of 3"],

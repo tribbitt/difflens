@@ -282,7 +282,8 @@ FL.RunView = class RunView {
       ["Model A", run.model_a.raw], run.model_a.base_model && ["Base of A", run.model_a.base_model],
       ["Model B", run.model_b.raw], run.model_b.base_model && ["Base of B", run.model_b.base_model],
       ["Prompt set", RunView.suiteName(run.coverage?.suite_source)],
-      isGpu && ["Ran on", [plan?.host || run.model_a.host || "this computer", meta.device || plan?.device, String(meta.dtype || plan?.dtype || "").replace("torch.", ""), RunView.STRATEGIES[meta.strategy || plan?.strategy] || meta.strategy || plan?.strategy].filter(Boolean).join(", ")],
+      // The same name for this machine as in the sidebar.
+      isGpu && ["Ran on", [plan?.host || run.model_a.host || ((meta.device || plan?.device) === "mps" ? "This Mac" : "This computer"), meta.device || plan?.device, String(meta.dtype || plan?.dtype || "").replace("torch.", ""), RunView.STRATEGIES[meta.strategy || plan?.strategy] || meta.strategy || plan?.strategy].filter(Boolean).join(", ")],
       isGpu && ["Sampling", sampling.mode === "sampled"
         ? `${sampling.k} tries, temperature ${sampling.temperature}, top_p ${sampling.top_p}, seed ${sampling.seed}, at most ${sampling.max_new_tokens} tokens`
         : `greedy, at most ${sampling.max_new_tokens} tokens`],
@@ -292,7 +293,9 @@ FL.RunView = class RunView {
       run.error?.remedies?.length > 0 && ["Fixes for the CLI", run.error.remedies.map((r) => `${r.flag}: ${r.note}`).join("\n")],
       // The engine's note repeats the prompt set and the counts. Its one fixed sentence about what is not tested, in plain words.
       /not covered/.test(run.coverage?.untested_note || "") && ["Not tested", "Long conversations, many turns, and prompts outside this set"],
-      ["Run", `${run.run_id}, ${new Date(run.created_at).toLocaleString()}`],
+      // A finished run is saved with the time it finished. Any other run keeps the time it was created.
+      ["Run", run.run_id],
+      [run.status === "completed" ? "Finished" : "Created", new Date(run.created_at).toLocaleString()],
     ].filter(Boolean);
     return h("dl", { class: "facts" }, rows.map(([name, value]) => [h("dt", null, name), h("dd", null, value || "–")]));
   }
@@ -320,11 +323,11 @@ FL.RunView = class RunView {
     const p = this.run.progress || {};
     const [total, done] = [p.total_prompts || 0, p.completed_prompts || 0];
     const isKnown = total > 0 && done > 0;
-    const stages = { queued: "Waiting to start", preflight: "Checking the setup", loading: "Loading the models", running: "Comparing", internals: "Reading the layers" };
+    const stages = { queued: "Waiting to start", preflight: "Checking the setup", loading: "Loading the models", running: "Comparing", internals: "Reading the layers", completed: "Finishing" };
     const stage = stages[p.stage] || "Working";
     // The headline above already says how many prompts are done, or that the run waits.
     els.stage.textContent = stage === this.headline ? "" : stage;
-    const message = FL.explain.progressMessage(p.message);
+    const message = p.stage === "completed" ? "" : FL.explain.progressMessage(p.message, this.run);
     els.message.textContent = message === stage ? "" : message;
     els.eta.textContent = p.eta_sec > 0 ? `about ${duration(p.eta_sec)} left` : "";
     els.memory.textContent = FL.isNum(p.vram_used_gb) ? `${num(p.vram_used_gb, 1)}${p.vram_total_gb ? ` of ${num(p.vram_total_gb, 1)}` : ""} GB` : "";
