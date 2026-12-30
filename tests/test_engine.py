@@ -1828,3 +1828,72 @@ def test_chunked_token_diffs_rounding_and_binary_search_segment_mapping(
     assert [t.segment for t in tds_fast] == [t.segment for t in tds_ref]
     for a, b in zip(segs_fast, segs_ref):
         assert (a.token_start, a.token_end, a.mean_kl, a.max_kl) == (b.token_start, b.token_end, b.mean_kl, b.max_kl)
+
+
+def test_segment_mapping_fuzz_exact_for_byte_level_and_byte_fallback_tokenizers() -> None:
+    """Segment mapping matches exact prefix decoding across both ByteLevel (fast path) and ByteFallback (exact path)."""
+    import copy
+    import random
+    from tokenizers import Tokenizer as HFTokenizer, decoders, models, pre_tokenizers
+    from difflens.checks import segment_completion
+    from difflens.engine.diff_engine import (
+        _is_monotonic_byte_level_tokenizer,
+        _map_tokens_to_segments,
+        _map_tokens_to_segments_exact,
+    )
+    from difflens.schemas import TokenDiff
+
+    def _run_fuzz(tok: PreTrainedTokenizerFast, id_gens: list[list[int]], n_cases: int, expect_fast: bool) -> None:
+        assert _is_monotonic_byte_level_tokenizer(tok) is expect_fast
+        rng = random.Random(13)
+        for _ in range(n_cases):
+            ids: list[int] = []
+            for _ in range(rng.randint(1, 24)):
+                ids.extend(rng.choice(id_gens))
+            segs = segment_completion(tok.decode(ids, skip_special_tokens=True))
+            tds = [
+                TokenDiff(
+                    pos=i, token_id=tid, token_text="", kl=round(rng.random(), 6),
+                    prob_a=0.5, prob_b=0.5, top1_id_a=0, top1_text_a="", top1_prob_a=0.5,
+                    top1_id_b=0, top1_text_b="", top1_prob_b=0.5,
+                )
+                for i, tid in enumerate(ids)
+            ]
+            t_got, s_got = copy.deepcopy(tds), copy.deepcopy(segs)
+            t_ref, s_ref = copy.deepcopy(tds), copy.deepcopy(segs)
+            _map_tokens_to_segments(ids, t_got, s_got, tok)
+            _map_tokens_to_segments_exact(ids, t_ref, s_ref, tok)
+            assert [x.segment for x in t_got] == [x.segment for x in t_ref]
+            assert [(s.kind, s.token_start, s.token_end, s.mean_kl, s.max_kl) for s in s_got] == [
+                (s.kind, s.token_start, s.token_end, s.mean_kl, s.max_kl) for s in s_ref
+            ]
+
+    # 1. Pure ByteLevel BPE tokenizer (fast binary-search path, clean_up_tokenization_spaces=False)
+    bl_alphabet = pre_tokenizers.ByteLevel.alphabet()
+    bl_vocab = {ch: i for i, ch in enumerate(bl_alphabet)}
+    for w in ("hello", "world", "<think>", "</think>", "<tool_call>", "</tool_call>", "</s>"):
+        if w not in bl_vocab:
+            bl_vocab[w] = len(bl_vocab)
+    bl_tk = HFTokenizer(models.BPE(vocab=bl_vocab, merges=[]))
+    bl_tk.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    bl_tk.decoder = decoders.ByteLevel()
+    bl_tok = PreTrainedTokenizerFast(tokenizer_object=bl_tk, eos_token="</s>", clean_up_tokenization_spaces=False)
+    bl_chunks = [
+        [bl_vocab[w]] for w in ("hello", "world", "<think>", "</think>", "<tool_call>", "</tool_call>", "</s>")
+    ] + [bl_tok.encode(ch, add_special_tokens=False) for ch in ("日", "😀", "é", "語", " ")]
+    _run_fuzz(bl_tok, bl_chunks, n_cases=400, expect_fast=True)
+
+    # 2. Llama/Mistral-style ByteFallback tokenizer (must use exact fallback; prefixes shrink on UTF-8 collapse)
+    bf_vocab = {f"<0x{i:02X}>": i for i in range(256)}
+    bf_words = ["▁hello", "▁world", "<think>", "</think>", "<tool_call>", "</tool_call>", "▁x", "\n", "</s>"]
+    for w in bf_words:
+        bf_vocab[w] = len(bf_vocab)
+    bf_tk = HFTokenizer(models.BPE(vocab=bf_vocab, merges=[], byte_fallback=True, unk_token=None))
+    bf_tk.decoder = decoders.Sequence(
+        [decoders.Replace("▁", " "), decoders.ByteFallback(), decoders.Fuse(), decoders.Strip(" ", 1, 0)]
+    )
+    bf_tok = PreTrainedTokenizerFast(tokenizer_object=bf_tk, eos_token="</s>", clean_up_tokenization_spaces=False)
+    bf_chunks = [[bf_vocab[w]] for w in bf_words] + [
+        [bf_vocab[f"<0x{b:02X}>"] for b in ch.encode("utf-8")] for ch in ("日", "😀", "é", "語", "ẞ")
+    ] + [[bf_vocab[f"<0x{b:02X}>"] for b in "😀".encode("utf-8")[:2]]]
+    _run_fuzz(bf_tok, bf_chunks, n_cases=400, expect_fast=False)

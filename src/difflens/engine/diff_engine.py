@@ -607,6 +607,58 @@ def _downsample_sparkline(values: list[float], max_bins: int = 24) -> list[float
     return out
 
 
+def _is_monotonic_byte_level_tokenizer(tokenizer: PreTrainedTokenizerBase) -> bool:
+    """Return True only for fast pure ByteLevel BPE tokenizers without space-cleanup shrinking."""
+    if getattr(tokenizer, "clean_up_tokenization_spaces", True) is not False:
+        return False
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    decoder = getattr(backend, "decoder", None) if backend is not None else None
+    return type(decoder).__name__ == "ByteLevel"
+
+
+def _map_tokens_to_segments_exact(
+    lockstep_ids: list[int],
+    lockstep_tokens: list[TokenDiff],
+    segments: list[SegmentSpan],
+    tokenizer: PreTrainedTokenizerBase,
+) -> None:
+    """Exact prefix-by-prefix segment mapping for non-monotonic decoders (e.g. Llama ByteFallback)."""
+    if not lockstep_tokens or not segments:
+        return
+    n = min(len(lockstep_ids), len(lockstep_tokens))
+    prev_len = 0
+    token_midpoints: list[int] = []
+    for pos in range(n):
+        cur_text = str(tokenizer.decode(lockstep_ids[: pos + 1], skip_special_tokens=True))
+        cur_len = len(cur_text)
+        mid = prev_len + max(0, (cur_len - prev_len) // 2)
+        token_midpoints.append(mid)
+        prev_len = cur_len
+
+    for pos in range(n):
+        mid = token_midpoints[pos]
+        assigned: Literal["think", "answer", "tool"] = segments[-1].kind
+        for sp in segments:
+            if sp.start_char <= mid < sp.end_char:
+                assigned = sp.kind
+                break
+        lockstep_tokens[pos].segment = assigned
+
+    for sp in segments:
+        indices = [
+            pos
+            for pos, mid in enumerate(token_midpoints)
+            if sp.start_char <= mid < sp.end_char
+        ]
+        if indices:
+            sp.token_start = indices[0]
+            sp.token_end = indices[-1] + 1
+            kls = [lockstep_tokens[i].kl for i in indices]
+            sp.mean_kl = round(sum(kls) / len(kls), 6)
+            sp.max_kl = round(max(kls), 6)
+            sp.kl_sparkline = _downsample_sparkline(kls, max_bins=24)
+
+
 def _map_tokens_to_segments(
     lockstep_ids: list[int],
     lockstep_tokens: list[TokenDiff],
@@ -615,6 +667,10 @@ def _map_tokens_to_segments(
 ) -> None:
     """Assign segment kinds to each TokenDiff and populate segment KL stats & sparklines."""
     if not lockstep_tokens or not segments:
+        return
+
+    if not _is_monotonic_byte_level_tokenizer(tokenizer):
+        _map_tokens_to_segments_exact(lockstep_ids, lockstep_tokens, segments, tokenizer)
         return
 
     n = min(len(lockstep_ids), len(lockstep_tokens))
@@ -639,7 +695,6 @@ def _map_tokens_to_segments(
         """Find the first token index `pos` with `_midpoint(pos) >= char_boundary` in O(log T) decodes."""
         if char_boundary <= 0:
             return 0
-        # Binary search for the first prefix length reaching char_boundary
         lo, hi = 0, n
         while lo < hi:
             mid = (lo + hi) // 2
@@ -647,19 +702,16 @@ def _map_tokens_to_segments(
                 lo = mid + 1
             else:
                 hi = mid
-        # Refine in a small window around `lo` to handle multi-byte UTF-8 replacement collapses
         win_start = max(0, lo - 4)
         win_end = min(n, lo + 5)
         for pos in range(win_start, win_end):
             if _midpoint(pos) >= char_boundary:
                 return pos
-        # If midpoint was still below char_boundary (e.g. long multi-char token), scan forward until crossed
         pos = win_end
         while pos < n and _midpoint(pos) < char_boundary:
             pos += 1
         return pos
 
-    # Default all tokens to the last segment's kind (matching original fallback), then paint each segment span
     default_kind = segments[-1].kind
     for pos in range(n):
         lockstep_tokens[pos].segment = default_kind
