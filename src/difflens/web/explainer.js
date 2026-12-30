@@ -32,6 +32,7 @@ FL.explain = (() => {
   const count = (list, test) => list.reduce((n, item) => n + (test(item) ? 1 : 0), 0);
   const every = (n) => (n === 1 ? "the only prompt" : n === 2 ? "both prompts" : `all ${n} prompts`);
   const share = (k, total) => (k === total ? every(total) : `${k} of ${total} prompts`);
+  const answersDiffer = (k, total) => (total === 1 ? "The answers differ" : k < total ? `${k} of ${total} answers ${k === 1 ? "differs" : "differ"}` : total === 2 ? "Both answers differ" : `All ${total} answers differ`);
   const clean = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
   const upper = (text) => text.charAt(0).toUpperCase() + text.slice(1);
   const joined = (list) => (list.length < 2 ? list.join("") : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`);
@@ -239,22 +240,20 @@ FL.explain = (() => {
 
   /** One token as parts. `side` is the model that wrote the text (`lockstep_source`). */
   function tokenParts(tok, nameA, nameB, side) {
-    const at = `At token ${tok.pos + 1}, `;
     const [a, b] = [{ token: tok.top1_text_a }, { token: tok.top1_text_b }];
-    const [pa, pb] = [percent(tok.top1_prob_a), percent(tok.top1_prob_b)];
     const kind = change(tok);
-    if (kind === "unknown") return { kind, parts: [`${at}a model gave invalid numbers (NaN or Inf), so its odds are not real.`] };
-    if (kind === "same") return { kind, parts: [`${at}both models expected `, a, ` (${pa} and ${pb}).`] };
+    if (kind === "unknown") return { kind, parts: ["Invalid numbers (NaN or Inf) at this token."] };
+    if (kind === "same") return { kind, parts: ["Both expected ", a, "."] };
     if (kind === "same_choice") {
       const unsure = tok.top1_prob_a < tok.top1_prob_b ? nameA : nameB;
-      return { kind, parts: [`${at}both models expected `, a, `, but ${unsure} was less sure (${nameA} ${pa}, ${nameB} ${pb}).`] };
+      return { kind, parts: ["Both expected ", a, `. ${unsure} was less sure.`] };
     }
     // "chose" is only true for the model that wrote the text, and only if it took its top choice.
-    const act = (own, id, part, p) => {
-      if (side !== own || tok.token_id !== id) return ["expected ", part, ` (${p})`];
-      return STOP_TOKEN.test(part.token) ? [`chose to stop (${p})`] : ["chose ", part, ` (${p})`];
+    const act = (own, id, part) => {
+      if (side !== own || tok.token_id !== id) return ["expected ", part];
+      return STOP_TOKEN.test(part.token) ? ["chose to stop"] : ["chose ", part];
     };
-    return { kind, parts: [`${at}${nameA} `, ...act("a", tok.top1_id_a, a, pa), `, but ${nameB} `, ...act("b", tok.top1_id_b, b, pb), "."] };
+    return { kind, parts: [`${nameA} `, ...act("a", tok.top1_id_a, a), `. ${nameB} `, ...act("b", tok.top1_id_b, b), "."] };
   }
 
   /** One token in words, as `{ kind, text, parts }`. `kind` is the result of `change`. */
@@ -286,9 +285,8 @@ FL.explain = (() => {
     const measured = tokens.filter((t) => tokenKl(t) !== null);
     const [total, lost] = [measured.length, tokens.length - measured.length];
     const same = count(measured, (t) => !t.is_rank1_flip);
-    if (!total) return { same, total, lost, text: "The numbers for this answer are invalid, so no token could be compared." };
-    const tail = lost ? ` ${plural(lost, "more token")} could not be compared.` : "";
-    return { same, total, lost, text: `The models agreed on the next token ${same} of ${total} times.${tail}` };
+    if (!total) return { same, total, lost, text: "Not measured" };
+    return { same, total, lost, text: `${same} of ${total}${lost ? ` · ${lost} not measured` : ""}` };
   }
 
   /** What both models read while they were scored. Needed when the chat formats differ. */
@@ -342,15 +340,15 @@ FL.explain = (() => {
   // ---------------------------------------------------------------- prompts
 
   const STATUS = {
-    unreliable: { label: "Invalid numbers", tone: "bad" },
-    broke: { label: "Broke", tone: "bad" },
-    fixed: { label: "Fixed", tone: "good" },
-    both_failed: { label: "Both failed", tone: "warn" },
-    changed: { label: "Changed", tone: "change" },
-    same: { label: "Same", tone: "neutral" },
+    unreliable: { label: "Invalid numbers", tone: "bad", hint: "A model gave NaN or Inf" },
+    broke: { label: "Regressed", tone: "bad", hint: "Passed in A, failed in B" },
+    fixed: { label: "Fixed", tone: "good", hint: "Failed in A, passed in B" },
+    both_failed: { label: "Both failed", tone: "warn", hint: "Failed in A and in B" },
+    changed: { label: "Changed", tone: "change", hint: "The answers differ" },
+    same: { label: "Same", tone: "neutral", hint: "The answers are the same" },
   };
 
-  /** Outcome of one prompt. `_prompt_outcome` in storage.py uses the same rules for the run list. */
+  /** Outcome of one prompt. The key "broke" is also in saved runs and shows as "Regressed". `_prompt_outcome` in storage.py uses the same rules for the run list. */
   function promptStatus(p) {
     const key = p.has_non_finite_logits ? "unreliable"
       : { "pass->fail": "broke", "fail->pass": "fixed", "fail->fail": "both_failed" }[p.check_delta]
@@ -364,7 +362,7 @@ FL.explain = (() => {
   /** One sentence on where inside the models a token was decided. Null if insights.js is not loaded. */
   function insideText(internals, run) {
     const inside = internals && FL.insights?.summarizeInternals(internals, run);
-    if (!inside) return null;
+    if (!inside || ["not_aligned", "not_available"].includes(inside.kind)) return null;
     return ["located", "unclear"].includes(inside.kind) ? inside.where : inside.how;
   }
 
@@ -373,43 +371,35 @@ FL.explain = (() => {
     const n = names(run);
     const status = promptStatus(p);
     const rows = checkRows(p);
-    const [endA, endB] = [ending(p, "a"), ending(p, "b")];
     const sampled = p.k_samples > 1 && isNum(p.pass_count_a) && isNum(p.pass_count_b);
-    const rates = sampled ? ` (${n.a} passed ${p.pass_count_a} of ${p.k_samples} tries, ${n.b} ${p.pass_count_b})` : "";
+    const rates = `${n.b} passed ${p.pass_count_b} of ${p.k_samples} tries. ${n.a} passed ${p.pass_count_a}.`;
     const failedOnly = (side, other) => rows.find((r) => r[side] === false && r[other] !== false) || rows.find((r) => r[side] === false);
-    const loopNote = status.key === "broke" && endB.kind === "loop" && endA.kind !== "loop" ? ` It ${endB.text}.` : "";
-    const endsDiffer = endA.kind !== endB.kind && endA.kind !== "unknown" && endB.kind !== "unknown";
     let text;
     if (status.key === "unreliable") {
       const who = { a: n.a, b: n.b, both: "Both models" }[p.non_finite_side] || "A model";
-      text = `${who} gave invalid numbers (NaN or Inf) here, so do not trust the scores for this prompt.`;
+      text = `${who} gave invalid numbers (NaN or Inf). Do not trust these scores.`;
+    } else if (sampled && status.key !== "same" && status.key !== "changed") {
+      text = rates;
     } else if (status.key === "broke") {
-      const why = failedOnly("b", "a");
-      text = `${n.a} passed this prompt, but ${n.b} ${sampled || !why ? "failed it" : why.failed}${rates}.${loopNote}`;
+      text = `${n.b} ${failedOnly("b", "a")?.failed ?? "failed"}. ${n.a} passed.`;
     } else if (status.key === "fixed") {
-      const why = failedOnly("a", "b");
-      text = `${n.b} passed this prompt, but ${n.a} ${sampled || !why ? "failed it" : why.failed}${rates}.`;
+      text = `${n.a} ${failedOnly("a", "b")?.failed ?? "failed"}. ${n.b} passed.`;
     } else if (status.key === "both_failed") {
       const shared = rows.find((r) => r.a === false && r.b === false);
       const lost = lostCheck(p, rows);
-      text = lost ? `Both models failed this prompt, but ${n.b} also lost a check that ${n.a} passed: it ${lost.failed}.`
-        : `${upper(!sampled && shared ? shared.bothFailed : "both models failed")}${rates}, so this prompt does not show which is better.`;
+      text = lost ? `Both failed. Only ${n.b} ${lost.failed}.` : `${upper(shared ? shared.bothFailed : "both models failed")}.`;
     } else if (status.key === "same") {
-      text = `Both models wrote the same answer${p.lockstep_source !== "none" ? ` (${plural(p.token_count_b, "token")})` : ""}.`;
+      text = "Both wrote the same answer.";
     } else {
-      const passed = p.check_delta === "pass->pass" ? "Both passed, but" : "The answers differ:";
-      text = endsDiffer ? `${passed} ${n.a} ${endA.text}, and ${n.b} ${endB.text}.`
-        : p.check_delta === "pass->pass" ? "Both passed the checks, but with different answers."
-          : overlap(p) >= SMALL_EDIT ? "The answers differ by only a few words."
-            : "The models wrote different answers. This prompt has no checks to say which is better.";
+      text = overlap(p) >= SMALL_EDIT ? "Only a few words differ."
+        : p.check_delta === "pass->pass" ? "Both passed, with different answers." : "Different answers. No check says which is better.";
     }
 
     const details = [];
     const top = rankedTokens(p, run)[0] || null;
     if (status.key !== "unreliable") {
-      if (endsDiffer && status.key !== "changed" && !loopNote) details.push(`${n.a} ${endA.text}, and ${n.b} ${endB.text}.`);
       if (top?.isFlip) {
-        details.push(`Biggest disagreement: ${summarizeTokenFlip(top.token, n.a, n.b, { side: top.side }).text.replace(/^At/, "at")}`);
+        details.push(`Biggest disagreement: ${summarizeTokenFlip(top.token, n.a, n.b, { side: top.side }).text}`);
         const inside = insideText(p.internals?.[top.ref], run);
         if (inside) details.push(inside);
       } else if (top) {
@@ -460,18 +450,18 @@ FL.explain = (() => {
     return { code: finding.code, scope, title: entry ? upper(entry[1](who, report)) : finding.message, meaning: entry ? entry[2] : finding.fix_hint || "", raw: finding.message, fix: finding.fix_hint || "" };
   }
 
-  const SCOPES = [["blocks", "Fix before you run"], ["comparison", "Can change your results"], ["training", "For your training"], ["speed", "How it will run"]];
+  const SCOPES = [["blocks", "Fix first"], ["comparison", "Can change answers"], ["training", "For your training"], ["speed", "Loading"]];
 
   /** The setup check in one headline, with its findings in groups. Empty groups are left out. */
   function summarizePreflight(report) {
-    if (!report) return { tone: "neutral", headline: "Choose two models. DiffLens checks the files, the chat format, and memory. Nothing loads yet.", groups: [], counts: { blocks: 0, comparison: 0, training: 0, speed: 0 } };
+    if (!report) return { tone: "neutral", headline: "Choose two models.", groups: [], counts: { blocks: 0, comparison: 0, training: 0, speed: 0 } };
     const memory = report.vram_error && { code: report.vram_error.error_code, severity: "fatal", side: "both", message: report.vram_error.message };
     const findings = [...(report.findings || []), memory].filter(Boolean).map((f) => explainFinding(f, report));
     const groups = SCOPES.map(([scope, title]) => ({ scope, title, findings: findings.filter((f) => f.scope === scope) }));
     const counts = Object.fromEntries(groups.map((g) => [g.scope, g.findings.length]));
     const [tone, headline] = counts.blocks ? ["bad", `${plural(counts.blocks, "thing")} to fix first`]
-      : report.ok === false ? ["bad", "The setup check failed"]
-        : counts.comparison ? ["warn", `Ready, with ${plural(counts.comparison, "thing")} to know`]
+      : report.ok === false ? ["bad", "The check failed"]
+        : counts.comparison ? ["warn", `Ready · ${plural(counts.comparison, "note")}`]
           : ["neutral", "Ready"];
     return { tone, headline, groups: groups.filter((g) => g.findings.length), counts };
   }
@@ -493,12 +483,12 @@ FL.explain = (() => {
   /** Headline of a run that did not complete, for the run view and the run list. */
   function unfinishedHeadline(status, done, planned, broke) {
     const total = Math.max(planned || 0, done);
-    const soFar = broke ? ` ${broke} broke so far.` : "";
-    if (status === "failed") return "The run failed";
-    if (status === "cancelled") return `Cancelled after ${done} of ${plural(total, "prompt")}.${soFar}`;
-    if (status === "completed") return "This run has no prompt results";
-    if (done) return `${done} of ${plural(total, "prompt")} done.${soFar}`;
-    return status === "queued" ? "Waiting to start" : "Waiting for the first prompt";
+    const soFar = `${done} of ${total} done${broke ? ` · ${broke} regressed` : ""}`;
+    if (status === "failed") return "Run failed";
+    if (status === "cancelled") return `Cancelled · ${soFar}`;
+    if (status === "completed") return "No results";
+    if (done) return soFar;
+    return status === "queued" ? "Waiting to start" : "Starting";
   }
 
   /**
@@ -521,7 +511,7 @@ FL.explain = (() => {
       return done("unfinished", failed ? "bad" : "neutral", (failed && run.error?.message) || headline, []);
     }
 
-    // An invalid prompt can also have a broken check, so count those from the checks and not from the status.
+    // An invalid prompt can also have a regression, so count those from the checks and not from the status.
     const broke = prompts.filter((p) => p.check_delta === "pass->fail");
     const checked = prompts.filter((p) => p.check_delta && p.check_delta !== "none");
     const passedA = count(checked, (p) => p.check_delta.startsWith("pass"));
@@ -532,65 +522,65 @@ FL.explain = (() => {
     let tone;
     let headline;
     if (counts.unreliable) {
-      [level, tone, headline] = ["unreliable", "bad", `The scores for ${share(counts.unreliable, total)} are invalid (NaN or Inf)`];
+      [level, tone, headline] = ["unreliable", "bad", `Invalid numbers on ${share(counts.unreliable, total)}`];
     } else if (broke.length) {
-      [level, tone, headline] = ["regression", "bad", `${n.b} broke ${broke.length === passedA ? every(passedA) : `${broke.length} of the ${passedA} prompts`} that ${n.a} passed`];
+      [level, tone, headline] = ["regression", "bad", `${n.b} failed ${broke.length === passedA ? every(passedA) : `${broke.length} of the ${passedA} prompts`} that ${n.a} passed`];
     } else if (checked.length && counts.both_failed === checked.length) {
-      [level, tone, headline] = ["all_failing", "warn", `Both models failed ${checked.length === total ? every(total) : checked.length === 1 ? "the only checked prompt" : `all ${checked.length} checked prompts`}, so this run cannot say which is better`];
+      [level, tone, headline] = ["all_failing", "warn", `Both models failed ${checked.length === total ? every(total) : checked.length === 1 ? "the only checked prompt" : `all ${checked.length} checked prompts`}`];
     } else if (counts.fixed) {
-      [level, tone, headline] = ["behavior_changed", "good", `${n.b} fixed ${plural(counts.fixed, "prompt")} and broke none`];
+      [level, tone, headline] = ["behavior_changed", "good", `${n.b} fixed ${plural(counts.fixed, "prompt")}, with no regressions`];
     } else if (different.some((p) => overlap(p) < SMALL_EDIT)) {
-      [level, tone, headline] = ["behavior_changed", "change", `${n.b} answered ${share(different.length, total)} differently`];
+      [level, tone, headline] = ["behavior_changed", "change", answersDiffer(different.length, total)];
     } else if (different.length) {
-      [level, tone, headline] = ["minor_shift", "neutral", `${n.b} changed only a few words, on ${share(different.length, total)}`];
+      [level, tone, headline] = ["minor_shift", "neutral", `Only a few words differ, on ${share(different.length, total)}`];
     } else if (!quiet) {
-      [level, tone, headline] = ["minor_shift", "neutral", `${n.b} gave the same answers, with small shifts in confidence`];
+      [level, tone, headline] = ["minor_shift", "neutral", "Same answers, odds shifted"];
     } else {
-      [level, tone, headline] = ["identical", "neutral", `${n.b} gave the same answers as ${n.a} on ${share(total, total)}`];
+      [level, tone, headline] = ["identical", "neutral", `Same answers on ${every(total)}`];
     }
 
     const list = [];
     if (counts.unreliable) {
-      list.push(takeaway("unreliable", `${summarizePrompt(by.unreliable[0], run).text} Look for a broken merge or a number format that overflows.`, by.unreliable[0]));
-      if (broke.length) list.push(takeaway("broke", `${n.b} also failed ${broke.length} of the ${plural(passedA, "prompt")} that ${n.a} passed.`, broke[0]));
+      list.push(takeaway("unreliable", `${summarizePrompt(by.unreliable[0], run).text} Check for a faulty merge or a number overflow.`, by.unreliable[0]));
+      if (broke.length) list.push(takeaway("broke", `${n.b} also failed ${share(broke.length, passedA)} that ${n.a} passed.`, broke[0]));
     } else {
-      for (const p of broke.slice(0, 2)) list.push(takeaway("broke", `On "${promptTitle(p, 44)}": ${summarizePrompt(p, run).text}`, p));
+      for (const p of broke.slice(0, 2)) list.push(takeaway("broke", `"${promptTitle(p, 44)}": ${summarizePrompt(p, run).text}`, p));
     }
     if (!checked.length) {
-      list.push(takeaway("checks", "No checks ran, so this run shows what changed but not which model is better."));
+      list.push(takeaway("checks", "No checks ran, so this run cannot show which model is better."));
     } else if (!broke.length) {
       const failing = by.both_failed[0];
       const reason = failing && checkRows(failing).find((r) => r.a === false && r.b === false);
-      const none = counts.fixed ? "" : "No prompt went from pass to fail. ";
+      const none = counts.fixed ? "" : "No regressions. ";
       list.push(takeaway("checks", failing
-        ? `${none}Both models failed ${counts.both_failed} of ${plural(checked.length, "checked prompt")}${reason ? `: on "${promptTitle(failing, 44)}", ${reason.bothFailed}` : ""}.`
-        : passedA ? `${n.b} passed every prompt that ${n.a} passed.` : `${n.a} passed none of the checked prompts.`, failing));
+        ? `${none}Both failed ${counts.both_failed} of ${plural(checked.length, "checked prompt")}.${reason ? ` "${promptTitle(failing, 44)}": ${reason.bothFailed}.` : ""}`
+        : passedA ? `${none}${n.b} passed every prompt that ${n.a} passed.` : `${n.a} passed none of the checked prompts.`, failing));
       const lost = prompts.find((p) => lostCheck(p));
-      if (lost) list.push(takeaway("lost_check", `On "${promptTitle(lost, 44)}", ${n.b} lost a check that ${n.a} passed: it ${lostCheck(lost).failed}.`, lost));
+      if (lost) list.push(takeaway("lost_check", `"${promptTitle(lost, 44)}": only ${n.b} ${lostCheck(lost).failed}.`, lost));
     }
     const others = prompts.filter((p) => !broke.includes(p)).map((p) => ({ p, a: ending(p, "a"), b: ending(p, "b") }));
     const ends = others.find((o) => o.b.kind === "loop" && o.a.kind !== "loop") || others.find((o) => [o.a.kind, o.b.kind].sort().join() === "cut,stopped");
-    if (ends) list.push(takeaway("ending", `On "${promptTitle(ends.p, 44)}", ${n.a} ${ends.a.text}, and ${n.b} ${ends.b.text}.`, ends.p));
+    if (ends) list.push(takeaway("ending", `"${promptTitle(ends.p, 44)}": ${n.a} ${ends.a.text}, and ${n.b} ${ends.b.text}.`, ends.p));
     const setup = setupDifferences(run);
-    if (setup.length) list.push(takeaway("setup", `The models also differ in ${joined(setup)}. That alone can change the answers, so do not credit every change to training.`));
+    if (setup.length) list.push(takeaway("setup", `The models also differ in ${joined(setup)}. That alone can change answers.`));
     if (level === "identical" && run.model_b?.is_lora && run.preflight?.model_b?.lora_b_max_abs > 0) {
-      list.push(takeaway("adapter", "The adapter's weights are not zero, but its effect on these prompts is too small to measure. If you expected a change, check the training."));
+      list.push(takeaway("adapter", "The adapter is not empty, but its effect on these prompts is too small to measure."));
     }
     const cut = count(prompts, (p) => ending(p, "a").kind === "cut" && ending(p, "b").kind === "cut");
     if (cut) {
       const limit = run.mode === "results_diff" || !run.sampling?.max_new_tokens ? "their token limit" : `the ${run.sampling.max_new_tokens}-token limit`;
-      list.push(takeaway("cut", `Both models were cut off at ${limit} on ${share(cut, total)}, so any later difference is not shown.`));
+      list.push(takeaway("cut", `Both hit ${limit} on ${share(cut, total)}. Later differences are not shown.`));
     }
-    if (total < FEW_PROMPTS) list.push(takeaway("coverage", `This is based on ${plural(total, "prompt")}. Run a larger prompt set before you decide.`));
-    if (list.length < 2) list.push(takeaway("coverage", "Long conversations and topics outside this prompt set were not tested."));
+    if (total < FEW_PROMPTS) list.push(takeaway("coverage", `Based on ${plural(total, "prompt")}. Run more before you decide.`));
+    if (list.length < 2) list.push(takeaway("coverage", "Long conversations were not tested."));
     return done(level, tone, headline, list.slice(0, MAX_TAKEAWAYS));
   }
 
   /**
    * Level, tone and headline for a row of the run list, which has counts and no prompts. The levels are those
    * of `summarizeRun`, plus "unknown" for a row without `outcomes`. `difference` is the level of the prompt
-   * with the largest mean KL. A row cannot see how small an edit is, so small edits count as changed. Its headline
-   * has one count, because "changed" here leaves out the prompts that both models failed, and the run view counts them.
+   * with the largest mean KL. A row cannot see how small an edit is, so small edits count as changed. Its counts are
+   * those of the prompt badges, and the counts and the filter of the run view use the same ones.
    */
   function summarizeRunRow(row) {
     const n = names({ model_a: { raw: row.model_a }, model_b: { raw: row.model_b } });
@@ -609,18 +599,19 @@ FL.explain = (() => {
     if (row.status !== "completed" || !total) {
       return done("unfinished", row.status === "failed" ? "bad" : "neutral", unfinishedHeadline(row.status, finishedSoFar, row.total_prompts || row.progress?.total_prompts, broke));
     }
-    if (invalid) return done("unreliable", "bad", `Invalid numbers on ${share(invalid, total)}${broke ? `, and ${broke} broke` : ""}`);
-    if (broke) return done("regression", "bad", `Broke ${share(broke, total)}`);
-    if (!c) return done("unknown", "neutral", "Open the run to see what changed");
-    if (c.both_failed === total) return done("all_failing", "warn", `Both models failed ${every(total)}`);
-    if (c.fixed) return done("behavior_changed", "good", `Fixed ${share(c.fixed, total)}, broke none`);
+    const counts = [[invalid, "invalid"], [broke, "regressed"], [c?.fixed, "fixed"], [c?.both_failed, "both failed"], [c?.changed, "changed"]]
+      .filter(([k]) => k > 0).slice(0, 2).map(([k, text]) => `${k} ${text}`).join(" · ");
+    if (invalid) return done("unreliable", "bad", counts);
+    if (broke) return done("regression", "bad", counts);
+    if (!c) return done("unknown", "neutral", "Open to see results");
+    if (c.both_failed === total) return done("all_failing", "warn", `Both failed ${every(total)}`);
+    if (c.fixed) return done("behavior_changed", "good", counts);
     if (c.same === total) {
-      return difference.step > 0 ? done("minor_shift", "neutral", "Same answers, with small shifts in confidence")
+      return difference.step > 0 ? done("minor_shift", "neutral", "Same answers, odds shifted")
         : done("identical", "neutral", `Same answers on ${every(total)}`);
     }
-    const count = c.both_failed ? `, ${c.both_failed} failed in both` : c.changed ? `, ${c.changed} changed` : `: ${c.same} the same`;
     const moved = c.changed || difference.step > 0;
-    return done(moved ? "behavior_changed" : "identical", moved ? "change" : "neutral", `Nothing broke${count}`);
+    return done(moved ? "behavior_changed" : "identical", moved ? "change" : "neutral", counts);
   }
 
   // ---------------------------------------------------------------- help text
@@ -628,20 +619,20 @@ FL.explain = (() => {
   /** Text of the "?" cards. `technical` is the name that experts and the CLI use. */
   const GLOSSARY = {
     token: { title: "Token", text: "The unit a model reads and writes: a word, a piece of a word, or a symbol.", technical: "Token" },
-    lockstep: { title: "Token by token", text: "One model's text is fixed. At each token, DiffLens asks both models what they expected next. Both see the same words, so the comparison is fair.", technical: "Lockstep, teacher forcing" },
+    lockstep: { title: "Token agreement", text: "Both models read the same text. This counts how often they would pick the same next token. KL is the average difference in their odds. 0 is the same.", technical: "Teacher forcing, mean KL(A‖B)" },
     answers: { title: "Answers", text: "What each model wrote on its own. One early difference can lead to a very different answer, so small changes can look large here.", technical: "Free-run generation" },
     kl: { title: "Difference level", text: "How different the two models' odds for the next token are. 0 is the same. It can be high when both still choose the same token, if one is much less sure.", technical: "KL divergence, KL(A‖B)" },
     floor: { title: "Practically identical", text: "DiffLens treats a KL of 0.001 or less as no difference.", technical: "Noise floor" },
     disagreement: { title: "Disagreement", text: "The models put different tokens first. It counts as strong when model A had a clear favorite.", technical: "Rank-1 flip, confident flip" },
     xray: { title: "X-ray", text: "What happens inside both models at one token. It shows where a difference is visible. It does not prove what caused it.", technical: "Internals, observational evidence" },
-    layers: { title: "Layer chart", text: "What the model would choose if it stopped after each layer. Early layers are a rough guide, because the model is not finished there.", technical: "Logit lens, delta logit lens" },
+    layers: { title: "Layer by layer", text: "What the model would choose if it stopped after each layer. Early layers are a rough guide, because the model is not finished there.", technical: "Logit lens, delta logit lens" },
     split: { title: "Split", text: "The first layer from which the two models lean toward different tokens, and stay that way until the last layer.", technical: "Sign change in the logit lens gap" },
-    blocks: { title: "Blocks", text: "Each layer has a part that moves information between tokens (attention or a state-space block), and usually an MLP that works on one token. This shows how much each one pushed.", technical: "Direct logit attribution (DLA)" },
+    blocks: { title: "Strongest layers", text: "Each layer has a part that moves information between tokens (attention or a state-space block), and usually an MLP that works on one token. This shows how much each one pushed.", technical: "Direct logit attribution (DLA)" },
     state: { title: "Internal state", text: "The running notes that each layer reads and adds to. Far apart means that the models work differently at that point.", technical: "Residual stream" },
     logit: { title: "Logit", text: "The raw score behind a probability. +1 makes a token about 2.7 times as likely compared with the other token.", technical: "Logit" },
-    keep: { title: "Must keep working", text: "Things that your change should not break. A new failure here is the most serious result.", technical: "tag: guard" },
+    keep: { title: "Must keep working", text: "Things that must still pass after your change. A regression here is the most serious result.", technical: "tag: guard" },
     improve: { title: "Should improve", text: "Things that your change is meant to make better.", technical: "tag: target" },
-    setup: { title: "Setup check", text: "DiffLens reads the model files before it loads them, to find problems that would make the comparison fail or mislead.", technical: "Preflight" },
+    setup: { title: "Setup", text: "DiffLens reads the model files before it loads them, to find problems that would make the comparison fail or mislead.", technical: "Preflight" },
     chat_format: { title: "Chat format", text: "Tags that a chat model wraps around your prompt. A model that was not trained on them can answer very differently.", technical: "Chat template" },
     stop_token: { title: "Stop token", text: "The special token a model writes when it is done.", technical: "EOS token" },
     adapter: { title: "Adapter", text: "A small set of changes on top of a base model.", technical: "LoRA" },
@@ -650,7 +641,7 @@ FL.explain = (() => {
   /** One line under a section title while Guide Mode is on. Warnings do not go here, because they always show. */
   const GUIDE_NOTES = {
     story: "DiffLens gave both models the same prompts, then compared what they wrote.",
-    prompts: "Most important first: broken prompts, then unexpected changes.",
+    prompts: "Most important first: regressions, then unexpected changes.",
     answers: "What each model wrote on its own.",
     checks: "Rules that each answer must pass. They come from your prompt set.",
     tokens: "Both models read the same text. The stronger the color, the more their odds for the next token differ.",

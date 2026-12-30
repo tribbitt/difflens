@@ -14,6 +14,7 @@ FL.Launcher = class Launcher {
     code_debug: "Debugging", conciseness: "Short answers", planning: "Planning",
   };
   static MAX_PICKS = 4; // chips in one card. The menu in the input has all recent models.
+  static MAX_PAIRS = 2; // more would cut the names
 
   constructor(root, dialog, app) {
     this.root = root;
@@ -24,7 +25,8 @@ FL.Launcher = class Launcher {
     this.localName = "This computer";
     this.gpus = [];
     this.recent = [];
-    this.fromRun = null; // the run whose broken prompts the next run repeats
+    this.runs = [];
+    this.fromRun = null; // the run whose prompts the next run repeats
     this.checked = null; // { key, report } of the last finished setup check
     this.pending = null; // { key, promise } of the setup check that runs now
     this.checkError = null;
@@ -75,17 +77,18 @@ FL.Launcher = class Launcher {
       input.addEventListener("keydown", (ev) => { if (ev.key === "ArrowDown" && !menu.hidden) { ev.preventDefault(); recent.click(); } });
       return side(letter, title, role, field, el[`${name}Info`] = h("div", { class: "model-info" }));
     };
+    el.pairs = h("div", { class: "pairs", role: "group", "aria-label": "Recent pairs", hidden: true });
     el.pairNote = h("div", { class: "pair-note" });
 
     // Prompts
     el.suiteKind = h("div");
     el.suiteTitle = h("h2");
     el.suiteNote = h("p", { class: "hint" });
-    el.packNote = h("p", { class: "notice is-info", hidden: true }, icon("info"), "These prompts expect a chat model. A base model may fail many of them, and that is normal.");
+    el.packNote = h("p", { class: "notice is-info", hidden: true }, icon("info"), "These prompts expect chat models. A base model often fails them.");
     el.suiteField = h("div", { class: "prompt-set-body", hidden: true },
       box(path("suite", "Suite file", "/path/to/prompts.jsonl or difflens.yaml", "is-large"), this.fileButton("suite", "Choose a suite file", ["Suite files (*.jsonl;*.json;*.yaml;*.yml)"])),
       h("p", { class: "hint example" }, "One line of a .jsonl suite: ", h("code", null, '{"id": "refund-1", "prompt": "…", "tag": "guard", "checks": ["json"]}')));
-    el.pack = h("div", { class: "pack" }, h("p", { class: "empty" }, "Loading the prompts"));
+    el.pack = h("div", { class: "pack" }, h("p", { class: "empty" }, "Loading prompts"));
     el.preview = h("details", { class: "preview" }, h("summary", null, icon("chevron", "twist"), "Preview prompts"), el.pack);
     this.suiteKind = "smoke";
 
@@ -107,28 +110,29 @@ FL.Launcher = class Launcher {
           h("div", { class: "field" }, h("span", { class: "field-label" }, "Number format"), el.dtype),
           h("div", { class: "field" }, h("span", { class: "field-label" }, "GPU"), el.gpu),
           number("maxTokens", "Max tokens per answer", "256", { min: 1, max: 32768, step: 1 })),
-        h("p", { class: "hint" }, "Longer answers are cut off at max tokens. Cut-off answers are the most common reason that a run is hard to read."),
+        h("p", { class: "hint" }, "Longer answers are cut off."),
         h("div", { class: "field" }, h("span", { class: "field-label" }, "Sampling"), h("div", null, el.sampling), el.samplingNote, el.sampledFields),
         h("div", { class: "switches" },
-          toggle("sequential", "Load one model at a time", "Slower, but uses less memory. The results are the same."),
-          toggle("force", "Ignore saved results", "Run again even if this exact comparison is already finished."),
-          toggle("trustRemoteCode", "Trust remote code", "Runs Python code that comes with the model. Turn it on only for a model you trust.")),
+          toggle("sequential", "Load one model at a time", "Uses less memory, but is slower. Same results."),
+          toggle("force", "Ignore saved results", "Run again even if this comparison is saved."),
+          toggle("trustRemoteCode", "Trust remote code", "Runs Python code from the model. Only for models you trust.")),
         h("div", { class: "field" }, h("span", { class: "field-label" }, "Base model of the adapter", FL.helpButton("adapter")),
-          box(path("base", "Base model", "Only for a LoRA adapter whose base was not found"), tool("folder", "Choose a folder for the base model", () => this.browse("base"))))));
+          box(path("base", "Base model", "Only if the base was not found"), tool("folder", "Choose a folder for the base model", () => this.browse("base"))))));
 
     // Setup check
     el.checkHead = h("div", { class: "setup-head" });
     el.checkBody = h("div", { class: "setup-body", "aria-live": "polite" });
     el.launchNote = h("p", { class: "launch-note", role: "status" });
-    el.launch = h("button", { type: "submit", class: "btn btn-primary btn-large" }, "Compare models");
-    el.setup = h("aside", { class: "card setup", "aria-label": "Setup check" }, el.checkHead, el.checkBody,
+    el.launch = h("button", { type: "submit", class: "btn btn-primary btn-large" }, "Compare");
+    el.setup = h("aside", { class: "card setup", "aria-label": "Setup" }, el.checkHead, el.checkBody,
       h("div", { class: "setup-foot" }, el.launchNote, el.launch));
 
     el.checkpoints = h("form", { class: "launch-form", novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.launch(); } },
-      head("What do you want to compare?", "Model A is your baseline. Model B is the change you want to test.",
+      head("Compare two models", "Model A is your baseline. Model B is the change you want to test.",
         h("div", { class: "run-on" }, h("span", { class: "hint" }, "Run on"), el.hostText, el.host)),
       h("div", { class: "launch-main" },
         el.hostNote,
+        el.pairs,
         pair(model("modelA", "a", "Baseline"), model("modelB", "b", "Candidate"), "Swap Model A and Model B", () => this.swap()),
         el.pairNote,
         h("section", { class: "card prompt-set", "aria-label": "Prompts to test" },
@@ -140,32 +144,32 @@ FL.Launcher = class Launcher {
 
     // Saved outputs
     const outputs = (name, letter, role) => {
-      const title = `Outputs ${letter.toUpperCase()}`;
-      return side(letter, title, role, box(path(name, title, `/path/to/results_${letter}.jsonl`, "is-large"), this.fileButton(name, `Choose outputs ${letter.toUpperCase()}`, ["JSON Lines (*.jsonl;*.json)"])));
+      const title = `Answers ${letter.toUpperCase()}`;
+      return side(letter, title, role, box(path(name, title, `/path/to/results_${letter}.jsonl`, "is-large"), this.fileButton(name, `Choose answers ${letter.toUpperCase()}`, ["JSON Lines (*.jsonl;*.json)"])));
     };
     el.resultsNote = h("p", { class: "launch-note", role: "status" });
-    el.launchResults = h("button", { type: "submit", class: "btn btn-primary btn-large" }, "Compare outputs");
+    el.launchResults = h("button", { type: "submit", class: "btn btn-primary btn-large" }, "Compare");
     el.results = h("form", { class: "launch-form", novalidate: true, hidden: true, onsubmit: (ev) => { ev.preventDefault(); this.launchResults(); } },
-      head("Which saved outputs do you want to compare?", "Use this when you already have the answers of both models in files. No model loads."),
+      head("Compare saved answers", "Use this when you already have the answers of both models in files. No model loads."),
       h("div", { class: "launch-main" },
-        pair(outputs("resultsA", "a", "Baseline"), outputs("resultsB", "b", "Candidate"), "Swap outputs A and outputs B", () => this.swap("resultsA", "resultsB")),
+        pair(outputs("resultsA", "a", "Baseline"), outputs("resultsB", "b", "Candidate"), "Swap answers A and answers B", () => this.swap("resultsA", "resultsB")),
         h("section", { class: "card prompt-set", "aria-label": "Checks" },
           h("div", { class: "prompt-set-head" }, h("div", null, h("h2", null, "Checks", h("span", { class: "tag" }, " · Optional")),
-            h("p", { class: "hint" }, "A suite file adds pass or fail checks. Without one, DiffLens uses the pass results in the files."))),
+            h("p", { class: "hint" }, "Add checks from a suite file, or use the results in the files."))),
           h("div", { class: "prompt-set-body" }, box(path("resultsSuite", "Suite file", "/path/to/prompts.jsonl or difflens.yaml", "is-large"),
             this.fileButton("resultsSuite", "Choose a suite file", ["Suite files (*.jsonl;*.json;*.yaml;*.yml)"]))))),
       h("aside", { class: "card setup", "aria-label": "File format" },
         h("div", { class: "setup-head" }, h("h2", null, "File format")),
         h("div", { class: "setup-body" },
-          h("p", { class: "hint" }, "One JSON object per line. DiffLens matches the lines of both files by ", h("code", null, "id"), "."),
+          h("p", { class: "hint" }, "One JSON object per line, matched by ", h("code", null, "id"), "."),
           h("dl", { class: "file-fields" },
-            h("dt", null, h("code", null, "id")), h("dd", null, "The same in both files."),
-            h("dt", null, h("code", null, "output")), h("dd", null, "Needed. What the model wrote."),
-            h("dt", null, h("code", null, "prompt")), h("dd", null, "What the model was asked."),
-            h("dt", null, h("code", null, "tag")), h("dd", null, "guard for things that must keep working, or target for things that should improve."),
-            h("dt", null, h("code", null, "passed")), h("dd", null, "true or false, if you already scored the output.")),
+            h("dt", null, h("code", null, "id")), h("dd", null, "Same in both files"),
+            h("dt", null, h("code", null, "output")), h("dd", null, "Required. The answer"),
+            h("dt", null, h("code", null, "prompt")), h("dd", null, "The question"),
+            h("dt", null, h("code", null, "tag")), h("dd", null, "guard (must keep working) or target (should improve)"),
+            h("dt", null, h("code", null, "passed")), h("dd", null, "true or false, if already scored")),
           h("pre", { class: "text-block" }, '{"id": "q1", "prompt": "…",\n "output": "…", "passed": true}'),
-          h("p", { class: "hint" }, "Saved outputs have no token scores, so this comparison has no X-ray.")),
+          h("p", { class: "hint" }, "Saved answers have no X-ray.")),
         h("div", { class: "setup-foot" }, el.resultsNote, el.launchResults)));
 
     FL.fill(this.root, el.checkpoints, el.results);
@@ -178,12 +182,19 @@ FL.Launcher = class Launcher {
 
   bind() {
     const { el } = this;
+    /** Go to the empty model, or start. `launch` waits for the setup check and stops if it finds a problem. */
+    const enter = (name) => {
+      this.changed();
+      const other = el[{ modelA: "modelB", modelB: "modelA" }[name]];
+      if (!other) return;
+      if (other.value.trim()) this.launch(); else other.focus();
+    };
     for (const name of ["modelA", "modelB", "base"]) {
       // The setup check can connect to a host over SSH, so it starts on commit (blur, Enter, pick) and not on each key.
       el[name].addEventListener("input", () => this.changed({ check: false }));
       el[name].addEventListener("change", () => this.changed());
       el[name].addEventListener("paste", () => setTimeout(() => this.changed()));
-      el[name].addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); this.changed(); } }); // Enter must not start a run
+      el[name].addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); enter(name); } });
     }
     el.sequential.addEventListener("change", () => this.changed());
     for (const name of ["maxTokens", "samples", "temperature", "topP", "seed", "force", "trustRemoteCode"]) el[name].addEventListener("input", () => { this.launchError = null; this.renderAdvanced(); this.renderLaunch(); });
@@ -314,6 +325,35 @@ FL.Launcher = class Launcher {
     this.recent = models.filter((m) => { const id = this.idOf(m.ref); return !seen.has(id) && seen.add(id); });
     for (const name of ["modelA", "modelB"]) this.el[`${name}Recent`].hidden = this.recent.length === 0;
     this.renderModels();
+    this.renderPairs();
+  }
+
+  /** Called by the app when it has the list of runs. */
+  setRuns(runs) {
+    this.runs = runs;
+    this.renderPairs();
+  }
+
+  /** The last pairs of models that still exist. A click fills both cards, and Enter then starts. */
+  renderPairs() {
+    const { h } = FL;
+    const { el } = this;
+    const known = new Set(this.recent.map((m) => this.idOf(m.ref)));
+    const pairs = new Map();
+    for (const { model_a: a, model_b: b, mode } of this.runs) {
+      const ids = [this.idOf(a), this.idOf(b)];
+      if (mode !== "results_diff" && ids.every((id) => known.has(id)) && !pairs.has(ids.join("\n"))) pairs.set(ids.join("\n"), [a, b]);
+    }
+    const pick = (a, b) => {
+      [el.modelA.value, el.modelB.value] = [a, b];
+      this.changed();
+      el.launch.focus();
+    };
+    const side = (letter) => h("span", { class: `side is-${letter}`, "aria-hidden": "true" }, letter.toUpperCase());
+    el.pairs.hidden = pairs.size === 0;
+    FL.fill(el.pairs, h("span", { class: "hint" }, "Recent"), [...pairs.values()].slice(0, FL.Launcher.MAX_PAIRS).map(([a, b]) =>
+      h("button", { type: "button", class: "pick pair-pick", title: `${FL.modelName(a)} → ${FL.modelName(b)}`, onclick: () => pick(a, b) },
+        side("a"), h("span", { class: "truncate" }, this.shortName(a)), side("b"), h("span", { class: "truncate" }, this.shortName(b)))));
   }
 
   /** The recent models for one card, without the model that the other card already has. */
@@ -333,6 +373,8 @@ FL.Launcher = class Launcher {
   picks(name) {
     const { h } = FL;
     const pick = (m) => {
+      // An adapter is almost always compared with the model it was trained on.
+      if (name === "modelB" && m.is_lora && m.base && !this.el.modelA.value.trim()) this.el.modelA.value = m.base;
       this.setModel(name, m.ref);
       const { modelA, modelB, launch } = this.el;
       ([modelA, modelB].find((input) => !input.value.trim()) || launch).focus();
@@ -370,9 +412,9 @@ FL.Launcher = class Launcher {
     const needsBase = report && [report.model_a, report.model_b].some((m) => m.format === "lora_adapter" && !m.base_model_name_or_path && !m.ref?.base_model);
     const say = (text, action, run) => h("div", { class: "notice is-info" }, icon("info"), h("span", null, text), action && h("button", { type: "button", class: "link", onclick: run }, action));
     FL.fill(el.pairNote,
-      a && a === b && say("Both cards have the same model. Choose another one for Model B."),
-      !a && adapter && say(`Model B is an adapter. Compare it with the model it was trained on.`, `Use ${FL.modelName(adapter.base)} as Model A`, () => this.setModel("modelA", adapter.base)),
-      (needsBase || codes.has("LORA_BASE_MISMATCH")) && !el.base.value.trim() && say(needsBase ? "DiffLens did not find the base model of the adapter." : "The adapter was trained on a different base model.", "Set the base model", () => { el.advanced.open = true; el.base.focus(); }));
+      a && a === b && say("Model A and Model B are the same."),
+      !a && adapter && say("Model B is an adapter.", `Use ${FL.modelName(adapter.base)} as Model A`, () => this.setModel("modelA", adapter.base)),
+      (needsBase || codes.has("LORA_BASE_MISMATCH")) && !el.base.value.trim() && say(needsBase ? "The base model of the adapter was not found." : "The adapter was trained on a different base model.", "Set the base model", () => { el.advanced.open = true; el.base.focus(); }));
     el.packNote.hidden = this.suiteKind !== "smoke" || !report || ![report.model_a, report.model_b].some((m) => m.has_chat_template === false);
   }
 
@@ -390,16 +432,18 @@ FL.Launcher = class Launcher {
   renderSuite() {
     const { h } = FL;
     const { el, suiteKind: kind } = this;
-    const broke = this.fromRun?.prompts.filter((p) => p.check_delta === "pass->fail") || [];
-    FL.fill(el.suiteKind, FL.controls.segmented("Prompts", [["smoke", "Built-in"], ["file", "Suite file"], ...(this.fromRun ? [["run", "Broken prompts"]] : [])], kind, (next) => this.setSuiteKind(next)));
-    const prompts = kind === "run" ? broke.map((p) => p.original_prompt || { id: p.prompt_id, prompt: p.prompt_text, tag: p.tag, category: p.category, checks: [] }) : this.packPrompts;
+    const from = this.fromRun?.prompts || [];
+    const regressed = from.filter((p) => p.check_delta === "pass->fail");
+    FL.fill(el.suiteKind, FL.controls.segmented("Prompts", [["smoke", "Built-in"], ["file", "Suite file"], ...(from.length ? [["same", "Same prompts"]] : []), ...(regressed.length ? [["run", "Regressions"]] : [])], kind, (next) => this.setSuiteKind(next)));
+    const prompts = kind === "run" || kind === "same" ? (kind === "run" ? regressed : from).map((p) => p.original_prompt || { id: p.prompt_id, prompt: p.prompt_text, tag: p.tag, category: p.category, checks: [] }) : this.packPrompts;
     const count = (tag) => prompts.filter((p) => p.tag === tag).length;
-    const title = { smoke: "Built-in smoke pack", file: "Suite file", run: "Broken prompts" }[kind];
-    FL.fill(el.suiteTitle, title, kind !== "file" && prompts && h("span", { class: "tag" }, ` · ${FL.plural(prompts.length, "prompt")}`));
+    const title = { smoke: "Built-in prompts", file: "Suite file", same: "Same prompts", run: "Regressions" }[kind];
+    FL.fill(el.suiteTitle, title, kind !== "file" && prompts && h("span", { class: "tag" }, ` · ${prompts.length}`));
     el.suiteNote.textContent = {
-      smoke: prompts ? `${count("guard")} must keep working · ${count("target")} should improve` : "Loading the prompts",
-      file: "Your own prompts and checks. DiffLens reads the file when the run starts.",
-      run: `Only what broke in ${this.fromRun?.run_id}, to see if a new Model B fixed it.`,
+      smoke: prompts ? `${count("guard")} must keep working · ${count("target")} should improve` : "Loading prompts",
+      file: "Your own prompts and checks.",
+      same: this.fromRun && `From ${this.shortName(this.fromRun.model_a.raw)} → ${this.shortName(this.fromRun.model_b.raw)}`,
+      run: "Prompts that passed in A and failed in B.",
     }[kind];
     el.suiteField.hidden = kind !== "file";
     el.preview.hidden = kind === "file";
@@ -441,8 +485,8 @@ FL.Launcher = class Launcher {
     return FL.explain.checkRows({ original_prompt: p, checks_a: outcomes, checks_b: [] }).map((r) => r.asks);
   }
 
-  /** Set the form from a finished run, with only the prompts that broke. */
-  prefillFromRun(run) {
+  /** Set the form from a finished run. `prompts` is "run" for its regressions or "same" for all of its prompts. */
+  prefillFromRun(run, prompts) {
     const { el } = this;
     this.setMode("checkpoints");
     this.fromRun = run;
@@ -465,7 +509,7 @@ FL.Launcher = class Launcher {
     }
     // The models have the same path after a new training run, so a saved result can look current.
     el.force.checked = true;
-    this.setSuiteKind("run");
+    this.setSuiteKind(prompts);
     this.changed();
   }
 
@@ -542,7 +586,7 @@ FL.Launcher = class Launcher {
     const isBusy = this.pending !== null;
     const isStale = Boolean(report) && !this.isCurrent;
     el.setup.classList.toggle("is-stale", isStale);
-    FL.fill(el.checkHead, h("h2", null, "Setup check"), FL.helpButton("setup"), h("div", { class: "spacer" }),
+    FL.fill(el.checkHead, h("h2", null, "Setup"), FL.helpButton("setup"), h("div", { class: "spacer" }),
       isBusy ? h("span", { class: "hint" }, "Checking") : (report || this.checkError) && h("button", { type: "button", class: "btn btn-quiet", onclick: () => this.checkAgain() }, isStale ? "Check now" : "Check again"));
 
     const meter = isBusy && h("div", { class: "meter is-waiting", role: "progressbar", "aria-label": "Checking the models" }, h("i"));
@@ -692,20 +736,20 @@ FL.Launcher = class Launcher {
   get blocker() {
     const { el } = this;
     const [a, b] = [el.modelA.value.trim(), el.modelB.value.trim()];
-    if (!a || !b) return a ? "Choose Model B." : b ? "Choose Model A." : "Choose Model A and Model B.";
+    if (!a || !b) return a ? "Choose Model B." : b ? "Choose Model A." : "Choose two models.";
     if (this.isCurrent && this.isBlocked(this.checked.report)) {
       const { counts } = FL.explain.summarizePreflight(this.checked.report);
-      return counts.blocks ? `Fix ${FL.plural(counts.blocks, "problem")} in the setup check.` : "The setup check failed.";
+      return counts.blocks ? `${FL.plural(counts.blocks, "problem")} to fix above.` : "The check failed.";
     }
     if (this.suiteKind === "file" && !el.suite.value.trim()) return "Choose a suite file.";
-    if (this.suiteKind === "run" && !this.fromRun.prompts.some((p) => p.check_delta === "pass->fail")) return "No prompt broke in that run. Choose other prompts.";
+    if (this.suiteKind === "run" && !this.fromRun.prompts.some((p) => p.check_delta === "pass->fail")) return "That run has no regressions. Choose other prompts.";
     return null;
   }
 
   renderLaunch() {
     const { el, blocker } = this;
     el.launch.disabled = this.isLaunching || blocker !== null;
-    el.launch.textContent = this.isLaunching ? (this.pending ? "Checking the models" : "Starting") : "Compare models";
+    el.launch.textContent = this.isLaunching ? (this.pending ? "Checking" : "Starting") : "Compare";
     el.launchNote.classList.toggle("is-bad", Boolean(this.launchError));
     el.launchNote.textContent = this.launchError || blocker || "";
   }
@@ -718,15 +762,15 @@ FL.Launcher = class Launcher {
       const checking = this.preflight();
       this.renderAll();
       const report = await checking;
-      if (!report) { this.launchError = this.checkError || "The models changed during the check. Try again."; return; }
+      if (!report) { this.launchError = this.checkError || "The models changed. Try again."; return; }
       if (this.isBlocked(report)) return;
       this.renderLaunch();
-      const isRun = this.suiteKind === "run";
+      const isFromRun = this.suiteKind === "run" || this.suiteKind === "same";
       const run = await this.app.api("/api/runs/diff", {
         method: "POST",
         body: {
           ...this.request(), suite: this.suiteKind === "file" ? this.el.suite.value.trim() : null,
-          from_run: isRun ? this.fromRun.run_id : null, only_regressions: isRun,
+          from_run: isFromRun ? this.fromRun.run_id : null, only_regressions: this.suiteKind === "run",
           force: this.el.force.checked, trust_remote_code: this.el.trustRemoteCode.checked, sampling: this.sampling(),
         },
       });
@@ -742,9 +786,9 @@ FL.Launcher = class Launcher {
   renderResults() {
     const { el } = this;
     const [a, b] = [el.resultsA.value.trim(), el.resultsB.value.trim()];
-    const blocker = !a || !b ? (a ? "Choose outputs B." : b ? "Choose outputs A." : "Choose two files.") : null;
+    const blocker = !a || !b ? (a ? "Choose answers B." : b ? "Choose answers A." : "Choose two files.") : null;
     el.launchResults.disabled = this.isLaunching || blocker !== null;
-    el.launchResults.textContent = this.isLaunching ? "Comparing" : "Compare outputs";
+    el.launchResults.textContent = this.isLaunching ? "Comparing" : "Compare";
     el.resultsNote.classList.toggle("is-bad", Boolean(this.resultsError));
     el.resultsNote.textContent = this.resultsError || blocker || "";
   }

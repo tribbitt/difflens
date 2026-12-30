@@ -348,6 +348,11 @@ const FL = (() => {
         unsaved[key] = value;
         save();
       },
+      /** From dark to light or back, so each click shows a change. "system" stays in the command palette. */
+      flipTheme() {
+        const isDark = values.theme === "system" ? matchMedia("(prefers-color-scheme: dark)").matches : values.theme === "dark";
+        prefs.set("theme", isDark ? "light" : "dark");
+      },
       /** Save to the server from now on. `api(path, { method, body })` must add the session token and reject on failure. */
       connect(api) { request = api; save(); },
       /** Call `fn(key, value)` after each change. Returns a function that stops it. */

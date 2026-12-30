@@ -157,7 +157,7 @@ FL.charts = (() => {
       h("span", null, p !== null ? small(p) : limit < 1e-4 ? "<0.01%" : `<${pct(limit)}`));
     const head = (key) => h("span", { class: "odds-head", role: "columnheader" }, side(key), `Model ${key.toUpperCase()}`);
     return h("div", { class: `choices ${isCompact ? "is-compact" : ""} ${action ? "has-action" : ""}`, role: "table", "aria-label": `Odds of the next token in each model. ${plainText(view.headline)}` },
-      h("div", { class: "choice-row is-head", role: "row" }, h("span", { role: "columnheader" }, "Next token"), head("a"), head("b"), action && h("span")),
+      h("div", { class: "choice-row is-head", role: "row" }, h("span", { role: "columnheader" }, "Next token"), head("a"), head("b"), action && h("span", { role: "columnheader" }, "Try")),
       view.rows.map((r) => h("div", { class: `choice-row ${r.isTopA || r.isTopB ? "is-pick" : ""}`, role: "row" },
         h("span", { class: "choice-token", role: "cell" }, FL.tokenChip(r.text), r.isWritten && !r.isTopA && !r.isTopB && h("span", { class: "tag" }, "written")),
         odds("a", r.probA, view.limitA, r.isTopA), odds("b", r.probB, view.limitB, r.isTopB), action && action(r))),

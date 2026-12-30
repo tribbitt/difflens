@@ -116,7 +116,7 @@
         packages.length > 0 && [h("dt", null, "Packages"), h("dd", null, packages.join(", "))],
         version && [h("dt", null, "DiffLens"), h("dd", null, version)]),
       h("div", { class: "host-actions" }, unloadButton),
-      h("p", { class: "hint" }, "X-ray keeps both models in memory. Unload them to free that memory. The next X-ray loads them again."));
+      h("p", { class: "hint" }, "X-ray keeps both models in memory."));
   }
 
   async function openHostPanel() {
@@ -147,7 +147,7 @@
           error.hidden = false;
         }
       },
-    }, h("h3", null, "Connect to DiffLens"), h("p", null, "Paste the session token. It is in the address that ", h("code", null, "difflens"), " printed when it started."),
+    }, h("h3", null, "Connect to DiffLens"), h("p", null, "Paste the token from the address that ", h("code", null, "difflens"), " printed."),
     input, error, h("button", { type: "submit", class: "btn btn-primary" }, "Connect"));
   }
 
@@ -168,14 +168,13 @@
 
   const THEMES = { system: "System", light: "Light", dark: "Dark" };
   const setTheme = (theme) => prefs.set("theme", theme);
-  const nextTheme = () => { const list = Object.keys(THEMES); return list[(list.indexOf(prefs.get("theme")) + 1) % list.length]; };
   const toggleGuide = () => prefs.set("guide", !prefs.get("guide"));
   const toggleSidebar = () => prefs.set("sidebar", prefs.get("sidebar") === "full" ? "rail" : "full");
 
   function renderSettings() {
     const [theme, guide, sidebar] = ["theme", "guide", "toggle-sidebar"].map(byId);
     const label = (button, text) => { button.title = text; button.setAttribute("aria-label", text); };
-    label(theme, `Theme: ${THEMES[prefs.get("theme")]}. Click for ${THEMES[nextTheme()]}.`);
+    label(theme, "Switch between light and dark");
     label(guide, `Guide notes: ${prefs.get("guide") ? "on" : "off"}`);
     guide.setAttribute("aria-pressed", String(prefs.get("guide")));
     label(sidebar, `${prefs.get("sidebar") === "full" ? "Collapse" : "Expand"} the sidebar (${isMac ? "⌘" : "Ctrl+"}\\)`);
@@ -192,6 +191,7 @@
     const before = new Map(runs.map((row) => [row.run_id, row.status]));
     ({ runs } = await api("/api/runs?limit=100"));
     renderRuns();
+    launcher.setRuns(runs);
     for (const row of runs) {
       if (LIVE.has(before.get(row.run_id)) && !LIVE.has(row.status) && row.run_id !== current?.run_id) {
         const { names, headline, tone } = FL.explain.summarizeRunRow(row);
@@ -242,7 +242,7 @@
     const names = runs.map((row) => FL.explain.summarizeRunRow(row).names.b);
     const isRepeated = ({ names: { b } }) => names.indexOf(b) !== names.lastIndexOf(b);
     const focused = list.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
-    fill(list, shown.length ? shown.map((row) => runItem(row, isRepeated(FL.explain.summarizeRunRow(row)))) : h("p", { class: "run-empty" }, runs.length ? "No run matches this filter." : "Finished runs show here."));
+    fill(list, shown.length ? shown.map((row) => runItem(row, isRepeated(FL.explain.summarizeRunRow(row)))) : h("p", { class: "run-empty" }, runs.length ? "No matches." : "No runs yet."));
     if (focused) [...list.children].find((el) => el.getAttribute("href") === focused)?.focus();
   }
 
@@ -300,6 +300,7 @@
       onSelect: (id, tokenRef) => history.replaceState(null, "", runHash(run.run_id, id, tokenRef)),
       onExport: () => exportRun(run.run_id),
       onRerunRegressions: rerunRegressions,
+      onEditRun: editRun,
       openRun: (id) => { location.hash = runHash(id); },
     });
     showSelection(promptId, ref);
@@ -383,14 +384,22 @@
     }
   }
 
-  async function rerunRegressions(runId) {
+  /** Open the launcher with the models, options and prompts of a run. Returns false if the run did not load. */
+  async function editRun(runId, prompts = "same") {
     try {
       const run = current?.run_id === runId ? current : await api(`/api/runs/${encodeURIComponent(runId)}`);
       location.hash = "#new";
-      launcher.prefillFromRun(run);
+      launcher.prefillFromRun(run, prompts);
+      return true;
     } catch (err) {
       notifyError(err);
+      return false;
     }
+  }
+
+  /** Start at once. If the setup check finds a problem, the launcher stays open and shows it. */
+  async function rerunRegressions(runId) {
+    if (await editRun(runId, "run")) await launcher.launch();
   }
 
   // ---------------------------------------------------------------- pages and routes
@@ -416,7 +425,7 @@
 
   /** Where and how the models ran, such as ["local", "mps", "float32"]. */
   function runtime(run) {
-    if (run.mode === "results_diff") return ["saved outputs"];
+    if (run.mode === "results_diff") return ["saved answers"];
     const plan = run.preflight?.execution_plan;
     const meta = run.metadata || {};
     const dtype = String(meta.dtype || plan?.dtype || "").replace("torch.", "");
@@ -434,7 +443,7 @@
     if (page !== "run") {
       setTitle("New comparison");
       fill(byId("topbar"), h("span", { class: "topbar-title" }, "New comparison"),
-        FL.controls.segmented("Compare", [["checkpoints", "Checkpoints"], ["results", "Saved outputs", "Compare answers that you already have in files. No model loads."]], launcher.mode, (mode) => launcher.setMode(mode)),
+        FL.controls.segmented("Compare", [["checkpoints", "Models"], ["results", "Saved answers", "Compare answers from files. No model loads."]], launcher.mode, (mode) => launcher.setMode(mode)),
         h("div", { class: "spacer" }), search);
       return;
     }
@@ -442,11 +451,13 @@
     setTitle(`${a} → ${b}`);
     const model = (side, name, ref) => h("span", { class: "pair-model", title: `Model ${side.toUpperCase()}: ${ref.raw}` },
       h("span", { class: `side is-${side}`, "aria-hidden": "true" }, side.toUpperCase()), h("span", { class: "truncate" }, name));
+    const pair = [model("a", a, current.model_a), h("span", { class: "pair-arrow" }, "→"), model("b", b, current.model_b)];
+    const canEdit = current.mode === "gpu_diff" && !LIVE.has(current.status);
     fill(byId("topbar"),
-      h("div", { class: "pair" }, model("a", a, current.model_a), h("span", { class: "pair-arrow" }, "→"), model("b", b, current.model_b)),
+      canEdit ? h("button", { type: "button", class: "pair is-button", title: `Change models or run again\nA: ${current.model_a.raw}\nB: ${current.model_b.raw}`, onclick: () => editRun(current.run_id) }, pair, icon("note")) : h("div", { class: "pair" }, pair),
       h("span", { class: "topbar-meta", title: runtime(current).join(" · ") }, runtime(current).slice(0, 2).join(" · ")),
       h("div", { class: "spacer" }), search,
-      h("button", { type: "button", class: "btn", disabled: !current.prompts?.length, title: "Save this run as one HTML file that opens offline", onclick: () => exportRun(current.run_id) }, "Export"));
+      h("button", { type: "button", class: "btn", disabled: !current.prompts?.length, title: "Save as one HTML file", onclick: () => exportRun(current.run_id) }, "Export"));
   }
 
   async function route() {
@@ -483,7 +494,7 @@
     const add = (group, text, run, note, key) => list.push({ group, text, run, note, key });
     if (page === "run") list.push(...(view?.searchCommands?.() || []));
     add("Go to", "New comparison", () => { location.hash = "#new"; });
-    add("Go to", "Compare saved outputs", () => { location.hash = "#new"; launcher.setMode("results"); });
+    add("Go to", "Compare saved answers", () => { location.hash = "#new"; launcher.setMode("results"); });
     add("Go to", "Keyboard shortcuts", openShortcuts, "", "?");
     for (const [theme, name] of Object.entries(THEMES)) if (theme !== prefs.get("theme")) add("Settings", `Use the ${name.toLowerCase()} theme`, () => setTheme(theme));
     add("Settings", `Turn guide notes ${prefs.get("guide") ? "off" : "on"}`, toggleGuide);
@@ -576,7 +587,7 @@
   prefs.subscribe(renderSettings);
 
   byId("toggle-sidebar").addEventListener("click", toggleSidebar);
-  byId("theme").addEventListener("click", () => setTheme(nextTheme()));
+  byId("theme").addEventListener("click", prefs.flipTheme);
   byId("guide").addEventListener("click", toggleGuide);
   byId("open-shortcuts").addEventListener("click", openShortcuts);
   byId("run-filter").addEventListener("input", () => renderRuns());
