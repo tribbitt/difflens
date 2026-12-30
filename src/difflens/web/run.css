@@ -71,12 +71,12 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .takeaways .takeaway { justify-self: start; }
 .remedies { display: grid; gap: var(--s1); }
 .fixes { display: flex; flex-wrap: wrap; gap: var(--s2); }
-@container story (max-width: 860px) {
-  .story-strip { grid-template-columns: 24px minmax(0, 1fr) auto; }
-  .story-head { grid-column: 2 / -1; }
-  .stats { grid-column: 2; }
-}
-@container story (max-width: 480px) { .story-tabs { grid-column: 2 / -1; margin-left: calc(-1 * var(--s2)); } }
+/* run_view.js sets is-stacked when the headline would get less than 480 px: the counts go to a row of their own. */
+.story-strip.is-stacked { grid-template-columns: 26px minmax(0, 1fr) auto; }
+.is-stacked .story-head { grid-column: 2; grid-row: 1; }
+.is-stacked .story-tabs { grid-column: 3; grid-row: 1; }
+.is-stacked .stats { grid-column: 2 / -1; grid-row: 2; }
+@container story (max-width: 480px) { .story-strip .story-tabs { grid-column: 2 / -1; grid-row: 3; margin-left: calc(-1 * var(--s2)); } }
 .note-group { display: grid; gap: var(--s2); }
 .note-group h3 { font-size: var(--fs-small); color: var(--ink-3); }
 .findings { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: var(--s3) var(--s5); }

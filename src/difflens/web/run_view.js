@@ -48,6 +48,9 @@ FL.RunView = class RunView {
     document.addEventListener("keydown", (ev) => this.handleKey(ev), { signal });
     // The hover card does not move with the text under it.
     detail.addEventListener("scroll", FL.hideTip, { signal, passive: true });
+    // A tiling window manager can resize the window at any time, and the headline must keep its room.
+    this.storySize = new ResizeObserver(() => this.fitStory());
+    this.storySize.observe(story);
     // The page fades in when a run opens. Parts that open with it do not fade on their own, so there is one fade.
     this.isSettling = true;
     container.classList.add("is-settling");
@@ -58,6 +61,7 @@ FL.RunView = class RunView {
   /** Stop the requests and the listeners, and empty the container. */
   destroy() {
     this.life.abort();
+    this.storySize.disconnect();
     this.xray.cancelRequest();
     FL.hideTip();
     this.setXrayOpen(false);
@@ -190,6 +194,21 @@ FL.RunView = class RunView {
         remedies,
         hasSummary ? h("details", { class: "fold", open: this.isRunDetailsOpen, ontoggle: (ev) => { this.isRunDetailsOpen = ev.target.open; } }, h("summary", null, icon("chevron", "twist"), "Run details"), this.runDetails()) : this.runDetails()));
     if (focusKey) this.els.story.querySelector(focusKey)?.focus({ preventScroll: true });
+    this.fitStory();
+  }
+
+  /**
+   * The counts go under the headline when the headline would get less than 480 px next to them. They and the
+   * buttons keep their width, so the headline would otherwise get narrow and tall.
+   */
+  fitStory() {
+    const strip = this.els.story.querySelector(".story-strip");
+    if (!strip) return;
+    const style = getComputedStyle(strip);
+    const sum = (selector) => [...strip.querySelectorAll(selector)].reduce((total, el) => total + el.getBoundingClientRect().width, 0);
+    const inner = strip.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    const beside = sum(".story-mark") + sum(".stat") + sum(".story-tabs > *") + 3 * parseFloat(style.columnGap);
+    strip.classList.toggle("is-stacked", inner - beside < RunView.TITLE_MIN);
   }
 
   /** Open one part under the story strip, or none. A part that closes plays its way out first. `from` is the key of the tab that was used. */
@@ -1252,6 +1271,9 @@ FL.RunView = class RunView {
     }
     return list;
   }
+
+  /** The least width of the headline next to the counts. */
+  static TITLE_MIN = 480;
 
   /** Widths of the run pane that hold the prompt list, the prompt and the X-ray, or the prompt and the X-ray. As in run.css. */
   static PANES = { three: 1060, two: 800 };
