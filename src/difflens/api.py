@@ -647,7 +647,7 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
             reason = str(exc).removeprefix(f"Failed to browse '{host}:{path}': ")
             raise HTTPException(
                 status_code=502,
-                detail=_printable(f"Could not read the folders on {host}. {reason}"),
+                detail=_printable(reason),
             ) from exc
 
     # ------------------------------------------------------------------

@@ -102,7 +102,9 @@ def _inspect_folder(folder: Path) -> dict[str, Any]:
             return {**facts, "state": "file"}
         is_lora = (folder / "adapter_config.json").is_file()
         if not is_lora and not (folder / "config.json").is_file():
-            return {**facts, "state": "not_a_model"}
+            # An unmerged training checkpoint has no config. The setup check says what to do with it.
+            has_weights = _inspect_weights(folder)["state"] in {"ready", "partial", "unknown"}
+            return {**facts, "state": "unknown" if has_weights else "not_a_model"}
     except OSError:
         return facts
     if is_lora:
@@ -148,6 +150,16 @@ def _snapshot(repo_dir: Path, revision: str | None = None) -> tuple[Path, bool] 
         return None
 
 
+def _hub_ref(folder: Path) -> str | None:
+    """The Hugging Face name that loads exactly this cache folder, or None for a folder outside the cache."""
+    repo = _repo_of(folder)
+    if repo is None or os.path.realpath(folder.parent.parent.parent) != os.path.realpath(_hub_dir()):
+        return None
+    found = _snapshot(folder.parent.parent)
+    is_main = found is not None and found[1] and found[0].name == folder.name
+    return repo if is_main else f"{repo}@{folder.name}"
+
+
 def _repo_of(path: Path) -> str | None:
     """`org/name` for a folder inside the snapshots of a Hugging Face cache."""
     if path.parent.name != "snapshots" or not path.parent.parent.name.startswith("models--"):
@@ -165,20 +177,23 @@ def _cached_models() -> Iterator[dict[str, Any]]:
         found = _snapshot(repo_dir)
         if found is None:
             continue
-        folder, is_main = found
+        folder = found[0]
         facts = _inspect_folder(folder)
-        if not facts["is_lm"] and not facts["is_lora"]:
-            continue
-        repo = _repo_of(folder)
-        ref = repo if is_main else f"{repo}@{folder.name}"
-        yield {**facts, "ref": ref, "kind": "hf_hub", "host": None, "path": str(folder), "repo": repo, "source": "hf_cache"}
+        if facts["is_lm"] or facts["is_lora"]:
+            yield {
+                **facts, "ref": _hub_ref(folder), "kind": "hf_hub", "host": None, "path": str(folder.resolve()),
+                "repo": _repo_of(folder), "source": "hf_cache",
+            }  # fmt: skip
 
 
 # ---------------------------------------------------------------- one model
 
 
 def describe_model(ref: str) -> dict[str, Any]:
-    """What this machine knows about one model reference. A Hugging Face model that is not in the cache is "not_downloaded"."""
+    """What this machine knows about one model reference. A Hugging Face model that is not in the cache is "not_downloaded".
+
+    `path` is the folder with the files, so two texts for the same files have the same `path`.
+    """
     text = ref.strip()
     parsed = parse_model_ref(text)
     out: dict[str, Any] = {"ref": text, "kind": parsed.kind, "host": parsed.host, "path": parsed.path, "repo": None}
@@ -190,7 +205,7 @@ def describe_model(ref: str) -> dict[str, Any]:
         facts = _inspect_folder(found[0]) if found and (found[1] or parsed.revision) else None
         if facts is None or facts["state"] in {"missing", "not_a_model"}:
             return {**_NO_FACTS, **out, "state": "not_downloaded"}
-        return {**facts, **out}
+        return {**facts, **out, "path": str(found[0].resolve())}
     folder = Path(parsed.path)
     out["repo"] = _repo_of(folder)
     if not text.startswith(("/", "~")):
@@ -202,28 +217,29 @@ def describe_model(ref: str) -> dict[str, Any]:
 
 
 def _run_models(store: Any) -> Iterator[dict[str, Any]]:
+    """Models of recent runs that still exist. A cached Hugging Face model has its name as `ref`, not its cache folder."""
     try:
-        rows = store.list_run_summaries(limit=MAX_RUNS)
+        rows = [row for row in store.list_run_summaries(limit=MAX_RUNS) if row.get("mode") != "results_diff"]
     except Exception:  # a damaged run list must not hide the other models
         return
-    seen: set[str] = set()
+    used: dict[str, dict[str, Any]] = {}
     for row in rows:
-        if row.get("mode") == "results_diff":
-            continue
         for ref in (str(row.get("model_a") or "").strip(), str(row.get("model_b") or "").strip()):
-            if not ref or ref in seen or ref.startswith("results:"):
-                continue
-            seen.add(ref)
-            try:
-                model = describe_model(ref)
-            except ValueError:  # an SSH host that is not valid
-                continue
-            if model["state"] == "missing":
-                continue
-            if model["state"] == "not_downloaded":
-                model["state"] = "unknown"  # it can also be a relative folder that a terminal used
-            # Keep the text of the run, so that the page can match the two.
-            yield {**model, "ref": ref, "source": "run", "last_used": row.get("created_at") or row.get("updated_at")}
+            if ref and not ref.startswith("results:"):
+                use = used.setdefault(ref, {"last_used": row.get("created_at") or row.get("updated_at"), "has_loaded": False})
+                use["has_loaded"] = use["has_loaded"] or row.get("status") == "completed"
+    for ref, use in used.items():
+        try:
+            model = describe_model(ref)
+        except (ValueError, OSError, RuntimeError):  # a host or a home folder that is not valid
+            continue
+        if model["state"] == "missing" or (model["state"] == "not_downloaded" and not use["has_loaded"]):
+            continue
+        if model["state"] == "not_downloaded":
+            model["state"] = "unknown"  # it can also be a relative folder that a terminal used
+        if model["kind"] == "local" and (name := _hub_ref(Path(model["path"]))):
+            model.update(ref=name, kind="hf_hub")
+        yield {**model, "source": "run", "last_used": use["last_used"]}
 
 
 def _neighbors(folders: list[Path]) -> Iterator[dict[str, Any]]:
@@ -236,6 +252,8 @@ def _neighbors(folders: list[Path]) -> Iterator[dict[str, Any]]:
         except OSError:
             continue
         for child in children:
+            if not (child / "config.json").is_file() and not (child / "adapter_config.json").is_file():
+                continue
             facts = _inspect_folder(child)
             if facts["is_lm"] or facts["is_lora"]:
                 yield {**facts, "ref": str(child), "kind": "local", "host": None, "path": str(child), "repo": None, "source": "folder"}
@@ -247,7 +265,7 @@ def list_models(store: Any) -> list[dict[str, Any]]:
     seen: set[str] = set()
 
     def add(model: dict[str, Any]) -> None:
-        key = os.path.realpath(model["path"]) if model["kind"] == "local" or model["source"] == "hf_cache" else model["ref"]
+        key = model["ref"] if model["kind"] == "ssh" else os.path.realpath(model["path"])
         keys = {key, model["ref"]}
         if not keys & seen:
             models.append({"last_used": None, **model})
@@ -274,7 +292,8 @@ def browse_folder(host: str, path: str) -> dict[str, Any]:
 
     folder = Path(os.path.expanduser(path))
     if not folder.is_dir():
-        return {"host": host, "path": path, "exists": False, "entries": []}
+        nearest = next((p for p in folder.absolute().parents if p.is_dir()), Path("/"))
+        return {"host": host, "path": path, "exists": False, "nearest": str(nearest), "entries": []}
     os.scandir(folder).close()  # raises if this user cannot read it
     entries = browse_remote_dir(None, path=path)
     for entry in entries:

@@ -1584,14 +1584,28 @@ def test_model_list_has_each_model_once_and_finds_neighbors(model_client: tuple[
     store.save_run(remote)
 
     models = {m["ref"]: m for m in client.get("/api/models/recent").json()["models"]}
+    # The cache folder of the run has its Hugging Face name, which an adapter also uses for its base.
     assert set(models) == {
-        str(snapshot), "h100:runs/a", str(run_dir / "checkpoint-500"), str(run_dir / "checkpoint-1000"), str(adapter),
+        "org/base", "h100:runs/a", str(run_dir / "checkpoint-500"), str(run_dir / "checkpoint-1000"), str(adapter),
     }
-    assert models[str(snapshot)]["repo"] == "org/base"
+    assert models["org/base"]["path"] == str(snapshot.resolve())
+    assert models["org/base"]["last_used"] == bundle.created_at
     assert models["h100:runs/a"]["state"] == "unknown"
     assert models[str(run_dir / "checkpoint-1000")]["last_used"] is None
     lora = models[str(adapter)]
     assert (lora["is_lora"], lora["base"], lora["size_bytes"], lora["state"]) == (True, "org/base", 7, "ready")
+
+
+def test_model_list_skips_names_that_only_failed(model_client: tuple[TestClient, RunStore]) -> None:
+    client, store = model_client
+    for run_id, status, name in (("run_bad", "failed", "org/typo"), ("run_good", "completed", "org/worked")):
+        bundle = _make_rich_bundle(run_id)
+        bundle.status = status  # type: ignore[assignment]
+        bundle.model_a = bundle.model_b = ModelRef(raw=name, kind="hf_hub", path=name)
+        store.save_run(bundle)
+    models = client.get("/api/models/recent").json()["models"]
+    # It can also be a relative folder of a terminal, so the list does not say that it is not downloaded.
+    assert [(m["ref"], m["state"]) for m in models] == [("org/worked", "unknown")]
 
 
 def test_describe_model_for_each_kind_of_text(model_client: tuple[TestClient, RunStore], tmp_path: Path) -> None:
@@ -1610,6 +1624,7 @@ def test_describe_model_for_each_kind_of_text(model_client: tuple[TestClient, Ru
         return res.json()
 
     assert describe("org/base")["state"] == "ready"
+    assert describe("org/base")["path"] == describe(f"{tmp_path}/hub/models--org--base/snapshots/{'c' * 40}")["path"]
     assert describe(f"org/base@{'c' * 40}")["state"] == "ready"
     assert describe("org/base@v2")["state"] == "not_downloaded"
     assert describe("org/other")["state"] == "not_downloaded"
@@ -1619,6 +1634,8 @@ def test_describe_model_for_each_kind_of_text(model_client: tuple[TestClient, Ru
     assert describe(str(tmp_path / "nope"))["state"] == "missing"
     assert describe(str(tmp_path / "notes.txt"))["state"] == "file"
     assert describe(str(unmerged))["state"] == "unknown"  # the setup check explains these
+    (unmerged / "config.json").unlink()
+    assert describe(str(unmerged))["state"] == "unknown"
     assert client.get("/api/models/describe", params={"ref": ""}).status_code == 422
     assert client.get("/api/models/describe", params={"ref": "org/base"}, headers={"X-DiffLens-Token": "x"}).status_code == 401
 
@@ -1640,7 +1657,9 @@ def test_browse_tells_an_empty_folder_from_a_missing_one(
     assert (entries["ckpt"]["model_type"], entries["ckpt"]["state"]) == ("llama", "ready")
     assert not entries["empty"]["is_checkpoint"]
     assert browse(tmp_path / "runs" / "ckpt")["folder"]["state"] == "ready"
-    assert (browse(tmp_path / "runs" / "empty")["exists"], browse(tmp_path / "nope")["exists"]) == (True, False)
+    assert browse(tmp_path / "runs" / "empty")["exists"] is True
+    missing = browse(tmp_path / "nope" / "deeper")
+    assert (missing["exists"], missing["nearest"]) == (False, str(tmp_path))
 
     if os.name == "posix" and os.geteuid() != 0:
         (tmp_path / "runs" / "empty").chmod(0)
@@ -1648,6 +1667,13 @@ def test_browse_tells_an_empty_folder_from_a_missing_one(
             assert client.get("/api/hosts/local/browse", params={"path": str(tmp_path / "runs" / "empty")}).status_code == 403
         finally:
             (tmp_path / "runs" / "empty").chmod(0o755)
+
+    def fail(host: str, path: str = "~") -> None:
+        raise RuntimeError(f"Failed to browse '{host}:{path}': ssh: connection refused")
+
+    monkeypatch.setattr(ssh_mod, "browse_remote_dir", fail)
+    error = client.get("/api/hosts/h100/browse", params={"path": "/x"})
+    assert (error.status_code, error.json()["detail"]) == (502, "ssh: connection refused")
 
     # The remote script gives the same answer for both, so the page must not claim either.
     monkeypatch.setattr(ssh_mod, "browse_remote_dir", lambda host, path="~": [])
