@@ -158,6 +158,9 @@ FL.RunView = class RunView {
       text, count > 0 && h("span", { class: "badge is-warn" }, count), icon("chevron", "caret"));
     const broke = run.prompts.filter((p) => p.check_delta === "pass->fail").length;
     const canRerun = this.isLiveHost && run.mode === "gpu_diff" && !this.isRunning && broke > 0 && this.host.onRerunRegressions;
+    // A live run draws the strip again for each prompt, so give the focus back to the same control.
+    const focused = this.els.story.contains(document.activeElement) && document.activeElement;
+    const focusKey = focused && (focused.dataset.panel ? `[data-panel="${focused.dataset.panel}"]` : focused.dataset.filter ? `[data-filter="${focused.dataset.filter}"]` : null);
 
     FL.fill(this.els.story,
       h("div", { class: "story-strip" },
@@ -173,14 +176,13 @@ FL.RunView = class RunView {
         story.takeaways.length > 0 && h("ul", { class: "takeaways" }, story.takeaways.map((item) => h("li", null, point(item)))),
         remedies,
         hasSummary ? h("details", { class: "fold", open: this.isRunDetailsOpen, ontoggle: (ev) => { this.isRunDetailsOpen = ev.target.open; } }, h("summary", null, icon("chevron", "twist"), "Run details"), this.runDetails()) : this.runDetails()));
+    if (focusKey) this.els.story.querySelector(focusKey)?.focus({ preventScroll: true });
   }
 
-  /** Open one part under the story strip, or none. The strip draws again, so give the focus back to its button. */
+  /** Open one part under the story strip, or none. */
   setPanel(panel) {
-    const key = document.activeElement?.dataset.panel;
     this.state.panel = panel;
     this.renderStory();
-    if (key) this.els.story.querySelector(`[data-panel="${key}"]`)?.focus();
   }
 
   remedies() {
