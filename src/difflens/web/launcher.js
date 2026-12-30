@@ -36,6 +36,13 @@ FL.Launcher = class Launcher {
     this.checkTurn = 0;
     this.doctorTurn = 0;
     this.build();
+    window.addEventListener("pointerdown", () => { this.isPressed = true; }, true);
+    for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, () => setTimeout(() => {
+      this.isPressed = false;
+      if (this.isLate) { this.isLate = false; this.renderAll(); }
+    }), true);
+    // An empty page starts in Model A. The app shows the page by changing `hidden`.
+    new MutationObserver(() => this.focusFirst()).observe(root, { attributes: true, attributeFilter: ["hidden"] });
     // The native window adds its file dialog after the page loads. A browser cannot give the path of a file.
     FL.desktop.onReady(() => root.querySelectorAll(".pick-file").forEach((button) => { button.hidden = false; }));
   }
@@ -61,12 +68,13 @@ FL.Launcher = class Launcher {
     const pair = (first, second, label, onclick) => h("div", { class: "card" }, first,
       h("div", { class: "model-divider" }, h("button", { type: "button", class: "btn swap", title: "Swap A and B", "aria-label": label, onclick }, icon("swap"))), second);
     const head = (title, note, ...rest) => h("div", { class: "launch-head" },
-      h("div", null, h("h1", { class: "launch-title" }, title), typeof note === "string" ? h("p", { class: "guide-note" }, note) : note), h("div", { class: "spacer" }), rest);
+      h("div", null, h("h1", { class: "launch-title" }, title), note && h("p", { class: "hint" }, note)), h("div", { class: "spacer" }), rest);
 
     // Models
     el.machine = h("p", { class: "hint run-on" });
     const source = {
-      models: () => this.models, hosts: () => this.hosts, hostName: (host) => this.hostName(host), api: this.app.api, reload: () => this.loadModels(),
+      models: (picker) => { const host = picker ? this.limitOf(picker) : null; return host ? this.models.filter((m) => m.repo || FL.models.hostOf(m.ref) === host) : this.models; },
+      limit: (picker) => this.limitOf(picker), hosts: () => this.hosts, hostName: (host) => this.hostName(host), api: this.app.api, reload: () => this.loadModels(),
       takenBy: (ref, picker) => [["modelA", "a"], ["modelB", "b"]].find(([name]) => el[name] !== picker && el[name].value === ref)?.[1],
     };
     const model = (name, letter, role) => {
@@ -124,7 +132,7 @@ FL.Launcher = class Launcher {
       h("div", { class: "setup-foot" }, el.launchNote, el.launch));
 
     el.checkpoints = h("form", { class: "launch-form", novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.launch(); } },
-      head("Compare two models", "Model A is your baseline. Model B is the change you want to test.", el.machine),
+      head("Compare two models", null, el.machine),
       h("div", { class: "launch-main" },
         el.pairs,
         pair(model("modelA", "a", "Baseline"), model("modelB", "b", "Candidate"), "Swap Model A and Model B", () => this.swap()),
@@ -139,19 +147,19 @@ FL.Launcher = class Launcher {
     // Eval files
     const evalFile = (name, letter, role) => {
       const title = `Eval file ${letter.toUpperCase()}`;
-      return side(letter, title, role, box(path(name, title, `/path/to/results_${letter}.jsonl`, "is-large"), this.fileButton(name, `Choose eval file ${letter.toUpperCase()}`, ["JSON Lines (*.jsonl;*.json)"])));
+      return side(letter, title, role, box(path(name, title, `/path/to/results_${letter}.jsonl`, "is-large"), this.fileButton(name, `Choose eval file ${letter.toUpperCase()}`, ["JSON Lines (*.jsonl;*.json)"])), el[`${name}Error`] = h("p", { class: "launch-note is-bad", role: "alert" }));
     };
     el.resultsNote = h("p", { class: "launch-note", role: "status" });
     el.launchResults = h("button", { type: "submit", class: "btn btn-primary btn-large" }, "Compare");
     el.results = h("form", { class: "launch-form", novalidate: true, hidden: true, onsubmit: (ev) => { ev.preventDefault(); this.launchResults(); } },
-      head("Compare eval files", h("p", { class: "hint" }, "Compare two JSONL output files without loading models")),
+      head("Compare eval files", "Compare two JSONL output files without loading models"),
       h("div", { class: "launch-main" },
         pair(evalFile("resultsA", "a", "Baseline"), evalFile("resultsB", "b", "Candidate"), "Swap eval file A and eval file B", () => this.swap("resultsA", "resultsB")),
         h("section", { class: "card prompt-set", "aria-label": "Checks" },
           h("div", { class: "prompt-set-head" }, h("div", null, h("h2", null, "Checks", h("span", { class: "tag" }, " · Optional")),
             h("p", { class: "hint" }, "Add checks from a suite file, or use the results in the files."))),
           h("div", { class: "prompt-set-body" }, box(path("resultsSuite", "Suite file", "/path/to/prompts.jsonl or difflens.yaml", "is-large"),
-            this.fileButton("resultsSuite", "Choose a suite file", ["Suite files (*.jsonl;*.json;*.yaml;*.yml)"]))))),
+            this.fileButton("resultsSuite", "Choose a suite file", ["Suite files (*.jsonl;*.json;*.yaml;*.yml)"])), el.resultsSuiteError = h("p", { class: "launch-note is-bad", role: "alert" })))),
       h("aside", { class: "card setup", "aria-label": "File format" },
         h("div", { class: "setup-head" }, h("h2", null, "File format")),
         h("div", { class: "setup-body" },
@@ -217,6 +225,12 @@ FL.Launcher = class Launcher {
     this.changed();
   }
 
+  /** The machine that has the files of the other models, or null when they work on any machine. */
+  limitOf(picker) {
+    const { modelA, modelB } = this.el;
+    return [modelA, modelB].filter((other) => other !== picker).map((other) => FL.models.hostOf(other.value)).find(Boolean) ?? null;
+  }
+
   hostName(host) { return host === "local" ? this.localName : host; }
 
   setGpus(gpus) {
@@ -251,7 +265,7 @@ FL.Launcher = class Launcher {
     const gpu = report.gpus?.length ? FL.plural(report.gpus.length, "GPU") : "no GPU, so it runs on the CPU";
     this.machineNote = report.ok
       ? { text: ["Ready", gpu, report.packages?.torch && `torch ${report.packages.torch}`, FL.isNum(report.free_disk_gb) && `${Math.round(report.free_disk_gb)} GB of disk free`].filter(Boolean).join(", ") }
-      : { text: report.error || "Not ready", isBad: true };
+      : { ...FL.models.sshProblem(host, report.error || "Not ready"), isBad: true };
     this.renderMachine();
     this.renderAdvanced();
   }
@@ -261,7 +275,8 @@ FL.Launcher = class Launcher {
     const { machine, machineNote: note } = this;
     // Without SSH machines there is no question, and the sidebar has the name of this one.
     this.el.machine.hidden = machine === null || (machine === "local" && this.hosts.length < 2);
-    FL.fill(this.el.machine, "Runs on ", h("b", null, this.hostName(machine)), note && h("span", { class: note.isBad ? "is-warn" : "" }, ` · ${note.text}`));
+    FL.fill(this.el.machine, note?.isBad ? h("span", { class: "is-warn", title: note.detail }, note.text)
+      : ["Runs on ", h("b", null, this.hostName(machine)), note && ` · ${note.text}`]);
   }
 
   // ---------------------------------------------------------------- models
@@ -299,12 +314,31 @@ FL.Launcher = class Launcher {
       } catch { /* the setup check says what is wrong */ }
       this.asked.delete(ref);
       this.known.set(ref, model);
-      this.renderModels();
+      this.matchBase();
+      this.renderAll();
       this.renderAdvanced();
       return model;
     };
     if (!this.asked.has(ref)) this.asked.set(ref, ask());
     return this.asked.get(ref);
+  }
+
+  /** The name that the list has for the files at `ref`, so that a cache folder of an old run becomes its Hugging Face name. */
+  listed(ref) { return this.models.find((m) => m.kind === "hf_hub" && m.path === ref)?.ref ?? ref; }
+
+  /**
+   * Write the base of an adapter the way the adapter does, if both texts mean the same files. The setup check compares
+   * the texts, so without this it says that the adapter has a different base.
+   */
+  matchBase() {
+    const { modelA, modelB } = this.el;
+    for (const [adapter, other] of [[modelB, modelA], [modelA, modelB]]) {
+      const base = this.known.get(adapter.value)?.base;
+      if (!base || !other.value || other.value === base) continue;
+      const path = this.known.get(other.value)?.path;
+      const known = this.learn(base);
+      if (path && known?.path === path) { other.value = base; this.changed(); }
+    }
   }
 
   /** Forget the models that were not complete, because a download or a training run can finish them. */
@@ -314,7 +348,7 @@ FL.Launcher = class Launcher {
   async pick(name, chosen) {
     const { el } = this;
     const other = el[name === "modelA" ? "modelB" : "modelA"];
-    let ref = await this.fullRef(chosen);
+    let ref = this.listed(await this.fullRef(chosen));
     this.forget();
     const cached = this.known.get(ref);
     // Another machine does not have this cache folder, but it can get the same revision from Hugging Face.
@@ -324,6 +358,13 @@ FL.Launcher = class Launcher {
     // An adapter is almost always compared with the model it was trained on.
     if (name === "modelB" && model?.is_lora && model.base && !el.modelA.value) this.setModel("modelA", model.base);
     if (el[name].value === ref && el[name].el.contains(document.activeElement)) this.next({ canStart: false });
+  }
+
+  /** Put the focus in Model A of an empty page, unless the user is somewhere else. */
+  focusFirst() {
+    const { modelA, modelB } = this.el;
+    const isFree = document.activeElement === document.body || document.activeElement?.closest("#new-comparison");
+    if (!this.root.hidden && this.mode === "checkpoints" && !modelA.value && !modelB.value && isFree) modelA.focus();
   }
 
   /** Go to the empty model, or start. `launch` waits for the setup check and stops if it finds a problem. */
@@ -339,7 +380,7 @@ FL.Launcher = class Launcher {
   }
 
   /** What makes a model the same one in two runs. A Hugging Face model can be a cache path or a name. */
-  static idOf(ref) { return /models--[^/]+\/snapshots\//.test(ref) ? FL.modelName(ref) : ref.replace(/(.)\/+$/, "$1"); }
+  static idOf(ref) { return /models--[^/]+\/snapshots\//.test(ref) ? FL.modelName(ref) : ref.replace(/(.)\/+$/, "$1").replace(/@[0-9a-f]{40}$/, ""); }
 
   /** Called at the start and each time a picker opens, because a training run can add models at any time. */
   async loadModels() {
@@ -376,7 +417,7 @@ FL.Launcher = class Launcher {
       if (mode !== "results_diff" && ids.every((id) => known.has(id)) && !pairs.has(ids.join("\n"))) pairs.set(ids.join("\n"), [a, b]);
     }
     const pick = async (a, b) => {
-      [el.modelA.value, el.modelB.value] = await Promise.all([this.fullRef(a), this.fullRef(b)]);
+      [el.modelA.value, el.modelB.value] = (await Promise.all([this.fullRef(a), this.fullRef(b)])).map((ref) => this.listed(ref));
       this.changed();
       el.launch.focus();
     };
@@ -389,13 +430,18 @@ FL.Launcher = class Launcher {
         side("a"), h("span", { class: "truncate" }, nameIn(a, b)), side("b"), h("span", { class: "truncate" }, nameIn(b, a)))));
   }
 
+  /** True for a Hugging Face model whose files are not all here, so the setup check could not read them. */
+  isUnchecked(ref) {
+    const model = this.known.get(ref);
+    return this.machine === "local" && model?.kind === "hf_hub" && ["not_downloaded", "partial", "no_weights"].includes(model.state);
+  }
+
   /** What is known about one model: from its files, and from the setup check when that is done. */
   factsOf(ref, info, side) {
     const { models } = FL;
     const isHub = models.hostOf(ref) === null;
     const local = this.known.get(ref) || {};
-    // The size and the download are facts about this machine.
-    const known = isHub && this.machine !== "local" ? { ...local, state: "unknown", size_bytes: null } : local;
+    const known = this.machine === "local" ? local : models.elsewhere(local);
     const isRead = Boolean(info && (info.architecture || info.model_type || info.format === "lora_adapter"));
     const isMissing = info && !info.exists && this.checked.report.findings.some((f) => f.code === "CHECKPOINT_NOT_FOUND" && f.side === side);
     const problem = models.problem(known) || (isMissing && !isHub ? "No folder at this path" : null);
@@ -405,6 +451,7 @@ FL.Launcher = class Launcher {
       facts: [
         ...models.facts({ ...known, ...(isRead && { is_lora: info.format === "lora_adapter", base: info.base_model_name_or_path || known.base, model_type: info.model_type || info.architecture }) }),
         info?.lora_r && `rank ${info.lora_r}`, info?.num_hidden_layers && `${info.num_hidden_layers} layers`,
+        this.isUnchecked(ref) && "Checked when the run starts",
         params && `${params < 1 ? `${Math.round(params * 1000)}M` : `${FL.num(params, 1)}B`} parameters`,
       ].filter(Boolean),
     };
@@ -503,8 +550,11 @@ FL.Launcher = class Launcher {
     return FL.explain.checkRows({ original_prompt: p, checks_a: outcomes, checks_b: [] }).map((r) => r.asks);
   }
 
-  /** Set the form from a finished run. `prompts` is "run" for its regressions or "same" for all of its prompts. */
-  prefillFromRun(run, prompts) {
+  /**
+   * Set the form from a run. `prompts` is "run" for its regressions or "same" for all of its prompts. `options` replaces
+   * options of the run, for example `{ sequential: true }` after a run that needed too much memory.
+   */
+  prefillFromRun(run, prompts, { sequential } = {}) {
     const { el } = this;
     this.setMode("checkpoints");
     this.fromRun = run;
@@ -518,6 +568,7 @@ FL.Launcher = class Launcher {
     const dtype = { "torch.bfloat16": "bf16", "torch.float16": "fp16", "torch.float32": "fp32" }[meta.dtype] || meta.dtype; // the engine stores the torch name
     if (["bf16", "fp16", "fp32"].includes(dtype)) el.dtype.value = dtype;
     el.sequential.checked = (meta.strategy || run.preflight?.execution_plan?.strategy) === "sequential" || Boolean(meta.sequential);
+    if (sequential !== undefined) el.sequential.checked = sequential;
     el.trustRemoteCode.checked = Boolean(meta.trust_remote_code);
     const { sampling } = run;
     if (sampling) {
@@ -528,7 +579,10 @@ FL.Launcher = class Launcher {
     }
     // The models have the same path after a new training run, so a saved result can look current.
     el.force.checked = true;
-    this.setSuiteKind(prompts);
+    // A run that failed early has no prompts.
+    const hasPrompts = (run.prompts || []).length > 0;
+    if (!hasPrompts) this.app.notify("That run has no saved prompts, so the built-in prompts are set.");
+    this.setSuiteKind(hasPrompts ? prompts : "smoke");
     this.changed();
   }
 
@@ -554,12 +608,15 @@ FL.Launcher = class Launcher {
     this.launchError = null;
     this.findMachine();
     for (const name of ["modelA", "modelB", "base"]) this.learn(this.el[name].value);
+    this.matchBase();
     this.preflight();
     this.renderAdvanced();
     this.renderAll();
   }
 
   renderAll() {
+    // The text box of a picker commits when the mouse goes down on another control. That control must stay until the click.
+    if (this.isPressed) { this.isLate = true; return; }
     this.renderMachine();
     this.renderModels();
     this.renderCheck();
@@ -619,13 +676,16 @@ FL.Launcher = class Launcher {
       return;
     }
 
-    const summary = FL.explain.summarizePreflight(report);
-    const [mark, tone] = { bad: ["cross-circle", "is-bad"], warn: ["alert", "is-warn"], neutral: ["check-circle", "is-good"] }[summary.tone];
+    // For a model that is not here, the line at the top says more than the finding.
+    const summary = FL.explain.summarizePreflight({ ...report, findings: report.findings.filter((f) => f.code !== "HF_HUB_UNVERIFIED_OFFLINE") });
+    const waiting = [["Model A", el.modelA.value], ["Model B", el.modelB.value]].filter(([, ref]) => this.isUnchecked(ref)).map(([name]) => name);
+    const isWaiting = waiting.length > 0 && summary.tone !== "bad";
+    const [mark, tone] = isWaiting ? ["info", "muted"] : { bad: ["cross-circle", "is-bad"], warn: ["alert", "is-warn"], neutral: ["check-circle", "is-good"] }[summary.tone];
     // Memory has its own section, so findings about loading go there.
     const speed = summary.groups.find((g) => g.scope === "speed");
     FL.fill(el.checkBody, meter,
-      h("p", { class: "setup-verdict" }, icon(mark, tone), summary.headline),
-      h("p", { class: "guide-note" }, FL.explain.GUIDE_NOTES.setup),
+      h("p", { class: "setup-verdict" }, icon(mark, tone), isWaiting ? `${waiting.join(" and ")} ${waiting.length > 1 ? "need" : "needs"} a download` : summary.headline),
+      isWaiting && h("p", { class: "hint" }, `${waiting.length > 1 ? "They are" : "It is"} downloaded and checked when the run starts.`),
       summary.groups.filter((g) => g !== speed).map((g) => this.findingGroup(g)),
       this.memory(report, speed),
       this.fileTable(report.model_a, report.model_b));
@@ -644,15 +704,15 @@ FL.Launcher = class Launcher {
     return h("li", null, h("details", { class: "finding", open: isOpen },
       h("summary", null, icon(mark, tone), h("span", null, f.title), icon("chevron", "twist")),
       h("div", { class: "finding-body" },
-        f.meaning && h("p", { class: "finding-text" }, f.meaning),
-        f.fix && f.fix !== f.meaning && h("p", { class: "finding-text is-raw" }, f.fix),
+        h("p", { class: "finding-text" }, f.meaning || f.fix),
         h("p", { class: "finding-text is-raw" }, h("code", null, f.code), " ", FL.arrows(f.raw)))));
   }
 
   memory(report, speed) {
     const { h, num } = FL;
     // Without both models the estimate is too low, so show it only for a run that can start or that needs too much memory.
-    const isUseful = report.execution_plan?.estimated_peak_vram_gb > 0 && (!this.isBlocked(report) || report.vram_error);
+    const isKnown = !report.findings.some((f) => f.code === "VRAM_ESTIMATE_UNKNOWN");
+    const isUseful = isKnown && report.execution_plan?.estimated_peak_vram_gb > 0 && (!this.isBlocked(report) || report.vram_error);
     const plan = isUseful ? report.execution_plan : null;
     if (!plan && !speed) return null;
     const strategies = { dual: "Loads both models at once.", lora_hot_swap: "Loads the base once and switches the adapter.", sequential: "Loads one model at a time.", cpu: "Runs on the CPU, which is slow." };
@@ -690,6 +750,8 @@ FL.Launcher = class Launcher {
 
   fileTable(a, b) {
     const { h, num } = FL;
+    /** Text that breaks between its parts, as in `hf_|safetensors` and `Llama|For|Causal|LM`. */
+    const breakable = (text) => String(text).split(/(?<=[_/-])|(?<=[a-z])(?=[A-Z])/).flatMap((part, i) => (i ? [h("wbr"), part] : [part]));
     const rows = [
       ["Format", (m) => m.format], ["Architecture", (m) => m.architecture], ["Layers", (m) => m.num_hidden_layers], ["Hidden size", (m) => m.hidden_size],
       ["Vocabulary", (m) => m.vocab_size], ["Parameters", (m) => (m.estimated_params_b ? `${num(m.estimated_params_b, 2)}B` : null)],
@@ -700,7 +762,7 @@ FL.Launcher = class Launcher {
     return rows.length > 0 && h("details", { class: "files" }, h("summary", null, FL.icon("chevron", "twist"), "Compare the model files"),
       h("table", { class: "file-table" },
         h("thead", null, h("tr", null, h("th", null, h("span", { class: "sr" }, "Property")), h("th", null, "A"), h("th", null, "B"))),
-        h("tbody", null, rows.map(([label, x, y]) => h("tr", { class: String(x) === String(y) ? "" : "is-changed" }, h("th", null, label), h("td", null, x), h("td", null, y))))));
+        h("tbody", null, rows.map(([label, x, y]) => h("tr", { class: String(x) === String(y) ? "" : "is-changed" }, h("th", null, label), h("td", null, breakable(x)), h("td", null, breakable(y)))))));
   }
 
   // ---------------------------------------------------------------- advanced options
@@ -764,6 +826,7 @@ FL.Launcher = class Launcher {
       return counts.blocks ? `${FL.plural(counts.blocks, "problem")} to fix above.` : "The check failed.";
     }
     if (this.suiteKind === "file" && !el.suite.value.trim()) return "Choose a suite file.";
+    if (this.suiteKind === "same" && !this.fromRun.prompts?.length) return "That run has no prompts. Choose other prompts.";
     if (this.suiteKind === "run" && !this.fromRun.prompts.some((p) => p.check_delta === "pass->fail")) return "That run has no regressions. Choose other prompts.";
     return null;
   }
@@ -812,8 +875,20 @@ FL.Launcher = class Launcher {
     const blocker = !a || !b ? (a ? "Choose eval file B." : b ? "Choose eval file A." : "Choose two eval files.") : null;
     el.launchResults.disabled = this.isLaunching || blocker !== null;
     el.launchResults.textContent = this.isLaunching ? "Comparing" : "Compare";
-    el.resultsNote.classList.toggle("is-bad", Boolean(this.resultsError));
-    el.resultsNote.textContent = this.resultsError || blocker || "";
+    const at = this.resultsError && this.fieldOf(this.resultsError);
+    for (const name of ["resultsA", "resultsB", "resultsSuite"]) el[`${name}Error`].textContent = name !== at ? "" : /No such file/.test(this.resultsError) ? "There is no file at this path." : this.resultsError;
+    el.resultsNote.classList.toggle("is-bad", Boolean(this.resultsError) && !at);
+    el.resultsNote.textContent = at ? "Fix the file above." : this.resultsError || blocker || "";
+  }
+
+  /** The field whose file an error names, by its path or else by its file name. Null when that is not clear. */
+  fieldOf(error) {
+    const files = ["resultsA", "resultsB", "resultsSuite"].map((name) => [name, this.el[name].value.trim()]).filter(([, path]) => path);
+    for (const textOf of [(path) => path, (path) => path.split("/").pop()]) {
+      const named = files.filter(([, path]) => textOf(path) && error.includes(textOf(path)));
+      if (named.length === 1) return named[0][0];
+    }
+    return null;
   }
 
   async launchResults() {

@@ -84,11 +84,20 @@ FL.models = (() => {
     return [
       model.is_lora ? `Adapter${model.base ? ` on ${shortName(model.base)}` : ""}` : model.model_type,
       size(model.size_bytes),
-      model.kind === "hf_hub" && { not_downloaded: "Not downloaded yet", partial: "Partly downloaded", no_weights: "Weights not downloaded yet" }[model.state],
+      model.kind === "hf_hub" && { not_downloaded: "Not downloaded", partial: "Partly downloaded", no_weights: "Weights not downloaded" }[model.state],
     ].filter(Boolean);
   }
 
-  return { HF_URL, HUB_NAME, parsePath, hostOf, shortName, shortPath, place, placeParts, factLine, problem, facts };
+  /** A Hugging Face model as another machine sees it. The size and the download are facts about this one. */
+  const elsewhere = (model) => (model.kind === "hf_hub" ? { ...model, state: "unknown", size_bytes: null } : model);
+
+  /** An SSH error in one short line, with the original as `detail`. */
+  function sshProblem(host, detail) {
+    const isOffline = /^ssh:|connection (?:refused|closed|reset|timed out)|timed out|could not resolve|no route to host|permission denied \(|host key/i.test(detail);
+    return { text: isOffline ? `Can’t reach ${host}` : `${host} gave an error`, detail };
+  }
+
+  return { HF_URL, HUB_NAME, parsePath, hostOf, shortName, shortPath, place, placeParts, factLine, problem, facts, elsewhere, sshProblem };
 })();
 
 FL.ModelPicker = class ModelPicker {
@@ -96,7 +105,8 @@ FL.ModelPicker = class ModelPicker {
   static count = 0;
 
   /**
-   * `source` has the lists: `models()`, `hosts()`, `hostName(host)`, `takenBy(ref, picker)`, `reload()` and `api(path)`.
+   * `source` has the lists: `models(picker)`, `hosts()`, `hostName(host)`, `takenBy(ref, picker)`, `reload()` and
+   * `api(path)`. `limit(picker)` is the machine that the other model needs, or null. It leaves out models on other machines.
    * `onPick(ref)` gets each new choice, and `onEnter()` runs for Enter on a closed field that has a model.
    * An `isOptional` field has a button that empties it.
    */
@@ -334,8 +344,11 @@ FL.ModelPicker = class ModelPicker {
     this.mark(again >= 0 ? again : first);
   }
 
+  /** Show a line above the list. `message` is a text, or `{ text, detail }` with a detail that opens on a click. */
   say(message, isBad = false) {
-    FL.fill(this.message, message && [isBad && FL.icon("alert"), message]);
+    const { h, icon } = FL;
+    FL.fill(this.message, message && [isBad && icon("alert"), message.detail
+      ? h("details", null, h("summary", null, message.text, icon("chevron", "twist")), h("p", { class: "finding-text" }, message.detail)) : message]);
     this.message.hidden = !message;
     this.message.classList.toggle("is-bad", isBad);
   }
@@ -389,8 +402,9 @@ FL.ModelPicker = class ModelPicker {
 
   // ---------------------------------------------------------------- rows
 
-  modelRow(model) {
+  modelRow(entry) {
     const { models, timeAgo } = FL;
+    const model = this.isRemote ? models.elsewhere(entry) : entry;
     const when = model.last_used ? timeAgo(model.last_used) : model.kind === "local" && !model.repo && model.saved_at ? `saved ${timeAgo(model.saved_at)}` : "";
     const problem = models.problem(model);
     return {
@@ -438,8 +452,11 @@ FL.ModelPicker = class ModelPicker {
 
   /** All models in groups, or the ones that match each word of `text`. `where` is set for a machine that is not in the SSH config. */
   searchGroups(text, where) {
-    const models = this.source.models();
-    if (!text) return this.allGroups(models);
+    const models = this.source.models(this);
+    const limit = this.source.limit(this);
+    this.isRemote = limit !== null && limit !== "local";
+    const note = models.length < this.source.models().length ? `Only models that ${this.source.hostName(limit)} can use, because the other model is there.` : null;
+    if (!text) return this.allGroups(models, note);
     const words = text.toLowerCase().split(/\s+/);
     const isExact = where || FL.models.HUB_NAME.test(text);
     const found = [];
@@ -457,23 +474,23 @@ FL.ModelPicker = class ModelPicker {
     const typed = canUse && this.typedRow(text, where, Boolean(isExact));
     const rows = [...found.map(([, m]) => this.modelRow(m)), ...hosts.map((x) => this.hostRow(x))];
     return {
-      message: rows.length || typed ? null : `No model here matches “${text}”. Type org/model to use one from Hugging Face.`,
+      message: rows.length || typed ? note : `No model here matches “${text}”. Type org/model to use one from Hugging Face.`,
       groups: [{ rows: typed ? [typed, ...rows] : rows }],
     };
   }
 
-  allGroups(models) {
+  allGroups(models, note) {
     const recent = models.filter((m) => m.last_used).slice(0, ModelPicker.RECENT);
     const rest = models.filter((m) => !recent.includes(m));
     const isHere = (m) => m.kind !== "ssh";
     const groups = [
-      ["Recent", recent], [`On ${this.source.hostName("local").replace(/^This/, "this")}`, rest.filter((m) => isHere(m) && !m.is_lora)],
+      ["Recent", recent], [this.isRemote ? "From Hugging Face" : `On ${this.source.hostName("local").replace(/^This/, "this")}`, rest.filter((m) => isHere(m) && !m.is_lora)],
       ["Adapters", rest.filter((m) => isHere(m) && m.is_lora)], ["On SSH machines", rest.filter((m) => !isHere(m))],
     ].map(([title, list]) => ({ title, rows: list.map((m) => this.modelRow(m)) }));
     const rows = groups.flatMap((g) => g.rows);
     const chosen = rows.findIndex((row) => row.isChosen);
     return {
-      message: models.length ? null : "No models found on this machine. Choose a folder, or type org/model to use one from Hugging Face.",
+      message: models.length || note ? note : "No models found on this machine. Choose a folder, or type org/model to use one from Hugging Face.",
       groups, first: chosen >= 0 ? chosen : Math.max(0, rows.findIndex((row) => !row.takenBy)),
     };
   }
@@ -492,8 +509,8 @@ FL.ModelPicker = class ModelPicker {
     const isFolder = known?.kind === "local";
     if (!isExact && (!isFolder || known.state === "missing")) return null;
     const { models } = FL;
-    const facts = !known ? ["Looking on this machine"] : where ? [`On ${where.host}. It is checked after you pick it`]
-      : isFolder ? [...models.facts(known), models.problem(known)] : known.state === "not_downloaded" ? ["From Hugging Face", "Not downloaded yet"] : ["From Hugging Face", ...models.facts(known)];
+    const facts = !known ? ["From Hugging Face"] : where ? [`On ${where.host}. It is checked after you pick it`]
+      : isFolder ? [...models.facts(known), models.problem(known)] : ["From Hugging Face", ...models.facts(this.isRemote ? models.elsewhere(known) : known)];
     return { key: "typed", name: `Use ${isFolder ? models.shortPath(known.ref) : text}`, icon: isFolder ? "folder" : "plus", title: isFolder ? known.ref : text, facts: facts.filter(Boolean), run: () => this.pick(isFolder ? known.ref : text) };
   }
 
@@ -515,9 +532,13 @@ FL.ModelPicker = class ModelPicker {
     const useRow = (ref, facts, title) => ({ key: "typed", name: title, icon: "plus", title: ref, facts, run: () => this.pick(ref) });
     if (listing.error) {
       const ref = this.typedRef();
-      return { message: listing.error, isBad: true, groups: [{ rows: ref ? [useRow(ref, ["The folder could not be read"], `Use ${ref}`)] : [] }] };
+      return { message: host === "local" ? listing.error : models.sshProblem(host, listing.error), isBad: true, groups: [{ rows: ref ? [useRow(ref, ["The folder could not be read"], `Use ${ref}`)] : [] }] };
     }
-    if (listing.exists === false) return { message: `There is no folder ${here}`, isBad: true, groups: [] };
+    if (listing.exists === false) {
+      const near = listing.nearest.replace(/\/?$/, "/");
+      const open = { key: "near", name: `Open ${models.shortPath(listing.nearest)}`, icon: "folder", title: listing.nearest, run: () => this.go(near) };
+      return { message: `There is no folder ${here}`, isBad: true, groups: [{ rows: [open] }] };
+    }
 
     const typed = name.toLowerCase();
     const shown = listing.entries.filter((e) => name.startsWith(".") || !e.name.startsWith("."));
@@ -538,20 +559,22 @@ FL.ModelPicker = class ModelPicker {
     const extra = [];
     if (!name) {
       const self = base.replace(/(.)\/$/, "$1");
-      const facts = listing.folder;
-      const isModel = facts && !models.problem(facts) && facts.state !== "unknown";
+      // Another machine does not describe the open folder, but the list of its parent does, if it was open before.
+      const up = ModelPicker.split(folder.slice(0, -1));
+      const entry = this.folders.get(prefix + up.folder)?.entries?.find((e) => e.name === up.name);
+      const facts = listing.folder || (entry?.is_checkpoint ? { ...entry, kind: "ssh" } : null);
+      const isModel = Boolean(facts && facts.state !== "not_a_model" && (facts.is_lora || facts.model_type || entry?.is_checkpoint));
       const isRoot = /^(?:|~|\/|\.\.?)\/?$/.test(folder);
-      const use = !isRoot && useRow(self, facts ? [...models.facts(facts), models.problem(facts)].filter(Boolean) : [], "Use this folder");
+      const canUse = !isRoot && facts?.state !== "not_a_model";
+      const use = canUse && useRow(self, facts && isModel ? [facts.is_lora ? null : "This is a model", ...models.facts(facts), models.problem(facts)].filter(Boolean) : [], "Use this folder");
       if (use && isModel) extra.push(use);
       if (folder !== "/") extra.push({ key: "up", name: "Parent folder", icon: "up", run: () => this.go(prefix + ModelPicker.parentOf(folder)) });
       return {
-        message: rows.length || isRoot ? null : listing.exists ? "No folders inside" : "No folders inside, or the path does not exist",
+        message: rows.length || isRoot || isModel ? null : listing.exists ? "No folders inside" : "No folders inside, or the path does not exist",
         groups: [{ rows: [...extra, ...rows, use && !isModel && use].filter(Boolean) }], first: isModel || !rows.length ? 0 : extra.length,
       };
     }
-    const exact = listing.entries.find((e) => e.name === name);
-    if (exact && !exact.is_checkpoint) extra.push(useRow(base + name, ["No model in this folder"], `Use ${name}`));
-    if (rows.length) return { groups: [{ rows: [...rows, ...extra] }] };
+    if (rows.length) return { groups: [{ rows }] };
     return { message: `There is no folder “${name}” in ${here}`, isBad: true, groups: [] };
   }
 

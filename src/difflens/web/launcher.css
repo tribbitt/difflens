@@ -60,8 +60,10 @@
 }
 @starting-style { .picker-panel { opacity: 0; transform: translateY(-4px); } }
 .picker-panel > [role="listbox"] { display: flex; flex-direction: column; min-height: 0; }
-.picker-message { display: flex; gap: var(--s2); padding: var(--s3) var(--s3) var(--s2); overflow-wrap: anywhere; color: var(--ink-2); }
-.picker-message .icon { margin-top: 2px; }
+.picker-message { display: flex; gap: var(--s2); padding: var(--s3) var(--s3) var(--s2); overflow-wrap: anywhere; font-size: var(--fs-small); line-height: 16px; color: var(--ink-2); }
+.picker-message summary { min-height: 16px; }
+.picker-message .finding-text { margin-top: var(--s1); color: var(--ink-2); }
+.picker-message > .icon { margin-top: 0; }
 .picker-message.is-bad { color: var(--bad); }
 .picker-scroll { min-height: 0; padding: var(--s1); overflow: auto; overscroll-behavior: contain; }
 .picker-scroll:empty { display: none; }
@@ -150,7 +152,8 @@
 .files > summary { width: fit-content; font-size: var(--fs-small); color: var(--ink-3); }
 .files > summary:hover { color: var(--ink); }
 .file-table { margin-top: var(--s2); font-size: var(--fs-small); line-height: 16px; table-layout: fixed; }
-.file-table :is(th, td) { padding: var(--s1) var(--s2) var(--s1) 0; overflow-wrap: anywhere; border-bottom: 1px solid var(--line); }
+.file-table th:first-child { width: 78px; }
+.file-table :is(th, td) { padding: var(--s1) 6px var(--s1) 0; overflow-wrap: anywhere; border-bottom: 1px solid var(--line); }
 .file-table td { color: var(--ink-2); }
 .file-table .is-changed td { font-weight: 600; color: var(--ink); }
 .file-fields { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--s2) var(--s3); font-size: var(--fs-small); line-height: 16px; color: var(--ink-2); }
