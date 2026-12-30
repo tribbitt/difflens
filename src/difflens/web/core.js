@@ -11,6 +11,19 @@ const FL = (() => {
   // Read the namespace from the parser so the offline report carries no external URL.
   const SVG_NS = new DOMParser().parseFromString("<svg></svg>", "text/html").querySelector("svg").namespaceURI;
 
+  // desktop.py opens the page with `?inset=1` when it draws under the macOS title bar. CSS then leaves room for the window
+  // buttons. app.js removes the parameter from the address, so sessionStorage keeps the answer for a reload.
+  const isInset = (() => {
+    const isAsked = new URLSearchParams(globalThis.location?.search ?? "").get("inset") === "1";
+    try {
+      if (isAsked) sessionStorage.setItem("difflens.inset", "1");
+      return sessionStorage.getItem("difflens.inset") === "1";
+    } catch {
+      return isAsked; // storage is missing or blocked
+    }
+  })();
+  if (isInset) document.documentElement.dataset.inset = "1";
+
   function applyProps(el, props) {
     for (const [key, value] of Object.entries(props || {})) {
       if (value === null || value === undefined || value === false) continue;
@@ -283,7 +296,7 @@ const FL = (() => {
    * reads localStorage. The native window clears localStorage when it closes, so the live app must call `connect`.
    */
   const prefs = (() => {
-    const KNOWN = { theme: ["system", "light", "dark"], guide: [true, false], sidebar: ["full", "rail"] }; // default first
+    const KNOWN = { theme: ["system", "light", "dark"], guide: [false, true], sidebar: ["full", "rail"] }; // default first
     const data = globalThis.document?.documentElement.dataset ?? {}; // the tests load this file without a page
     const values = {};
     const listeners = new Set();

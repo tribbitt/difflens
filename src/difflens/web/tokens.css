@@ -9,25 +9,26 @@
   color-scheme: light dark;
 
   /* Surfaces, back to front. desktop.py reads --bg-window, so keep it as two hex values. */
-  --bg-window: light-dark(#f3f3f0, #17191d);
-  --bg-sidebar: light-dark(#ebebe7, #1d2025);
-  --bg-panel: light-dark(#fbfbf9, #1f2227);
-  --bg-raised: light-dark(#ffffff, #282c32);
-  --bg-well: light-dark(#ffffff, #191b20);
-  --bg-hover: light-dark(rgba(27, 29, 33, 0.05), rgba(236, 238, 242, 0.05));
-  --bg-active: light-dark(#e4e4df, #31363e);
-  --line: light-dark(rgba(27, 29, 33, 0.1), rgba(236, 238, 242, 0.085));
-  --line-strong: light-dark(rgba(27, 29, 33, 0.19), rgba(236, 238, 242, 0.17));
+  --bg-window: light-dark(#f8f8f7, #0e0f11);
+  --bg-sidebar: light-dark(#f1f1ef, #121316);
+  --bg-panel: light-dark(#ffffff, #15171b);
+  --bg-raised: light-dark(#ffffff, #1c1f24);
+  --bg-well: light-dark(#f6f6f4, #111215);
+  /* Overlays, not surfaces. They work on every surface, so do not use them alone behind text that must hide what is under it. */
+  --bg-hover: light-dark(rgba(20, 22, 26, 0.045), rgba(255, 255, 255, 0.045));
+  --bg-active: light-dark(rgba(20, 22, 26, 0.08), rgba(255, 255, 255, 0.08));
+  --line: light-dark(rgba(20, 22, 26, 0.08), rgba(255, 255, 255, 0.068));
+  --line-strong: light-dark(rgba(20, 22, 26, 0.15), rgba(255, 255, 255, 0.13));
 
   /* Text */
   --ink: light-dark(#1b1d21, #eceef2);
   --ink-2: light-dark(#474d58, #b6bcc8);
-  --ink-3: light-dark(#5b626e, #9ca4b2);
+  --ink-3: light-dark(#5b626e, #8d95a3);
 
   /* Primary action */
   --primary: light-dark(#1b1d21, #eceef2);
   --primary-hover: light-dark(#33373e, #ffffff);
-  --on-primary: light-dark(#ffffff, #17191d);
+  --on-primary: light-dark(#ffffff, #0e0f11);
   --focus: light-dark(#1b1d21, #eceef2);
 
   /* Models */
@@ -86,16 +87,16 @@
   --r-control: 6px;
   --r-panel: 10px;
   --h-control: 28px;
-  --h-topbar: 48px;
+  --h-topbar: 44px;
   --w-sidebar: 240px;
   --w-rail: 52px;
   --w-prompts: 256px;
   --w-xray: 384px;
 
   /* Elevation. Panels use a hairline, not a shadow. Only floating things have one. */
-  --shadow-pop: 0 10px 30px light-dark(rgba(27, 29, 33, 0.16), rgba(0, 0, 0, 0.5));
-  --shadow-control: 0 1px 1px light-dark(rgba(27, 29, 33, 0.06), rgba(0, 0, 0, 0.2));
-  --fast: 120ms ease-out;
+  --shadow-pop: 0 12px 32px light-dark(rgba(20, 22, 26, 0.14), rgba(0, 0, 0, 0.55));
+  --shadow-control: 0 1px 1px light-dark(rgba(20, 22, 26, 0.05), rgba(0, 0, 0, 0.24));
+  --fast: 120ms cubic-bezier(0.2, 0, 0, 1);
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }

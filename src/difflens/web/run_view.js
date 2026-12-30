@@ -21,8 +21,10 @@ FL.RunView = class RunView {
     this.root = container;
     this.host = host;
     this.run = null;
-    this.state = { filter: "all", sort: "impact", skipThink: false, showChanges: true, promptId: null, pos: null, form: null, notes: null };
+    this.state = { filter: "all", sort: "impact", skipThink: false, promptId: null, pos: null, form: null, panel: undefined }; // `panel` is undefined until the user picks one
     this.openBlocks = new Set(); // keys of the open <think> blocks
+    this.markChoices = new Map(); // prompt ID to the user's choice for "Mark changed words"
+    this.isRunDetailsOpen = false;
     this.isPromptOpen = false;
     this.isXrayOpen = false;
 
@@ -70,8 +72,9 @@ FL.RunView = class RunView {
     } else {
       this.xray.cancelRequest();
       this.setXrayOpen(false);
-      Object.assign(this.state, { filter: "all", sort: "impact", skipThink: false, promptId: null, pos: null, form: null, notes: null });
+      Object.assign(this.state, { filter: "all", sort: "impact", skipThink: false, promptId: null, pos: null, form: null, panel: undefined });
       this.openBlocks.clear();
+      this.markChoices.clear();
       this.detailKey = null;
     }
     const isNewPrompt = !this.promptById(this.state.promptId);
@@ -133,32 +136,49 @@ FL.RunView = class RunView {
 
   // ---------------------------------------------------------------- story
 
+  /** A one-row strip: the headline, the counts, and buttons that open more below it. */
   renderStory() {
-    const { h, icon, explain } = FL;
+    const { h, icon, explain, plural } = FL;
     const { run } = this;
     const story = explain.summarizeRun(run);
     const marks = { bad: "alert", warn: "alert", good: "check", change: "changed", neutral: story.level === "unfinished" ? "info" : "equal" };
-    const point = ({ text, promptId }) => h("li", null, promptId
-      ? h("button", { type: "button", class: "takeaway", title: "Open this prompt", onclick: () => this.selectPrompt(promptId) }, text, icon("chevron"))
+    const point = ({ text, promptId }) => (promptId
+      ? h("button", { type: "button", class: "takeaway", title: `${text} Open this prompt.`, onclick: () => this.selectPrompt(promptId) }, h("span", null, text), icon("chevron"))
       : h("span", { class: "takeaway" }, text));
-    const [first, rest] = [story.takeaways.slice(0, 3), story.takeaways.slice(3)];
+    const remedies = this.remedies();
+    const hasSummary = story.takeaways.length > 0 || Boolean(remedies);
+    // A run that failed or that gave invalid numbers starts open, because its headline is not enough to act on.
+    const panel = this.state.panel === undefined ? (run.status === "failed" || story.level === "unreliable" ? "summary" : null) : this.state.panel;
     const warnings = (run.preflight?.findings || []).filter((f) => f.severity !== "info").length;
-    const { notes } = this.state;
-    const tab = (key, text, count) => h("button", { type: "button", class: "story-tab", "aria-expanded": String(notes === key), onclick: () => { this.state.notes = notes === key ? null : key; this.renderStory(); } },
-      icon("chevron", "twist"), text, count > 0 && h("span", { class: "badge is-warn" }, count));
+    const tab = (key, text, count) => h("button", { type: "button", class: "story-tab", "data-panel": key, "aria-expanded": String(panel === key), onclick: () => this.setPanel(panel === key ? null : key) },
+      text, count > 0 && h("span", { class: "badge is-warn" }, count), icon("chevron", "caret"));
     const broke = run.prompts.filter((p) => p.check_delta === "pass->fail").length;
     const canRerun = this.isLiveHost && run.mode === "gpu_diff" && !this.isRunning && broke > 0 && this.host.onRerunRegressions;
 
     FL.fill(this.els.story,
-      h("span", { class: `story-mark is-${story.tone}` }, icon(marks[story.tone])),
-      h("div", { class: "story-head" }, h("h1", { class: "story-title" }, story.headline), FL.charts.guideNote("story")),
-      run.prompts.length > 0 && this.metrics(story),
-      h("div", { class: "story-body" },
-        first.length > 0 && h("ul", { class: "takeaways" }, first.map(point)),
-        this.remedies(),
-        h("div", { class: "story-tabs" }, warnings > 0 && tab("setup", "Setup notes", warnings), tab("details", "Run details"),
-          canRerun && h("button", { type: "button", class: "story-tab", onclick: () => this.host.onRerunRegressions(run.run_id) }, icon("swap"), `Run the ${broke === 1 ? "broken prompt" : `${broke} broken prompts`} again`))),
-      notes && h("div", { class: "story-notes" }, notes === "setup" ? this.setupNotes() : [rest.length > 0 && h("ul", { class: "takeaways" }, rest.map(point)), this.runDetails()]));
+      h("div", { class: "story-strip" },
+        h("span", { class: `story-mark is-${story.tone}` }, icon(marks[story.tone])),
+        h("div", { class: "story-head" }, h("h1", { class: "story-title" }, story.headline),
+          // A regression says why without a click.
+          story.level === "regression" && panel !== "summary" && h("div", { class: "story-lead" }, point(story.takeaways[0])),
+          FL.charts.guideNote("story")),
+        run.prompts.length > 0 && this.stats(story),
+        h("div", { class: "story-tabs" },
+          canRerun && h("button", { type: "button", class: "story-tab", title: `Run the ${plural(broke, "broken prompt")} again`, onclick: () => this.host.onRerunRegressions(run.run_id) }, icon("swap"), "Re-run broken"),
+          warnings > 0 && tab("setup", "Setup notes", warnings), tab("summary", hasSummary ? "Summary" : "Run details"))),
+      panel === "setup" && h("div", { class: "story-panel" }, this.setupNotes()),
+      panel === "summary" && h("div", { class: "story-panel" },
+        story.takeaways.length > 0 && h("ul", { class: "takeaways" }, story.takeaways.map((item) => h("li", null, point(item)))),
+        remedies,
+        hasSummary ? h("details", { class: "fold", open: this.isRunDetailsOpen, ontoggle: (ev) => { this.isRunDetailsOpen = ev.target.open; } }, h("summary", null, icon("chevron", "twist"), "Run details"), this.runDetails()) : this.runDetails()));
+  }
+
+  /** Open one part under the story strip, or none. The strip draws again, so give the focus back to its button. */
+  setPanel(panel) {
+    const key = document.activeElement?.dataset.panel;
+    this.state.panel = panel;
+    this.renderStory();
+    if (key) this.els.story.querySelector(`[data-panel="${key}"]`)?.focus();
   }
 
   remedies() {
@@ -168,26 +188,24 @@ FL.RunView = class RunView {
       h("span", { class: "muted" }, r.preserves_measurement ? "Keeps the measurement the same." : "Changes the measurement."))));
   }
 
-  metrics({ counts }) {
+  /** The run in a few counts, such as "0 broke, 3 changed, Strong". */
+  stats({ counts }) {
     const { h, insights } = FL;
     const { prompts } = this.run;
     const checked = prompts.filter((p) => p.check_delta && p.check_delta !== "none");
     const broke = checked.filter((p) => p.check_delta === "pass->fail").length;
-    const of = (n, total) => `${n} of ${total}`;
-    const cell = (label, value, note, tone = "") => h("div", { class: "metric", title: note }, h("dt", null, label), h("dd", { class: tone }, value));
     const kls = prompts.map((p) => insights.promptKl(p)).filter(FL.isNum).sort((a, b) => a - b);
     const median = kls.length ? (kls[(kls.length - 1) >> 1] + kls[kls.length >> 1]) / 2 : null;
     const level = insights.level(median, { noiseFloor: this.run.noise_floor_kl });
     const words = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
     const changed = prompts.filter((p) => words(p.text_a) !== words(p.text_b)).length;
-    return h("dl", { class: "metrics" },
-      checked.length ? [
-        cell("Broke", of(broke, checked.length), "Checked prompts that A passed and B failed", broke ? "is-bad" : "is-zero"),
-        cell("Fixed", of(counts.fixed, checked.length), "Checked prompts that A failed and B passed", counts.fixed ? "is-good" : "is-zero"),
-      ] : cell("Checks", "None", "No prompt has a check to pass or fail", "is-zero"),
-      cell("Answers changed", of(changed, prompts.length), "Prompts where the two answers are not the same text", changed ? "" : "is-zero"),
-      median === null ? cell("Difference", "–", this.run.mode === "results_diff" ? "Results files have no token scores" : "No token was scored", "is-zero")
-        : cell("Difference", level.shortLabel, `The typical prompt: ${level.label.toLowerCase()}, median ${level.klText}`, level.step ? "" : "is-zero"));
+    const stat = (value, text, note, tone = "") => h("li", { class: `stat ${tone}`, title: note }, value !== null && [h("b", null, value), " "], text);
+    return h("ul", { class: "stats", "aria-label": "Results" },
+      checked.length ? stat(broke, "broke", `${broke} of ${checked.length} checked prompts passed in A and failed in B`, broke ? "is-bad" : "is-zero")
+        : stat(null, "No checks", "No prompt has a check to pass or fail", "is-zero"),
+      counts.fixed > 0 && stat(counts.fixed, "fixed", `${counts.fixed} of ${checked.length} checked prompts failed in A and passed in B`, "is-good"),
+      stat(changed, "changed", `${changed} of ${prompts.length} prompts have two different answers`, changed ? "" : "is-zero"),
+      median !== null && h("li", { class: `stat ${level.step ? "" : "is-zero"}`, title: `Difference of the typical prompt: ${level.label.toLowerCase()}, median ${level.klText}` }, h("span", { class: "sr" }, "Difference: "), h("b", null, level.shortLabel)));
   }
 
   setupNotes() {
@@ -356,7 +374,6 @@ FL.RunView = class RunView {
     }, icon(name), h("span", null, text));
     const summary = explain.summarizePrompt(p, this.run);
     const format = explain.formatNote(p, this.run);
-    const showPrompts = () => { this.isPromptOpen = true; this.renderDetail(); this.reveal(box.querySelector(".asked"), box); };
     // The token section below has the disagreements. Only name the token here if a sentence about its layers follows.
     const isOwn = (text) => !/^(Biggest disagreement|The models never disagreed)/.test(text);
     const more = summary.details.filter(isOwn);
@@ -373,15 +390,29 @@ FL.RunView = class RunView {
       this.state.form && this.renderForm(),
       this.annotationList(p),
       h("div", { class: "summary" }, h("p", { class: "summary-text" }, summary.text), more.map((text) => h("p", null, text))),
-      format && h("div", { class: "notice is-info" }, icon("info"), h("p", null, format, " This alone can change the answers. ", h("button", { type: "button", class: "link", onclick: showPrompts }, "See what each model read"))),
+      format && this.formatBanner(p, format),
       summary.note && h("p", { class: "notice" }, icon("alert"), summary.note),
-      this.promptBlock(p),
+      this.promptBlock(p, format),
       this.answers(p),
       this.checks(p),
       this.tokens.length ? this.tokenSection(p) : h("p", { class: "hint" }, this.run.mode === "results_diff" ? "Results files have no token scores. Compare the two checkpoints to see where the models part." : "This prompt has no token scores."));
   }
 
-  promptBlock(p) {
+  /** One line, because the prompt format can change every answer. Its button shows the prompt and the full sentence `text`. */
+  formatBanner(p, text) {
+    const { h, icon } = FL;
+    const [a, b] = [p.prompt_token_count_a, p.prompt_token_count_b];
+    const toggle = () => {
+      this.isPromptOpen = !this.isPromptOpen;
+      this.renderDetail();
+      this.els.detail.querySelector(".format-note .link").focus({ preventScroll: true });
+    };
+    return h("div", { class: "format-note", title: text }, icon("info"),
+      h("p", null, h("b", null, "Different chat templates"), a && b ? ` (${a} vs ${b} tokens)` : "", " — this alone can change outputs"),
+      h("button", { type: "button", class: "link", "aria-expanded": String(this.isPromptOpen), title: "What each model read", onclick: toggle }, this.isPromptOpen ? "Hide" : "Inspect"));
+  }
+
+  promptBlock(p, format) {
     const { h, icon, plural } = FL;
     const [a, b] = [p.rendered_prompt_a, p.rendered_prompt_b];
     const isDifferent = p.rendered_prompt_match === false && a !== null && b !== null;
@@ -389,13 +420,17 @@ FL.RunView = class RunView {
     const counts = !countA && !countB ? "" : countA === countB ? plural(countA, "token") : `${countA} tokens in A, ${countB} in B`;
     const messages = p.original_prompt?.messages || [];
     const asked = messages.length > 1 ? messages.map((m) => `${m.role}: ${m.content}`).join("\n\n") : p.prompt_text;
-    return h("details", { class: "asked", open: this.isPromptOpen, ontoggle: (ev) => { this.isPromptOpen = ev.target.open; } },
-      h("summary", null, icon("chevron", "twist"), "Full prompt", counts && h("span", { class: "tag" }, counts)),
+    const text = [
       h("pre", { class: "text-block prompt-text" }, asked),
+      format && h("p", { class: "hint" }, format),
       isDifferent && [
         h("p", { class: "hint" }, "What each model read, with its chat tags. ", h("del", null, "Only A"), " ", h("ins", null, "Only B")),
         h("pre", { class: "text-block prompt-text" }, FL.diffText(a, b).map(([op, text]) => (op === "=" ? text : h(op === "-" ? "del" : "ins", null, text)))),
-      ]);
+      ],
+    ];
+    if (format) return this.isPromptOpen && h("div", { class: "asked" }, text); // the banner opens it
+    return h("details", { class: "asked", open: this.isPromptOpen, ontoggle: (ev) => { this.isPromptOpen = ev.target.open; } },
+      h("summary", null, icon("chevron", "twist"), "Full prompt", counts && h("span", { class: "tag" }, counts)), text);
   }
 
   sectionHead(title, help, ...controls) {
@@ -405,21 +440,30 @@ FL.RunView = class RunView {
 
   // ---- answers
 
+  /** Marks help to find a small edit. On two answers that share few words they would cover almost all the text. */
+  isMarking(p) { return this.markChoices.get(p.prompt_id) ?? FL.explain.overlap(p) >= RunView.MARK_OVERLAP; }
+
+  /** How one answer ended, in a few words for its header. The full sentence is the tooltip. */
+  endTag(p, key) {
+    const { kind, text } = FL.explain.ending(p, key);
+    const count = p.lockstep_source !== "none" && p[`token_count_${key}`]; // results files only have estimated counts
+    // The first part goes away in a narrow header, to leave room for the name.
+    const short = { loop: ["stuck in a ", "loop"], cut: ["hit ", count ? `${count}-token limit` : "token limit"], stopped: count ? ["stopped after ", FL.plural(count, "token")] : ["stopped ", "by itself"] }[kind];
+    return short && FL.h("span", { class: `answer-end ${kind === "loop" ? "is-bad" : ""}`, title: text.charAt(0).toUpperCase() + text.slice(1) }, FL.h("span", null, short[0]), short[1]);
+  }
+
   answers(p) {
     const { h, explain } = FL;
     const [a, b] = [String(p.text_a ?? ""), String(p.text_b ?? "")];
     const isSame = a === b;
-    const { showChanges } = this.state;
-    const runs = isSame || !showChanges ? null : FL.diffText(a, b);
-    const toggle = !isSame && h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: showChanges, onchange: (ev) => { this.state.showChanges = ev.target.checked; this.renderDetail(); } }), "Mark changed words");
+    const isMarking = !isSame && this.isMarking(p);
+    const runs = isMarking ? FL.diffText(a, b) : null;
+    const toggle = !isSame && h("label", { class: "switch", title: explain.overlap(p) < RunView.MARK_OVERLAP ? "Off at first, because the two answers share few words" : null },
+      h("input", { type: "checkbox", role: "switch", checked: isMarking, onchange: (ev) => { this.markChoices.set(p.prompt_id, ev.target.checked); this.renderDetail(); this.els.detail.querySelector(".answers-block .switch input")?.focus({ preventScroll: true }); } }), "Mark changed words");
     const names = explain.names(this.run);
-    const card = (key, text) => {
-      const end = explain.ending(p, key);
-      return h("article", { class: "answer", "aria-label": `Answer of model ${key.toUpperCase()}` },
-        h("div", { class: "answer-head" }, FL.charts.side(key), h("b", { class: "truncate", title: this.run[`model_${key}`].raw }, names[key])),
-        h("div", { class: "answer-body" }, text ? this.answerText(key, text, p[`segments_${key}`], runs) : h("span", { class: "muted" }, "This model wrote nothing.")),
-        end.kind !== "unknown" && h("div", { class: `answer-foot ${end.kind === "loop" ? "is-bad" : ""}` }, end.text.charAt(0).toUpperCase() + end.text.slice(1)));
-    };
+    const card = (key, text) => h("article", { class: "answer", "aria-label": `Answer of model ${key.toUpperCase()}` },
+      h("div", { class: "answer-head" }, FL.charts.side(key), h("b", { class: "truncate", title: this.run[`model_${key}`].raw }, names[key]), this.endTag(p, key)),
+      h("div", { class: "answer-body" }, text ? this.answerText(key, text, p[`segments_${key}`], runs) : h("span", { class: "muted" }, "This model wrote nothing.")));
     return h("section", { class: `block answers-block ${this.tokens.length ? "" : "is-tall"}` },
       this.sectionHead("Answers", "answers", isSame ? h("span", { class: "tag" }, "Both models wrote the same text") : toggle), FL.charts.guideNote("answers"),
       h("div", { class: "answers" }, card("a", a), card("b", b)));
@@ -538,11 +582,11 @@ FL.RunView = class RunView {
           h("button", { type: "button", class: "btn btn-icon", title: "Previous disagreement (p)", "aria-label": "Previous disagreement", onclick: () => this.stepDisagreement(-1) }, icon("chevron", "is-left")),
           this.stepLabel = h("span", { "aria-live": "polite" }),
           h("button", { type: "button", class: "btn btn-icon", title: "Next disagreement (n)", "aria-label": "Next disagreement", onclick: () => this.stepDisagreement(1) }, icon("chevron")))),
-      h("p", { class: "context" }, explain.lockstepContext(p, this.run)),
-      h("p", { class: "agreement" }, h("b", null, explain.agreement(p).text), mean.kl !== null && h("span", { class: "muted", title: mean.detail }, ` On average: ${mean.label.toLowerCase()}, KL ${kl(mean.kl)}.`), " ", FL.helpButton("kl")),
+      h("p", { class: "guide-note" }, explain.lockstepContext(p, this.run)),
+      h("p", { class: "agreement" }, h("b", null, explain.agreement(p).text), mean.kl !== null && h("span", { class: "muted", title: `${mean.label}. ${mean.detail}` }, ` Average KL ${kl(mean.kl)}.`), " ", FL.helpButton("kl")),
       reasoning && charts.headline(reasoning),
       this.momentsBox,
-      isFlat ? null : h("div", { class: "trace" }, h("div", { class: "trace-title" }, "Difference at each token. Taller means further apart."), this.trace),
+      isFlat ? null : h("div", { class: "trace" }, h("div", { class: "trace-title" }, "Difference at each token", h("span", { class: "guide-note" }, ". Taller means further apart.")), this.trace),
       this.stream,
       h("div", { class: "legend" },
         !isFlat && [["is-moderate", "Noticeable shift"], ["is-large", "Strong disagreement"], ["is-extreme", "Completely different choice"]].map(([cls, text]) => h("span", { class: "legend-item" }, h("i", { class: `swatch tok ${cls}` }), text)),
@@ -565,17 +609,17 @@ FL.RunView = class RunView {
       FL.fill(this.momentsBox, top && h("p", { class: "calm" }, "No token stands out. The odds are close everywhere.", h("button", { type: "button", class: "btn", onclick: () => this.openToken(top.ref) }, icon("layers"), "Look inside anyway")));
       return;
     }
+    /** What a click does. The icon shows it: full color when the layers are saved. */
     const action = (entry) => (entry.isReady ? "Inspect layers" : this.canCompute ? "Load layers" : "See the odds");
     FL.fill(this.momentsBox,
-      h("div", { class: "moments-head" }, h("h4", null, "Biggest moments")), FL.charts.guideNote("moments"),
+      h("h4", null, "Biggest moments"), FL.charts.guideNote("moments"),
       h("div", { class: "moment-list" }, list.map((entry, i) => {
         const { token: t, change } = entry;
-        const pair = change === "flip" ? [FL.tokenChip(t.top1_text_a), " → ", FL.tokenChip(t.top1_text_b)] : [FL.tokenChip(t.top1_text_a), h("span", { class: "tag" }, ` ${explain.percent(t.top1_prob_a)} → ${explain.percent(t.top1_prob_b)}`)];
+        const pair = change === "flip" ? [FL.tokenChip(t.top1_text_a), h("span", { class: "muted" }, "→"), FL.tokenChip(t.top1_text_b)] : [FL.tokenChip(t.top1_text_a), h("span", { class: "tag" }, `${explain.percent(t.top1_prob_a)} → ${explain.percent(t.top1_prob_b)}`)];
         return h("button", {
-          type: "button", class: `moment ${entry.isReady ? "is-ready" : ""}`, "aria-label": `${insights.plainText(entry.headline)} ${entry.level.label}. ${action(entry)}.`, "data-pos": t.pos,
+          type: "button", class: `moment ${entry.isReady ? "is-ready" : ""}`, "aria-label": `${insights.plainText(entry.headline)} ${entry.level.label}. ${action(entry)}.`, title: `Token ${t.pos + 1}: ${entry.level.label.toLowerCase()}. ${action(entry)}.`, "data-pos": t.pos,
           "aria-current": String(this.isXrayOpen && t.pos === this.state.pos), onclick: () => this.openToken(entry.ref),
-        }, h("span", { class: "moment-rank" }, `#${i + 1}`), h("span", { class: "moment-pair" }, pair), h("span", { class: "moment-level" }, entry.level.label),
-          h("span", { class: "moment-action" }, icon("layers"), action(entry), icon("chevron")));
+        }, h("span", { class: "moment-rank" }, `#${i + 1}`), h("span", { class: "moment-pair" }, pair), h("span", { class: "moment-level" }, entry.level.shortLabel), icon("layers"));
       })));
   }
 
@@ -849,6 +893,9 @@ FL.RunView = class RunView {
 
   /** Until the user closes the X-ray panel. Each run has its own view, so this is shared and lasts until the window closes. */
   static canAutoOpen = true;
+
+  /** Below this share of common words, the changed words are not marked at first. */
+  static MARK_OVERLAP = 0.25;
 
   static KEYS = [
     ["j / k", "Next or previous prompt"], ["n / p", "Next or previous disagreement"], ["← / →", "Move by one token, or by one layer in a chart"],

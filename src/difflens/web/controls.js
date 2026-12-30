@@ -9,20 +9,22 @@
   const { h, icon, fill } = FL;
   let count = 0;
 
-  /** Place a floating part next to its button, inside the window. */
-  function place(panel, button) {
-    const at = button.getBoundingClientRect();
+  /** Place a floating part next to its button, or another `anchor`, inside the window. */
+  function place(panel, anchor) {
+    const at = anchor.getBoundingClientRect();
     const box = panel.getBoundingClientRect();
     const isBelow = at.bottom + 4 + box.height <= innerHeight - 8;
     panel.style.left = `${Math.max(8, Math.min(at.left, innerWidth - box.width - 8))}px`;
-    panel.style.top = `${isBelow ? at.bottom + 4 : Math.max(8, at.top - box.height - 4)}px`;
+    // Above the anchor, the part holds on to its bottom edge, so it grows up when its content comes in late.
+    panel.style.top = isBelow ? `${at.bottom + 4}px` : "auto";
+    panel.style.bottom = isBelow ? "auto" : `${Math.max(8, Math.min(innerHeight - at.top + 4, innerHeight - box.height - 8))}px`;
   }
 
   /**
    * Tie a floating part to its button. The caller adds both to the page. `beforeOpen` runs before the part shows, and
-   * `onOpen` after it has its place. Returns `panel`.
+   * `onOpen` after it has its place. The part goes next to `anchor`. Returns `panel`.
    */
-  function popover(button, panel, { beforeOpen, onOpen } = {}) {
+  function popover(button, panel, { beforeOpen, onOpen, anchor = button } = {}) {
     let whileOpen = null;
     const close = () => { if (panel.matches(":popover-open")) panel.hidePopover(); };
 
@@ -42,7 +44,7 @@
       button.setAttribute("aria-expanded", String(isOpen));
       whileOpen?.abort();
       if (!isOpen) return;
-      place(panel, button);
+      place(panel, anchor);
       panel.style.visibility = "";
       onOpen?.();
       // The part does not move with its button, so close it when the button can move.
@@ -69,7 +71,7 @@
    * names the marked row. A row is `{ text, note, state }`, where `state` holds the ARIA attributes of the row.
    * Returns the list and `refresh`, which draws the rows again if the list is open.
    */
-  function rowList(button, { label, role, rowRole, getRows, onPick }) {
+  function rowList(button, { label, role, rowRole, getRows, onPick, anchor = button }) {
     const list = h("ul", { class: "menu", role, tabindex: -1, "aria-label": label });
     let rows = [];
     let at = 0;
@@ -100,10 +102,11 @@
     const refresh = () => { if (list.matches(":popover-open")) { draw(); markChosen(); } };
 
     popover(button, list, {
+      anchor,
       beforeOpen: draw,
       onOpen() {
-        list.style.minWidth = `${button.offsetWidth}px`;
-        place(list, button);
+        list.style.minWidth = `${anchor.offsetWidth}px`;
+        place(list, anchor);
         list.focus();
         markChosen();
       },
@@ -177,13 +180,14 @@
   /**
    * Menu under any button. `items` is a list, or a function that returns one each time the menu opens, of
    * `{ text, note, checked, onPick }`. A row with `checked` true or false shows a check mark when it is on.
-   * Returns the button and the menu in one element. Add that element to the page, not the button.
+   * The menu goes under `anchor` and is as wide, which is the button if you leave it out. Returns the button and the menu
+   * in one element. Add that element to the page, not the button.
    */
-  function menu(button, { label, items }) {
+  function menu(button, { label, items, anchor }) {
     let current = [];
     button.setAttribute("aria-haspopup", "menu");
     const { list } = rowList(button, {
-      label, role: "menu", rowRole: "menuitem",
+      label, role: "menu", rowRole: "menuitem", anchor,
       getRows() {
         current = typeof items === "function" ? items() : items;
         return current.map(({ text, note, checked }) =>

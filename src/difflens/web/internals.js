@@ -83,7 +83,8 @@ FL.XrayPanel = class XrayPanel {
       h("div", { class: "xray-body" }, this.snippetBlock(ref), this.oddsSection(odds), this.rebranchSection(ref, odds),
         data ? this.layerSections(data) : this.missingLayers(ref), this.technicalDetail(t, ref, data)),
       view.isLiveHost && h("div", { class: "xray-foot" },
-        view.canCompute && h("button", { type: "button", class: "btn", title: "Force another token here, and let both models continue", onclick: () => this.startRebranch() }, icon("branch"), "Try another token", FL.kbd("e")),
+        view.canCompute && h("button", { type: "button", class: "btn", title: "Force another token here, and let both models continue", onclick: () => this.startRebranch() }, icon("branch"), "Try another token", FL.kbd("E")),
+        h("div", { class: "spacer" }),
         h("button", { type: "button", class: "btn btn-quiet", title: "Copy Python code that repeats this measurement", onclick: () => this.copySnippet(ref) }, icon("copy"), "Copy Python")));
     this.el.querySelector(".xray-body").scrollTop = scroll;
   }
@@ -214,7 +215,7 @@ FL.XrayPanel = class XrayPanel {
         this.readout(scope, view.points, (p) => [
           h("span", null, "Distance ", h("b", null, p.distance === null ? "–" : pct(p.distance))),
           h("span", null, "L2 ", h("b", null, num(p.source.l2_delta))), h("span", null, "Cosine ", h("b", null, num(p.cosine, 4)))]),
-        h("p", { class: "hint" }, "Distance is the L2 distance as a share of the size of A's hidden state. Cosine is 1 when both point the same way.")));
+        h("p", { class: "guide-note" }, "Distance is the L2 distance as a share of the size of A's hidden state. Cosine is 1 when both point the same way.")));
   }
 
   // ---------------------------------------------------------------- technical detail

@@ -12,11 +12,12 @@
   // ---------------------------------------------------------------- session
 
   // The server sets an HttpOnly cookie for `/?token=`. Keep the token out of the address bar after that,
-  // and hold it in memory in case the browser blocks the cookie.
+  // and hold it in memory in case the browser blocks the cookie. core.js already used `inset`.
   const query = new URLSearchParams(location.search);
   let token = query.get("token") || "";
-  if (query.has("token")) {
+  if (query.has("token") || query.has("inset")) {
     query.delete("token");
+    query.delete("inset");
     history.replaceState(null, "", `${location.pathname}${query.size ? `?${query}` : ""}${location.hash}`);
   }
 
@@ -89,12 +90,12 @@
     const [gpu] = machine.gpus;
     const isOff = session === "locked" || session === "offline";
     const text = { locked: "Token needed", offline: "Server is offline" }[session] || machine.name;
-    const free = !isOff && gpu ? `${FL.num(gpu.free_vram_gb, 1)} GB free` : "";
-    const used = gpu?.total_vram_gb > 0 ? 1 - gpu.free_vram_gb / gpu.total_vram_gb : null;
+    // Apple Silicon shares its memory with every other app, so a free amount says little there. The card has the numbers.
+    const hasOwnMemory = gpu?.backend !== "mps" && gpu?.total_vram_gb > 0;
+    const meta = !gpu ? "" : hasOwnMemory ? `${Math.round(gpu.free_vram_gb)} GB free` : gpu.backend.toUpperCase();
     button.classList.toggle("is-off", isOff);
-    button.title = [text, !isOff && gpu?.name, free].filter(Boolean).join(", ");
-    fill(button, h("i", { class: "host-dot" }), h("span", { class: "truncate" }, text), h("span", { class: "host-free" }, free),
-      !isOff && used !== null && h("div", { class: "meter" }, h("i", { style: { width: `${Math.round(used * 100)}%` } })));
+    button.title = [text, !isOff && gpu?.name, !isOff && hasOwnMemory && meta].filter(Boolean).join(", ");
+    fill(button, h("i", { class: "host-dot" }), h("span", { class: "truncate" }, text), !isOff && meta && h("span", { class: "host-meta" }, `· ${meta}`));
   }
 
   function renderHostPanel(report = null) {
@@ -209,26 +210,18 @@
     loadRuns().catch(() => { pollTimer = setTimeout(pollRuns, 10_000); });
   }
 
-  /** Icon and color of a run. A run never gets a check mark just because it finished. */
-  function runMark(row, { level, tone }) {
-    if (LIVE.has(row.status)) return ["dash", "muted"];
-    if (level === "regression") return ["cross-circle", "is-bad"];
-    return { bad: ["alert", "is-bad"], warn: ["alert", "is-warn"], change: ["changed", "is-warn"], good: ["check-circle", "is-good"] }[tone]
-      || [level === "unfinished" ? "dash" : level === "unknown" ? "info" : "equal", "muted"];
-  }
+  /** Color of the dot of a run. A run is never green just because it finished. The line under the name says the same in words. */
+  const runTone = (row, tone) => (LIVE.has(row.status) ? "is-live" : { bad: "is-bad", warn: "is-warn", change: "is-warn", good: "is-good" }[tone] || "muted");
 
   function runItem(row) {
-    const summary = FL.explain.summarizeRunRow(row);
-    const { names, headline, tone } = summary;
-    const [mark, cls] = runMark(row, summary);
+    const { names, headline, tone } = FL.explain.summarizeRunRow(row);
     const { completed_prompts: done = 0, total_prompts: planned = 0 } = row.progress || {};
     const isLive = LIVE.has(row.status);
     const when = timeAgo(row.created_at);
     return h("a", { class: "run-item", href: runHash(row.run_id), title: `${names.a} → ${names.b}\n${headline}\n${row.run_id}, ${when}`, "aria-current": page === "run" && row.run_id === current?.run_id ? "page" : null },
-      icon(mark, cls),
+      h("i", { class: `run-dot ${runTone(row, tone)}` }),
       h("span", { class: "run-name truncate" }, names.b), h("span", { class: "run-when" }, isLive ? "" : when.replace(/^just | ago$/g, "")),
-      h("span", { class: "run-sub truncate" }, `vs ${names.a}`),
-      h("span", { class: `run-line ${tone === "bad" ? "is-bad" : ""}` }, headline),
+      h("span", { class: "run-line truncate" }, `${headline} · vs ${names.a}`),
       isLive && h("div", { class: `meter ${done ? "" : "is-waiting"}` }, h("i", { style: { width: `${planned ? (100 * done) / planned : 0}%` } })));
   }
 
@@ -418,13 +411,13 @@
 
   const DTYPES = { bf16: "bfloat16", fp16: "float16", fp32: "float32" };
 
-  /** Where and how the models ran, such as "local · mps · float32". */
-  function runtimeText(run) {
-    if (run.mode === "results_diff") return "saved outputs · no GPU";
+  /** Where and how the models ran, such as ["local", "mps", "float32"]. */
+  function runtime(run) {
+    if (run.mode === "results_diff") return ["saved outputs"];
     const plan = run.preflight?.execution_plan;
     const meta = run.metadata || {};
     const dtype = String(meta.dtype || plan?.dtype || "").replace("torch.", "");
-    return [plan?.host || run.model_a.host || "local", meta.device || plan?.device, DTYPES[dtype] || dtype].filter(Boolean).join(" · ");
+    return [plan?.host || run.model_a.host || "local", meta.device || plan?.device, DTYPES[dtype] || dtype].filter(Boolean);
   }
 
   function setTitle(text) {
@@ -438,7 +431,7 @@
     if (page !== "run") {
       setTitle("New comparison");
       fill(byId("topbar"), h("span", { class: "topbar-title" }, "New comparison"),
-        FL.controls.segmented("Compare", [["checkpoints", "Checkpoints"], ["results", "Saved outputs (no GPU)"]], launcher.mode, (mode) => launcher.setMode(mode)),
+        FL.controls.segmented("Compare", [["checkpoints", "Checkpoints"], ["results", "Saved outputs", "Compare answers that you already have in files. No model loads."]], launcher.mode, (mode) => launcher.setMode(mode)),
         h("div", { class: "spacer" }), search);
       return;
     }
@@ -448,9 +441,9 @@
       h("span", { class: `side is-${side}`, "aria-hidden": "true" }, side.toUpperCase()), h("span", { class: "truncate" }, name));
     fill(byId("topbar"),
       h("div", { class: "pair" }, model("a", a, current.model_a), h("span", { class: "pair-arrow" }, "→"), model("b", b, current.model_b)),
-      h("span", { class: "topbar-meta" }, runtimeText(current)),
+      h("span", { class: "topbar-meta", title: runtime(current).join(" · ") }, runtime(current).slice(0, 2).join(" · ")),
       h("div", { class: "spacer" }), search,
-      h("button", { type: "button", class: "btn", disabled: !current.prompts?.length, onclick: () => exportRun(current.run_id) }, "Export HTML"));
+      h("button", { type: "button", class: "btn", disabled: !current.prompts?.length, title: "Save this run as one HTML file that opens offline", onclick: () => exportRun(current.run_id) }, "Export"));
   }
 
   async function route() {
@@ -565,6 +558,13 @@
   fill(byId("open-shortcuts"), icon("keyboard"));
   fill(byId("new-comparison"), icon("plus"), h("span", null, "New comparison"));
   byId("new-comparison").title = "New comparison";
+  // The native window takes ⌘N. A browser keeps it for itself.
+  FL.desktop.onReady(() => byId("new-comparison").append(kbd(isMac ? "⌘N" : "Ctrl N")));
+  // An empty part of these bars moves the native window. pywebview also starts a move from what is inside, so stop that.
+  for (const bar of [document.querySelector(".sidebar-head"), byId("topbar")]) {
+    bar.classList.add("pywebview-drag-region");
+    bar.addEventListener("mousedown", (ev) => { if (ev.target.closest("a, button, input, .select")) ev.stopPropagation(); });
+  }
   renderSettings();
   renderHost();
   prefs.subscribe(renderSettings);

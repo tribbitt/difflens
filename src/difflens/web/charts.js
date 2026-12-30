@@ -185,7 +185,7 @@ FL.charts = (() => {
   }
 
   /** The same for every layer chart, so one layer has the same x in each. The panel can be 384px wide. */
-  const PAD = { l: 42, r: 24 };
+  const PAD = { l: 42, r: 28 };
 
   /**
    * Plot with a layer axis. `ticks` are `{ value, label, isBase }`. `above` and `below` name the two directions,
@@ -197,25 +197,27 @@ FL.charts = (() => {
       live?.abort();
       live = new AbortController();
       const { signal } = live;
-      const pad = { ...PAD, t: above ? 22 : 8, b: below ? 38 : 20 };
+      // The bottom has the numbers of the layers, with free space under them, and the name of the lower direction above them.
+      const pad = { ...PAD, t: above ? 24 : 10, b: below ? 48 : 28 };
       const band = (width - pad.l - pad.r) / layers.length;
       const [lo, hi] = domain;
       const x = (i) => pad.l + (i + 0.5) * band;
       const y = (v) => pad.t + (1 - (Math.min(hi, Math.max(lo, v)) - lo) / (hi - lo || 1)) * (height - pad.t - pad.b);
       const labelEvery = [1, 2, 5, 10, 20, 50].find((k) => k * band >= 32) || 100;
       const crosshair = s("line", { class: "crosshair", y1: pad.t, y2: height - pad.b });
+      const crisp = (v) => Math.round(v) + 0.5; // a 1px line on whole pixels stays sharp
       const clamp = (i) => Math.min(layers.length - 1, Math.max(0, i));
       const svg = s("svg", { width, height, tabindex: 0, role: "img", "aria-label": `${label} Use the left and right arrow keys to read each layer.` },
         (ticks || niceTicks(lo, hi, 4)).map((t) => [
-          s("line", { class: t.isBase ?? t.value === 0 ? "axis" : "grid", x1: pad.l, x2: width - pad.r, y1: y(t.value), y2: y(t.value) }),
-          s("text", { class: "axis-text", x: pad.l - 6, y: y(t.value) + 4, "text-anchor": "end" }, t.label),
+          s("line", { class: t.isBase ?? t.value === 0 ? "axis" : "grid", x1: pad.l, x2: width - pad.r, y1: crisp(y(t.value)), y2: crisp(y(t.value)) }),
+          s("text", { class: "axis-text", x: pad.l - 8, y: y(t.value) + 4, "text-anchor": "end" }, t.label),
         ]),
         above && s("text", { class: "axis-name", x: pad.l, y: 12 }, above),
-        below && s("text", { class: "axis-name", x: pad.l, y: height - 22 }, below),
+        below && s("text", { class: "axis-name", x: pad.l, y: height - 32 }, below),
         crosshair,
         draw({ x, y, band, width, height, pad, signal }),
-        layers.map((layer, i) => i % labelEvery === 0 && s("text", { class: "axis-text", x: x(i), y: height - 5, "text-anchor": "middle" }, `L${layer}`)));
-      scope.subscribe((i) => { for (const end of ["x1", "x2"]) crosshair.setAttribute(end, x(clamp(i))); }, signal);
+        layers.map((layer, i) => i % labelEvery === 0 && s("text", { class: "axis-text", x: x(i), y: height - 12, "text-anchor": "middle" }, `L${layer}`)));
+      scope.subscribe((i) => { for (const end of ["x1", "x2"]) crosshair.setAttribute(end, crisp(x(clamp(i)))); }, signal);
       const point = (ev) => scope.set(clamp(Math.floor((ev.clientX - svg.getBoundingClientRect().left - pad.l) / band)));
       svg.addEventListener("pointermove", point);
       svg.addEventListener("pointerdown", point);
@@ -230,7 +232,24 @@ FL.charts = (() => {
     }, "is-layers", height);
   }
 
-  const linePath = (points) => points.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`).join("");
+  /**
+   * Smooth curve through the points, from left to right or back. Between two points it never leaves their range, so
+   * it does not show a peak that is not in the data.
+   */
+  function linePath(points) {
+    const slopes = points.slice(1).map(([x, y], i) => (y - points[i][1]) / (x - points[i][0]));
+    const tangent = (i) => {
+      const [left, right] = [slopes[i - 1] ?? slopes[i], slopes[i] ?? slopes[i - 1]];
+      return left * right > 0 ? (2 * left * right) / (left + right) : 0;
+    };
+    return points.map(([x, y], i) => {
+      const end = `${x.toFixed(1)} ${y.toFixed(1)}`;
+      if (!i) return `M${end}`;
+      const [x0, y0] = points[i - 1];
+      const third = (x - x0) / 3;
+      return `C${(x0 + third).toFixed(1)} ${(y0 + tangent(i - 1) * third).toFixed(1)} ${(x - third).toFixed(1)} ${(y - tangent(i) * third).toFixed(1)} ${end}`;
+    }).join("");
+  }
 
   /** Rough width of 12px text. SVG has no layout before the chart is on the page. */
   const textWidth = (text) => text.length * 6.6;
@@ -256,18 +275,19 @@ FL.charts = (() => {
 
   /**
    * Line at the layer where the models part. Its label is above the plot, where no curve can cross it. If the name
-   * of the axis (`above`) is in the way, the label goes inside, next to the line.
+   * of the axis (`above`) is in the way, the label moves right, but not away from its line. If it still does not fit, it
+   * goes inside, next to the line.
    */
   function splitMark(view, above, { x, pad, height, width }) {
     if (view.split < 0) return null;
     const at = x(view.split);
     const text = `Split at L${view.splitLayer}`;
     const half = textWidth(text) / 2;
-    const center = Math.min(width - half, at);
-    const isAbove = center - half > pad.l + textWidth(above) + 8;
+    const center = Math.min(width - half, Math.max(at, pad.l + textWidth(above) + 8 + half));
+    const isAbove = center - half <= at && center - half >= pad.l + textWidth(above) + 8;
     const isLeft = at + 8 + 2 * half > width - pad.r;
     return [
-      s("line", { class: "split-line", x1: at, x2: at, y1: pad.t - (isAbove ? 5 : 0), y2: height - pad.b }),
+      s("line", { class: "split-line", x1: Math.round(at) + 0.5, x2: Math.round(at) + 0.5, y1: pad.t - (isAbove ? 5 : 0), y2: height - pad.b }),
       isAbove ? s("text", { class: "callout", x: center, y: 12, "text-anchor": "middle" }, text)
         : s("text", { class: "callout", x: at + (isLeft ? -8 : 8), y: pad.t + (height - pad.t - pad.b) / 2 - 8, "text-anchor": isLeft ? "end" : "start" }, text),
     ];
@@ -279,7 +299,7 @@ FL.charts = (() => {
     const [nameA, nameB] = tokenLabels(view.tokenA, view.tokenB);
     const above = `↑ leans to ${nameB}`;
     return layerPlot({
-      layers: points.map((p) => p.layer), height: 226, domain: [0, 1], scope, above,
+      layers: points.map((p) => p.layer), height: 238, domain: [0, 1], scope, above,
       below: `↓ leans to ${nameA}`,
       ticks: [{ value: 1, label: "100%" }, { value: 0.5, label: "even", isBase: true }, { value: 0, label: "100%" }],
       label: `Lean of each model between two tokens, by layer. ${plainText(view.headline)}`,
@@ -312,10 +332,10 @@ FL.charts = (() => {
     const domain = extent(values, 0.05);
     const [nameA, nameB] = tokenLabels(view.tokenA, view.tokenB, 16);
     // Do not name a direction that no layer takes.
-    const above = domain[1] > 0 ? `↑ Model B leans more to ${nameB}` : "";
+    const above = domain[1] > 0 ? `↑ B leans more to ${nameB}` : "";
     return layerPlot({
-      layers: points.map((p) => p.layer), height: 226, domain, scope, above,
-      below: domain[0] < 0 && `↓ Model B leans more to ${nameA}`,
+      layers: points.map((p) => p.layer), height: 238, domain, scope, above,
+      below: domain[0] < 0 && `↓ B leans more to ${nameA}`,
       label: "Delta Logit Lens: the gap between the two models by layer, in logits.",
       draw: (plot) => {
         const { x, y, signal } = plot;
@@ -341,13 +361,13 @@ FL.charts = (() => {
     const domain = extent([...layers.flatMap((l) => [sum(l, 1), sum(l, -1)]), 0.1, -0.1], 0.02);
     // Room for the labels past the longest bars.
     const [lo, hi] = domain;
-    const room = top.length ? (hi - lo) * 0.14 : 0;
+    const room = top.length ? (hi - lo) * 0.16 : 0;
     return layerPlot({
-      layers: layers.map((l) => l.layer), height: 206, domain: [lo - room, hi + room], scope,
+      layers: layers.map((l) => l.layer), height: 224, domain: [lo - room, hi + room], scope,
       ticks: niceTicks(lo - room, hi + room, 6),
       above: `↑ pushes to ${nameB}`, below: `↓ pushes to ${nameA}`,
       label: `Push of each layer, in logits. ${plainText(view.headline)}`,
-      draw: ({ x, y, band, width }) => {
+      draw: ({ x, y, band, width, pad }) => {
         const w = Math.max(2, Math.min(18, band - 2));
         const isTop = (i, slot) => top.some((p) => p.index === i && p.slot === slot);
         const bars = layers.map((l, i) => [1, -1].map((sign) => {
@@ -364,20 +384,26 @@ FL.charts = (() => {
           });
         }));
 
-        const placed = [];
-        const labels = top.map((p) => {
-          const text = `L${p.layer} ${p.slot === "mlp" ? "MLP" : p.name}`;
+        // Inside the plot. Two labels on one side that would touch become one label over both bars.
+        const place = (group) => {
+          const names = group.map((p) => (p.slot === "mlp" ? "MLP" : p.name));
+          const isOneKind = new Set(names).size === 1;
+          const text = group.map((p, i) => `L${p.layer}${isOneKind ? "" : ` ${names[i]}`}`).join(", ") + (isOneKind ? ` ${names[0]}` : "");
           const half = textWidth(text) / 2;
-          const at = Math.min(width - half, Math.max(half, x(p.index)));
-          const isUp = p.value > 0;
-          // Past every bar under the label, because a neighbor can be longer than the bar that has the label.
-          const under = layers.filter((_, i) => Math.abs(x(i) - at) < half + w / 2).map((l) => y(sum(l, isUp ? 1 : -1)));
-          const tip = isUp ? Math.min(...under) : Math.max(...under);
-          let row = isUp ? tip - 6 : tip + 14;
-          const hits = () => placed.some((q) => Math.abs(q.at - at) < q.half + half + 6 && Math.abs(q.row - row) < 13);
-          while (hits()) row += isUp ? -13 : 13;
-          placed.push({ at, half, row });
-          return s("text", { class: "callout", x: at, y: row, "text-anchor": "middle" }, text);
+          const middle = group.reduce((total, p) => total + x(p.index), 0) / group.length;
+          return { text, half, at: Math.min(width - pad.r - half, Math.max(pad.l + half, middle)) };
+        };
+        const labels = [1, -1].flatMap((sign) => {
+          const group = top.filter((p) => p.value * sign > 0).sort((p, q) => p.index - q.index);
+          const [first, second] = group.map((p) => place([p]));
+          const isTouching = second && Math.abs(first.at - second.at) < first.half + second.half + 8;
+          return (isTouching ? [place(group)] : [first, second].filter(Boolean)).map(({ text, half, at }) => {
+            // Past every bar under the label, because a neighbor can be longer than the bar that has the label.
+            const under = layers.filter((_, i) => Math.abs(x(i) - at) < half + w / 2).map((l) => y(sum(l, sign)));
+            const row = sign > 0 ? Math.min(...under) - 7 : Math.max(...under) + 15;
+            // The back hides the line of the pointer, which can be under the label.
+            return [s("rect", { class: "callout-back", x: at - half, y: row - 11, width: 2 * half, height: 14 }), s("text", { class: "callout", x: at, y: row, "text-anchor": "middle" }, text)];
+          });
         });
         return [bars, labels];
       },
@@ -390,7 +416,7 @@ FL.charts = (() => {
     const values = points.map((p) => p.distance ?? 0);
     const max = Math.max(0.01, ...values) * 1.08;
     return layerPlot({
-      layers: points.map((p) => p.layer), height: 132, domain: [0, max], scope,
+      layers: points.map((p) => p.layer), height: 144, domain: [0, max], scope,
       ticks: niceTicks(0, max, 2).map((t) => ({ ...t, label: `${Number((t.value * 100).toPrecision(2))}%` })),
       label: `Distance between the hidden states by layer. ${plainText(view.headline)}`,
       draw: ({ x, y, signal }) => {

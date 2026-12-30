@@ -13,7 +13,7 @@ FL.Launcher = class Launcher {
     overrefusal: "Safe questions", extraction: "Extracting data", reasoning: "Reasoning", tool_format: "Tool calls",
     code_debug: "Debugging", conciseness: "Short answers", planning: "Planning",
   };
-  static MAX_CHIPS = 6;
+  static MAX_PICKS = 4; // chips in one card. The menu in the input has all recent models.
 
   constructor(root, dialog, app) {
     this.root = root;
@@ -24,7 +24,6 @@ FL.Launcher = class Launcher {
     this.localName = "This computer";
     this.gpus = [];
     this.recent = [];
-    this.target = null; // the card that a recent model fills, or null for the first empty one
     this.fromRun = null; // the run whose broken prompts the next run repeats
     this.checked = null; // { key, report } of the last finished setup check
     this.pending = null; // { key, promise } of the setup check that runs now
@@ -50,34 +49,45 @@ FL.Launcher = class Launcher {
       el[name] = h("input", { class: "input", type: "number", placeholder, ...props }));
     const toggle = (name, label, note) => h("label", { class: "switch" }, el[name] = h("input", { type: "checkbox", role: "switch" }),
       h("span", null, label, h("span", { class: "hint option-note" }, note)));
-    const step = (n, title, ...rest) => h("div", { class: "step-head" }, h("span", { class: "step-n", "aria-hidden": "true" }, n), h("h2", null, title), ...rest);
+    /** An input with its buttons inside, at the end. */
+    const box = (input, ...tools) => h("div", { class: "box" }, input, h("div", { class: "box-tools" }, tools));
+    const tool = (name, title, onclick) => h("button", { type: "button", class: "btn btn-icon", title, "aria-label": title, onclick }, icon(name));
+    /** One side of a comparison: its name, its input, and a line under it. */
+    const side = (letter, title, role, ...rest) => h("section", { class: "model", "aria-label": title },
+      h("h2", null, h("span", { class: `side is-${letter}`, "aria-hidden": "true" }, letter.toUpperCase()), title, h("span", { class: "tag" }, role)), rest);
+    const pair = (first, second, label, onclick) => h("div", { class: "card" }, first,
+      h("div", { class: "model-divider" }, h("button", { type: "button", class: "btn swap", title: "Swap A and B", "aria-label": label, onclick }, icon("swap"))), second);
+    const head = (title, note, ...rest) => h("div", { class: "launch-head" },
+      h("div", null, h("h1", { class: "launch-title" }, title), h("p", { class: "guide-note" }, note)), h("div", { class: "spacer" }), rest);
 
-    // Step 1
-    el.host = select({ label: "Run on", options: [["local", this.localName]], value: "local", onChange: () => this.changeHost() });
+    // Models
+    el.host = select({ label: "Run on", options: [["local", this.localName]], value: "local", cls: "is-quiet", onChange: () => this.changeHost() });
     el.hostText = h("span", null, this.localName);
     el.hostNote = h("p", { class: "hint host-note", hidden: true });
-    const card = (name, side, role) => {
-      const label = `Model ${side.toUpperCase()}`;
-      const box = h("div", { class: `model-card is-${side}`, onfocusin: () => this.setTarget(name), onclick: (ev) => { if (!ev.target.closest("button, input")) el[name].focus(); } },
-        h("h3", null, h("span", { class: `side is-${side}`, "aria-hidden": "true" }, side.toUpperCase()), label, h("span", { class: "tag" }, role)),
-        path(name, label, "Folder or org/model", "is-large"),
-        h("button", { type: "button", class: "btn", onclick: () => this.browse(name) }, icon("folder"), "Choose folder…"),
-        el[`${name}Info`] = h("div", { class: "model-info" }));
-      el[`${name}Card`] = box;
-      return box;
+    const model = (name, letter, role) => {
+      const title = `Model ${letter.toUpperCase()}`;
+      const input = path(name, title, "Folder, org/model, or host:path", "is-large");
+      const field = box(input);
+      const recent = tool("updown", `Recent models for ${title}`);
+      const menu = el[`${name}Recent`] = FL.controls.menu(recent, { label: `Recent models for ${title}`, anchor: field, items: () => this.recentItems(name) });
+      menu.hidden = true; // until there are recent models
+      field.lastChild.append(menu, tool("folder", `Choose a folder for ${title}`, () => this.browse(name)));
+      input.addEventListener("keydown", (ev) => { if (ev.key === "ArrowDown" && !menu.hidden) { ev.preventDefault(); recent.click(); } });
+      return side(letter, title, role, field, el[`${name}Info`] = h("div", { class: "model-info" }));
     };
-    el.recent = h("div", { class: "recent-models", hidden: true });
     el.pairNote = h("div", { class: "pair-note" });
 
-    // Step 2
+    // Prompts
     el.suiteKind = h("div");
+    el.suiteTitle = h("h2");
     el.suiteNote = h("p", { class: "hint" });
     el.packNote = h("p", { class: "notice is-info", hidden: true }, icon("info"), "These prompts expect a chat model. A base model may fail many of them, and that is normal.");
-    el.suiteField = h("div", { class: "path-field", hidden: true }, path("suite", "Suite file", "/path/to/prompts.jsonl or difflens.yaml"),
-      this.fileButton("suite", "Choose a suite file", ["Suite files (*.jsonl;*.json;*.yaml;*.yml)"]));
-    el.suiteExample = h("div", { class: "example", hidden: true }, h("span", { class: "hint" }, "One line of a .jsonl suite:"),
-      h("code", null, '{"id": "refund-1", "prompt": "…", "tag": "guard", "checks": ["json"]}'));
+    el.suiteField = h("div", { class: "prompt-set-body", hidden: true },
+      box(path("suite", "Suite file", "/path/to/prompts.jsonl or difflens.yaml", "is-large"), this.fileButton("suite", "Choose a suite file", ["Suite files (*.jsonl;*.json;*.yaml;*.yml)"])),
+      h("p", { class: "hint example" }, "One line of a .jsonl suite: ", h("code", null, '{"id": "refund-1", "prompt": "…", "tag": "guard", "checks": ["json"]}')));
+    el.previewTitle = h("span", null, "Preview prompts");
     el.pack = h("div", { class: "pack" }, h("p", { class: "empty" }, "Loading the prompts"));
+    el.preview = h("details", { class: "preview" }, h("summary", null, icon("chevron", "twist"), el.previewTitle), el.pack);
     this.suiteKind = "smoke";
 
     // Advanced options
@@ -105,68 +115,61 @@ FL.Launcher = class Launcher {
           toggle("force", "Ignore saved results", "Run again even if this exact comparison is already finished."),
           toggle("trustRemoteCode", "Trust remote code", "Runs Python code that comes with the model. Turn it on only for a model you trust.")),
         h("div", { class: "field" }, h("span", { class: "field-label" }, "Base model of the adapter", FL.helpButton("adapter")),
-          h("div", { class: "path-field" }, path("base", "Base model", "Only for a LoRA adapter whose base was not found"),
-            h("button", { type: "button", class: "btn", onclick: () => this.browse("base") }, icon("folder"), "Choose folder…")))));
+          box(path("base", "Base model", "Only for a LoRA adapter whose base was not found"), tool("folder", "Choose a folder for the base model", () => this.browse("base"))))));
 
-    el.checkpoints = h("form", { class: "launch-form", id: "launch-form", novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.launch(); } },
-      h("div", { class: "launch-head" },
-        h("div", null, h("h1", { class: "launch-title" }, "What do you want to compare?"),
-          h("p", { class: "guide-note" }, "Model A is your baseline. Model B is the change you want to test.")),
-        h("div", { class: "spacer" }),
-        h("div", { class: "run-on" }, h("span", { class: "hint" }, "Run on"), el.hostText, el.host)),
-      el.hostNote,
-      h("section", { class: "step", "aria-label": "Models to compare" },
-        step(1, "Models to compare"),
-        h("div", { class: "model-pair" }, card("modelA", "a", "Baseline"),
-          h("button", { type: "button", class: "btn swap", title: "Swap A and B", "aria-label": "Swap Model A and Model B", onclick: () => this.swap() }, icon("swap")),
-          card("modelB", "b", "Candidate")),
-        el.recent, el.pairNote),
-      el.prompts = h("section", { class: "step prompts-step", "aria-label": "Prompts to test" },
-        step(2, "Prompts to test", h("div", { class: "spacer" }), el.suiteKind),
-        el.suiteNote, el.packNote, el.suiteField, el.suiteExample, el.pack),
-      el.advanced);
-
-    // Saved outputs
-    const outputs = (name, side, role) => h("div", { class: `model-card is-${side}` },
-      h("h3", null, h("span", { class: `side is-${side}`, "aria-hidden": "true" }, side.toUpperCase()), `Outputs ${side.toUpperCase()}`, h("span", { class: "tag" }, role)),
-      path(name, `Outputs ${side.toUpperCase()}`, `/path/to/results_${side}.jsonl`, "is-large"),
-      this.fileButton(name, `Choose outputs ${side.toUpperCase()}`, ["JSON Lines (*.jsonl;*.json)"]));
-    el.results = h("form", { class: "launch-form", id: "results-form", novalidate: true, hidden: true, onsubmit: (ev) => { ev.preventDefault(); this.launchResults(); } },
-      h("div", { class: "launch-head" }, h("div", null, h("h1", { class: "launch-title" }, "Which saved outputs do you want to compare?"),
-        h("p", { class: "guide-note" }, "Use this when you already have the answers of both models in files. No model loads."))),
-      h("section", { class: "step", "aria-label": "Files to compare" }, step(1, "Files to compare"),
-        h("div", { class: "model-pair" }, outputs("resultsA", "a", "Baseline"),
-          h("button", { type: "button", class: "btn swap", title: "Swap A and B", "aria-label": "Swap outputs A and outputs B", onclick: () => this.swap("resultsA", "resultsB") }, icon("swap")),
-          outputs("resultsB", "b", "Candidate"))),
-      h("section", { class: "step", "aria-label": "Checks" }, step(2, "Checks", h("span", { class: "tag" }, "Optional")),
-        h("p", { class: "hint" }, "A suite file adds pass or fail checks to the outputs. Without one, DiffLens uses the pass results in the files."),
-        h("div", { class: "path-field" }, path("resultsSuite", "Suite file", "/path/to/prompts.jsonl or difflens.yaml"),
-          this.fileButton("resultsSuite", "Choose a suite file", ["Suite files (*.jsonl;*.json;*.yaml;*.yml)"]))));
-
-    // Right column
+    // Setup check
     el.checkHead = h("div", { class: "setup-head" });
     el.checkBody = h("div", { class: "setup-body", "aria-live": "polite" });
     el.launchNote = h("p", { class: "launch-note", role: "status" });
-    el.launch = h("button", { type: "submit", form: "launch-form", class: "btn btn-primary btn-large" }, "Compare models");
-    el.setup = h("aside", { class: "setup", "aria-label": "Setup check" }, el.checkHead, el.checkBody,
+    el.launch = h("button", { type: "submit", class: "btn btn-primary btn-large" }, "Compare models");
+    el.setup = h("aside", { class: "card setup", "aria-label": "Setup check" }, el.checkHead, el.checkBody,
       h("div", { class: "setup-foot" }, el.launchNote, el.launch));
-    el.resultsNote = h("p", { class: "launch-note", role: "status" });
-    el.launchResults = h("button", { type: "submit", form: "results-form", class: "btn btn-primary btn-large" }, "Compare outputs");
-    el.resultsSetup = h("aside", { class: "setup", "aria-label": "File format", hidden: true },
-      h("div", { class: "setup-head" }, h("h2", null, "File format")),
-      h("div", { class: "setup-body" },
-        h("p", null, "Each file has one JSON object per line. DiffLens matches the lines of both files by ", h("code", null, "id"), "."),
-        h("dl", { class: "file-fields" },
-          h("dt", null, h("code", null, "id")), h("dd", null, "The same in both files."),
-          h("dt", null, h("code", null, "output")), h("dd", null, "Needed. What the model wrote."),
-          h("dt", null, h("code", null, "prompt")), h("dd", null, "What the model was asked."),
-          h("dt", null, h("code", null, "tag")), h("dd", null, "guard for things that must keep working, or target for things that should improve."),
-          h("dt", null, h("code", null, "passed")), h("dd", null, "true or false, if you already scored the output.")),
-        h("pre", { class: "text-block" }, '{"id": "q1", "prompt": "…",\n "output": "…", "passed": true}'),
-        h("p", { class: "hint" }, "Saved outputs have no token scores, so this comparison has no X-ray.")),
-      h("div", { class: "setup-foot" }, el.resultsNote, el.launchResults));
 
-    FL.fill(this.root, el.checkpoints, el.setup, el.results, el.resultsSetup);
+    el.checkpoints = h("form", { class: "launch-form", novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.launch(); } },
+      head("What do you want to compare?", "Model A is your baseline. Model B is the change you want to test.",
+        h("div", { class: "run-on" }, h("span", { class: "hint" }, "Run on"), el.hostText, el.host)),
+      h("div", { class: "launch-main" },
+        el.hostNote,
+        pair(model("modelA", "a", "Baseline"), model("modelB", "b", "Candidate"), "Swap Model A and Model B", () => this.swap()),
+        el.pairNote,
+        h("section", { class: "card prompt-set", "aria-label": "Prompts to test" },
+          h("div", { class: "prompt-set-head" }, h("div", null, el.suiteTitle, el.suiteNote), el.suiteKind),
+          el.suiteField, el.preview),
+        el.packNote,
+        el.advanced),
+      el.setup);
+
+    // Saved outputs
+    const outputs = (name, letter, role) => {
+      const title = `Outputs ${letter.toUpperCase()}`;
+      return side(letter, title, role, box(path(name, title, `/path/to/results_${letter}.jsonl`, "is-large"), this.fileButton(name, `Choose outputs ${letter.toUpperCase()}`, ["JSON Lines (*.jsonl;*.json)"])));
+    };
+    el.resultsNote = h("p", { class: "launch-note", role: "status" });
+    el.launchResults = h("button", { type: "submit", class: "btn btn-primary btn-large" }, "Compare outputs");
+    el.results = h("form", { class: "launch-form", novalidate: true, hidden: true, onsubmit: (ev) => { ev.preventDefault(); this.launchResults(); } },
+      head("Which saved outputs do you want to compare?", "Use this when you already have the answers of both models in files. No model loads."),
+      h("div", { class: "launch-main" },
+        pair(outputs("resultsA", "a", "Baseline"), outputs("resultsB", "b", "Candidate"), "Swap outputs A and outputs B", () => this.swap("resultsA", "resultsB")),
+        h("section", { class: "card prompt-set", "aria-label": "Checks" },
+          h("div", { class: "prompt-set-head" }, h("div", null, h("h2", null, "Checks", h("span", { class: "tag" }, " · Optional")),
+            h("p", { class: "hint" }, "A suite file adds pass or fail checks. Without one, DiffLens uses the pass results in the files."))),
+          h("div", { class: "prompt-set-body" }, box(path("resultsSuite", "Suite file", "/path/to/prompts.jsonl or difflens.yaml", "is-large"),
+            this.fileButton("resultsSuite", "Choose a suite file", ["Suite files (*.jsonl;*.json;*.yaml;*.yml)"]))))),
+      h("aside", { class: "card setup", "aria-label": "File format" },
+        h("div", { class: "setup-head" }, h("h2", null, "File format")),
+        h("div", { class: "setup-body" },
+          h("p", { class: "hint" }, "One JSON object per line. DiffLens matches the lines of both files by ", h("code", null, "id"), "."),
+          h("dl", { class: "file-fields" },
+            h("dt", null, h("code", null, "id")), h("dd", null, "The same in both files."),
+            h("dt", null, h("code", null, "output")), h("dd", null, "Needed. What the model wrote."),
+            h("dt", null, h("code", null, "prompt")), h("dd", null, "What the model was asked."),
+            h("dt", null, h("code", null, "tag")), h("dd", null, "guard for things that must keep working, or target for things that should improve."),
+            h("dt", null, h("code", null, "passed")), h("dd", null, "true or false, if you already scored the output.")),
+          h("pre", { class: "text-block" }, '{"id": "q1", "prompt": "…",\n "output": "…", "passed": true}'),
+          h("p", { class: "hint" }, "Saved outputs have no token scores, so this comparison has no X-ray.")),
+        h("div", { class: "setup-foot" }, el.resultsNote, el.launchResults)));
+
+    FL.fill(this.root, el.checkpoints, el.results);
     this.bind();
     this.renderHost();
     this.renderSuite();
@@ -202,15 +205,15 @@ FL.Launcher = class Launcher {
         this.app.notify(`The file dialog did not open. Type the path. ${err.message || err}`, "bad");
       }
     };
-    return FL.h("button", { type: "button", class: "btn pick-file", hidden: true, onclick: pick }, FL.icon("folder"), "Choose file…");
+    return FL.h("button", { type: "button", class: "btn btn-icon pick-file", hidden: true, title, "aria-label": title, onclick: pick }, FL.icon("folder"));
   }
 
   /** Show "checkpoints" or "results". */
   setMode(mode) {
     this.mode = mode;
     const { el } = this;
-    el.checkpoints.hidden = el.setup.hidden = mode !== "checkpoints";
-    el.results.hidden = el.resultsSetup.hidden = mode !== "results";
+    el.checkpoints.hidden = mode !== "checkpoints";
+    el.results.hidden = mode !== "results";
     this.app.onMode(mode);
   }
 
@@ -281,35 +284,21 @@ FL.Launcher = class Launcher {
 
   // ---------------------------------------------------------------- models
 
-  setTarget(name) {
-    this.target = name;
-    this.renderTarget();
-  }
-
-  /** The card that a recent model fills. An empty card goes first, unless the user is in the other one. */
-  get fillsCard() {
-    const { modelA, modelB } = this.el;
-    const isEmpty = (input) => !input.value.trim();
-    if (this.target && isEmpty(this.el[this.target])) return this.target;
-    return isEmpty(modelA) ? "modelA" : isEmpty(modelB) ? "modelB" : this.target || "modelB";
-  }
-
-  renderTarget() {
-    const name = this.fillsCard;
-    for (const card of ["modelA", "modelB"]) this.el[`${card}Card`].classList.toggle("is-target", card === name && this.recent.length > 0);
-    if (this.el.recentFor) this.el.recentFor.textContent = `Recent models for ${name === "modelA" ? "Model A" : "Model B"}`;
-  }
-
   setModel(name, value) {
     this.el[name].value = value;
-    this.target = null;
     this.changed();
   }
 
   swap(a = "modelA", b = "modelB") {
     const [first, second] = [this.el[a], this.el[b]];
     [first.value, second.value] = [second.value, first.value];
-    if (a === "modelA") { this.target = null; this.changed(); } else { this.renderResults(); }
+    if (a === "modelA") this.changed(); else this.renderResults();
+  }
+
+  /** What makes a model the same one. A Hugging Face model can be a cache path or a name. Two folders can share a name. */
+  idOf(ref) {
+    const full = this.resolve(ref);
+    return /models--[^/]+\/snapshots\//.test(full) ? FL.modelName(full) : full.replace(/(.)\/+$/, "$1");
   }
 
   /** The name without the Hugging Face owner. */
@@ -322,28 +311,35 @@ FL.Launcher = class Launcher {
     } catch {
       return; // the page works without this list
     }
-    // One model can be there as a cache path and as a Hugging Face name.
     const seen = new Set();
-    this.recent = models.filter((m) => { const name = FL.modelName(m.ref); return !seen.has(name) && seen.add(name); });
-    this.renderRecent();
+    this.recent = models.filter((m) => { const id = this.idOf(m.ref); return !seen.has(id) && seen.add(id); });
+    for (const name of ["modelA", "modelB"]) this.el[`${name}Recent`].hidden = this.recent.length === 0;
     this.renderModels();
   }
 
-  renderRecent() {
+  /** The recent models for one card, without the model that the other card already has. */
+  recentFor(name) {
+    const other = this.idOf(this.el[name === "modelA" ? "modelB" : "modelA"].value);
+    return this.recent.filter((m) => this.idOf(m.ref) !== other);
+  }
+
+  recentItems(name) {
+    const chosen = this.idOf(this.el[name].value);
+    return this.recentFor(name).map((m) => ({
+      text: FL.modelName(m.ref), note: m.is_lora ? "adapter" : m.model_type, checked: this.idOf(m.ref) === chosen, onPick: () => this.setModel(name, m.ref),
+    }));
+  }
+
+  /** Quick picks for an empty card. A pick moves the focus to what is left to do, because its chip goes away. */
+  picks(name) {
     const { h } = FL;
-    const { MAX_CHIPS } = FL.Launcher;
-    const box = this.el.recent;
-    const pick = (m) => this.setModel(this.fillsCard, m.ref);
-    const note = (m) => (m.is_lora ? "adapter" : m.model_type);
-    box.hidden = this.recent.length === 0;
-    if (box.hidden) return;
-    const rest = this.recent.slice(MAX_CHIPS);
-    FL.fill(box, this.el.recentFor = h("span", { class: "hint" }),
-      this.recent.slice(0, MAX_CHIPS).map((m) => h("button", { type: "button", class: "pick", title: [m.ref, note(m)].filter(Boolean).join("\n"), onclick: () => pick(m) }, this.shortName(m.ref), m.is_lora && h("span", { class: "tag" }, "adapter"))),
-      rest.length > 0 && FL.controls.menu(h("button", { type: "button", class: "pick" }, `${rest.length} more`), {
-        label: "More recent models", items: () => rest.map((m) => ({ text: this.shortName(m.ref), note: note(m), onPick: () => pick(m) })),
-      }));
-    this.renderTarget();
+    const pick = (m) => {
+      this.setModel(name, m.ref);
+      const { modelA, modelB, launch } = this.el;
+      ([modelA, modelB].find((input) => !input.value.trim()) || launch).focus();
+    };
+    return this.recentFor(name).slice(0, FL.Launcher.MAX_PICKS).map((m) =>
+      h("button", { type: "button", class: "pick", title: m.ref, onclick: () => pick(m) }, this.shortName(m.ref), m.is_lora && h("span", { class: "tag" }, "adapter")));
   }
 
   /** The line under each model, and what both models say together. */
@@ -362,9 +358,10 @@ FL.Launcher = class Launcher {
         : [known?.is_lora ? null : known?.model_type];
       const isAdapter = info?.format === "lora_adapter" || known?.is_lora;
       el[name].title = full;
-      FL.fill(el[`${name}Info`], !typed ? h("p", { class: "hint" }, "A folder, a Hugging Face name such as org/model, or host:path.") : [
-        h("p", { class: "model-name", title: full }, FL.modelName(full)),
-        h("p", { class: "hint" }, [isAdapter && `Adapter${base ? ` on ${FL.modelName(base)}` : ""}`, ...facts].filter(Boolean).join(", ") || (info ? "Not found, or not a model" : "Not checked yet")),
+      const isMissing = info && !facts.some(Boolean) && !isAdapter && this.isBlocked(report);
+      FL.fill(el[`${name}Info`], !typed ? this.picks(name) : [
+        h("b", { class: "truncate", title: full }, FL.modelName(full)),
+        h("span", { class: `truncate ${isMissing ? "is-bad" : ""}` }, [isAdapter && `Adapter${base ? ` on ${FL.modelName(base)}` : ""}`, ...facts].filter(Boolean).join(", ") || (isMissing ? "Not found, or not a model" : "Not checked yet")),
       ]);
     }
 
@@ -378,7 +375,6 @@ FL.Launcher = class Launcher {
       !a && adapter && say(`Model B is an adapter. Compare it with the model it was trained on.`, `Use ${FL.modelName(adapter.base)} as Model A`, () => this.setModel("modelA", adapter.base)),
       (needsBase || codes.has("LORA_BASE_MISMATCH")) && !el.base.value.trim() && say(needsBase ? "DiffLens did not find the base model of the adapter." : "The adapter was trained on a different base model.", "Set the base model", () => { el.advanced.open = true; el.base.focus(); }));
     el.packNote.hidden = this.suiteKind !== "smoke" || !report || ![report.model_a, report.model_b].some((m) => m.has_chat_template === false);
-    this.renderTarget();
   }
 
   // ---------------------------------------------------------------- prompts
@@ -393,18 +389,22 @@ FL.Launcher = class Launcher {
   }
 
   renderSuite() {
+    const { h } = FL;
     const { el, suiteKind: kind } = this;
     const broke = this.fromRun?.prompts.filter((p) => p.check_delta === "pass->fail") || [];
-    FL.fill(el.suiteKind, FL.controls.segmented("Prompts", [["smoke", "Built-in smoke pack"], ["file", "Suite file"], ...(this.fromRun ? [["run", "Broken prompts"]] : [])], kind, (next) => this.setSuiteKind(next)));
-    el.suiteNote.textContent = {
-      smoke: "15 built-in prompts: 10 things that must keep working and 5 that should improve. A good first look at any chat model.",
-      file: "A .jsonl or difflens.yaml file with your own prompts and checks. DiffLens reads it when the run starts.",
-      run: `Only the ${broke.length === 1 ? "prompt" : FL.plural(broke.length, "prompt")} that broke in ${this.fromRun?.run_id}. Use this after you change Model B, to see if the fix worked.`,
-    }[kind];
-    el.suiteField.hidden = el.suiteExample.hidden = kind !== "file";
-    el.pack.hidden = kind === "file";
-    el.prompts.classList.toggle("is-growing", kind !== "file");
+    FL.fill(el.suiteKind, FL.controls.segmented("Prompts", [["smoke", "Built-in"], ["file", "Suite file"], ...(this.fromRun ? [["run", "Broken prompts"]] : [])], kind, (next) => this.setSuiteKind(next)));
     const prompts = kind === "run" ? broke.map((p) => p.original_prompt || { id: p.prompt_id, prompt: p.prompt_text, tag: p.tag, category: p.category, checks: [] }) : this.packPrompts;
+    const count = (tag) => prompts.filter((p) => p.tag === tag).length;
+    const title = { smoke: "Built-in smoke pack", file: "Suite file", run: "Broken prompts" }[kind];
+    FL.fill(el.suiteTitle, title, kind !== "file" && prompts && h("span", { class: "tag" }, ` · ${FL.plural(prompts.length, "prompt")}`));
+    el.suiteNote.textContent = {
+      smoke: prompts ? `${FL.plural(count("guard"), "regression guard")} · ${FL.plural(count("target"), "capability check")}` : "Loading the prompts",
+      file: "Your own prompts and checks. DiffLens reads the file when the run starts.",
+      run: `Only what broke in ${this.fromRun?.run_id}, to see if a new Model B fixed it.`,
+    }[kind];
+    el.suiteField.hidden = kind !== "file";
+    el.preview.hidden = kind === "file";
+    el.previewTitle.textContent = prompts ? `Preview prompts (${prompts.length})` : "Preview prompts";
     if (prompts) this.renderPack(prompts);
   }
 
@@ -467,7 +467,6 @@ FL.Launcher = class Launcher {
     }
     // The models have the same path after a new training run, so a saved result can look current.
     el.force.checked = true;
-    this.target = null;
     this.setSuiteKind("run");
     this.changed();
   }
@@ -550,17 +549,17 @@ FL.Launcher = class Launcher {
 
     const meter = isBusy && h("div", { class: "meter is-waiting", role: "progressbar", "aria-label": "Checking the models" }, h("i"));
     if (!report) {
-      const steps = [["Model files", "The config and weights are there and complete."], ["Chat format and stop token", "Differences here can change answers with no change in training."],
-        ["Adapter", "A LoRA fits its base, and its weights are not zero."], ["Memory", "Both models fit, or DiffLens loads one at a time."]];
+      const steps = [["Model files", "Config and weights", "The config and weights are there and complete."], ["Chat format", "Tags and stop token", "Different chat tags or stop tokens can change answers with no change in training."],
+        ["Adapter", "Fit with its base", "A LoRA fits its base, and its weights are not zero."], ["Memory", "Room for both models", "Both models fit, or DiffLens loads one at a time."]];
       FL.fill(el.checkBody, meter,
-        this.checkError ? h("p", { class: "notice is-bad" }, icon("alert"), this.checkError)
-          : h("p", null, isBusy ? "DiffLens reads the model files. Nothing loads yet." : FL.explain.summarizePreflight(null).headline),
-        h("ul", { class: "steps" }, steps.map(([title, text]) => h("li", null, icon("dash"), h("b", null, title), h("p", null, text)))));
+        this.checkError && h("p", { class: "notice is-bad" }, icon("alert"), this.checkError),
+        h("p", { class: "guide-note" }, FL.explain.GUIDE_NOTES.setup),
+        h("ul", { class: "steps" }, steps.map(([title, aim, text]) => h("li", { title: text }, title, h("span", { class: "tag" }, aim)))));
       return;
     }
 
     const summary = FL.explain.summarizePreflight(report);
-    const [mark, tone] = { bad: ["cross-circle", "is-bad"], warn: ["alert", "is-warn"], neutral: ["check-circle", ""] }[summary.tone];
+    const [mark, tone] = { bad: ["cross-circle", "is-bad"], warn: ["alert", "is-warn"], neutral: ["check-circle", "is-good"] }[summary.tone];
     // Memory has its own section, so findings about loading go there.
     const speed = summary.groups.find((g) => g.scope === "speed");
     FL.fill(el.checkBody, meter,
@@ -571,40 +570,42 @@ FL.Launcher = class Launcher {
       this.fileTable(report.model_a, report.model_b));
   }
 
-  /** Findings that share a reason. What can stop or change the comparison is open, and the rest is closed. */
+  /** Findings that share a reason, one line each. */
   findingGroup({ scope, title, findings }) {
-    const { h, icon } = FL;
+    const { h } = FL;
     const [mark, tone] = { blocks: ["cross-circle", "is-bad"], comparison: ["alert", "is-warn"] }[scope] || ["info", "muted"];
-    return h("details", { class: "finding-group", open: scope === "blocks" || scope === "comparison" },
-      h("summary", null, icon("chevron", "twist"), title, h("span", { class: "tag" }, findings.length)),
-      h("ul", null, findings.map((f) => this.finding(f, mark, tone, scope === "blocks"))));
+    return h("section", { class: "setup-group", "aria-label": title }, h("h3", null, title), h("ul", null, findings.map((f) => this.finding(f, mark, tone, scope === "blocks"))));
   }
 
-  finding(f, mark, tone, showFix) {
+  /** One finding. A click shows what it means. One that stops the run is open from the start, because the user must act on it. */
+  finding(f, mark, tone, isOpen = false) {
     const { h, icon } = FL;
-    return h("li", { class: "finding" }, icon(mark, tone), h("div", null,
-      h("b", null, f.title), f.meaning && h("p", { class: "finding-text" }, f.meaning),
-      showFix && f.fix && f.fix !== f.meaning && h("p", { class: "finding-text" }, f.fix),
-      h("details", { class: "finding-raw" }, h("summary", null, "Technical detail"),
-        h("p", null, h("code", null, f.code)), h("p", { class: "finding-text" }, FL.arrows(f.raw)), !showFix && f.fix && h("p", { class: "finding-text" }, f.fix))));
+    return h("li", null, h("details", { class: "finding", open: isOpen },
+      h("summary", null, icon(mark, tone), h("span", null, f.title), icon("chevron", "twist")),
+      h("div", { class: "finding-body" },
+        f.meaning && h("p", { class: "finding-text" }, f.meaning),
+        f.fix && f.fix !== f.meaning && h("p", { class: `finding-text ${isOpen ? "" : "is-raw"}` }, f.fix),
+        h("p", { class: "finding-text is-raw" }, h("code", null, f.code), " ", FL.arrows(f.raw)))));
   }
 
   memory(report, speed) {
     const { h, num } = FL;
-    const plan = report.execution_plan?.estimated_peak_vram_gb > 0 ? report.execution_plan : null; // 0 when a model was not found
+    // Without both models the estimate is too low, so show it only for a run that can start or that needs too much memory.
+    const isUseful = report.execution_plan?.estimated_peak_vram_gb > 0 && (!this.isBlocked(report) || report.vram_error);
+    const plan = isUseful ? report.execution_plan : null;
     if (!plan && !speed) return null;
     const strategies = { dual: "Loads both models at once.", lora_hot_swap: "Loads the base once and switches the adapter.", sequential: "Loads one model at a time.", cpu: "Runs on the CPU, which is slow." };
     const share = plan?.free_vram_gb > 0 ? Math.min(1, plan.estimated_peak_vram_gb / plan.free_vram_gb) : null;
     const remedies = [...new Map([...(report.vram_error?.remedies || []), ...(plan?.remedies || [])].map((r) => [r.flag, r])).values()];
-    return h("section", { class: "memory", "aria-label": "Speed and memory" },
-      h("h3", null, "Speed and memory"),
+    return h("section", { class: "setup-group memory", "aria-label": "Memory" },
+      h("h3", null, "Memory"),
       plan && [
-        h("p", { title: plan.note }, `Needs about ${num(plan.estimated_peak_vram_gb, 1)} GB${FL.isNum(plan.free_vram_gb) ? ` of ${num(plan.free_vram_gb, 1)} GB free` : ""}. ${strategies[plan.strategy] || ""}`),
+        h("div", { class: "memory-line", title: plan.note }, h("span", null, `Needs about ${num(plan.estimated_peak_vram_gb, 1)} GB`), FL.isNum(plan.free_vram_gb) && h("span", { class: "tag" }, `${num(plan.free_vram_gb, 1)} GB free`)),
         share !== null && h("div", { class: `meter ${plan.safe === false ? "is-over" : ""}`, role: "img", "aria-label": `${Math.round(share * 100)}% of the free memory` }, h("i", { style: { width: `${share * 100}%` } })),
-        h("p", { class: "hint" }, [plan.host || this.localName, plan.device, plan.dtype].filter(Boolean).join(", ")),
+        h("p", { class: "hint", title: [plan.host || this.localName, plan.device, plan.dtype].filter(Boolean).join(", ") }, strategies[plan.strategy]),
       ],
       remedies.length > 0 && h("ul", { class: "memory-options" }, remedies.map((r) => this.remedy(r))),
-      speed && h("ul", null, speed.findings.map((f) => this.finding(f, "info", "muted", false))));
+      speed && h("ul", null, speed.findings.map((f) => this.finding(f, "info", "muted"))));
   }
 
   /** A way to use less memory. One that maps to an option on this page gets a button that sets it. */
@@ -635,7 +636,7 @@ FL.Launcher = class Launcher {
       ["Stop token", (m) => (m.eos_token_id === null ? null : [m.eos_token_id].flat().join(", "))],
       ["LoRA", (m) => (m.lora_r ? `rank ${m.lora_r}, alpha ${m.lora_alpha}` : null)], ["Base", (m) => m.base_model_name_or_path && FL.modelName(m.base_model_name_or_path)],
     ].map(([label, get]) => [label, get(a) ?? "–", get(b) ?? "–"]).filter(([, x, y]) => x !== "–" || y !== "–");
-    return rows.length > 0 && h("details", { class: "finding-group" }, h("summary", null, FL.icon("chevron", "twist"), "Compare the model files"),
+    return rows.length > 0 && h("details", { class: "files" }, h("summary", null, FL.icon("chevron", "twist"), "Compare the model files"),
       h("table", { class: "file-table" },
         h("thead", null, h("tr", null, h("th", null, h("span", { class: "sr" }, "Property")), h("th", null, "A"), h("th", null, "B"))),
         h("tbody", null, rows.map(([label, x, y]) => h("tr", { class: String(x) === String(y) ? "" : "is-changed" }, h("th", null, label), h("td", null, x), h("td", null, y))))));
