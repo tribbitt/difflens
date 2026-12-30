@@ -29,6 +29,7 @@ FL.Launcher = class Launcher {
     this.machineNote = null; // { text, isBad } about a remote machine
     this.runs = [];
     this.fromRun = null; // the run whose prompts the next run repeats
+    this.runOptions = null; // the options of the run that this form started from
     this.overrides = new Set(); // the options that a fix for a failed run changed, until the user changes them
     this.checked = null; // { key, report } of the last finished setup check
     this.pending = null; // { key, promise } of the setup check that runs now
@@ -582,9 +583,9 @@ FL.Launcher = class Launcher {
       const isSampled = sampling.mode === "sampled";
       for (const [name, key] of [["samples", "k"], ["temperature", "temperature"], ["topP", "top_p"], ["seed", "seed"]]) el[name].value = isSampled ? sampling[key] : "";
     }
-    this.applyOptions(options);
     // The models have the same path after a new training run, so a saved result can look current.
     el.force.checked = true;
+    this.applyOptions(options);
     // A run that failed early has no prompts.
     const hasPrompts = (run.prompts || []).length > 0;
     if (!hasPrompts) this.app.notify("That run has no saved prompts, so the built-in prompts are set.");
@@ -599,6 +600,7 @@ FL.Launcher = class Launcher {
     // The run saved the GPU that it got, also when the choice was automatic. So only a fix sets one.
     el.gpu.value = "";
     this.findMachine(); // before the GPU, because another machine clears it
+    this.runOptions = this.options();
     if (sequential !== undefined && sequential !== el.sequential.checked) { el.sequential.checked = sequential; this.overrides.add("sequential"); }
     if (["bf16", "fp16", "fp32"].includes(dtype) && dtype !== el.dtype.value) { el.dtype.value = dtype; this.overrides.add("dtype"); }
     if (Number.isInteger(gpu)) {
@@ -714,11 +716,12 @@ FL.Launcher = class Launcher {
     const summary = FL.explain.summarizePreflight({ ...report, findings: report.findings.filter((f) => f.code !== "HF_HUB_UNVERIFIED_OFFLINE") });
     const waiting = [["Model A", el.modelA.value], ["Model B", el.modelB.value]].filter(([, ref]) => this.isUnchecked(ref)).map(([name]) => name);
     const isWaiting = waiting.length > 0 && summary.tone !== "bad";
+    const notes = summary.groups.reduce((n, g) => n + g.findings.length, 0); // all of them, because the list has all of them
     const [mark, tone] = isWaiting ? ["info", "muted"] : { bad: ["cross-circle", "is-bad"], warn: ["alert", "is-warn"], neutral: ["check-circle", "is-good"] }[summary.tone];
     // Memory has its own section, so findings about loading go there.
     const speed = summary.groups.find((g) => g.scope === "speed");
     FL.fill(el.checkBody, meter,
-      h("p", { class: "setup-verdict" }, icon(mark, tone), isWaiting ? `${waiting.join(" and ")} ${waiting.length > 1 ? "need" : "needs"} a download` : summary.headline),
+      h("p", { class: "setup-verdict" }, icon(mark, tone), isWaiting ? `${waiting.join(" and ")} ${waiting.length > 1 ? "need" : "needs"} a download` : summary.tone !== "bad" && notes ? `Ready · ${FL.plural(notes, "note")}` : summary.headline),
       isWaiting && h("p", { class: "hint" }, `${waiting.length > 1 ? "They are" : "It is"} downloaded and checked when the run starts.`),
       summary.groups.filter((g) => g !== speed).map((g) => this.findingGroup(g)),
       this.memory(report, speed),
@@ -803,17 +806,27 @@ FL.Launcher = class Launcher {
 
   // ---------------------------------------------------------------- advanced options
 
-  /** Count the options that are not at their default, so a closed section never hides a changed one. */
+  /** The options as texts, "" for off. The numbers for sampling count only while they are in use. */
+  options() {
+    const { el } = this;
+    const out = {};
+    for (const name of ["dtype", "gpu", "sampling", "maxTokens", "base"]) out[name] = String(el[name].value);
+    for (const name of ["sequential", "force", "trustRemoteCode"]) out[name] = el[name].checked ? "on" : "";
+    if (el.sampling.value === "sampled") for (const name of ["samples", "temperature", "topP", "seed"]) out[name] = el[name].value;
+    return out;
+  }
+
+  /**
+   * Count the options that the user or a fix changed, so a closed section never hides one. After a run they count from the
+   * options of that run, and else from the defaults.
+   */
   renderAdvanced() {
     const { el } = this;
     const isSampled = el.sampling.value === "sampled";
-    const changed = [
-      el.dtype.value !== "bf16", el.gpu.value !== "", el.maxTokens.value !== "", el.sampling.value !== "",
-      ...(isSampled ? [el.samples, el.temperature, el.topP, el.seed].map((input) => input.value !== "") : []),
-      el.sequential.checked, el.force.checked, el.trustRemoteCode.checked, el.base.value !== "",
-    ].filter(Boolean).length;
+    const start = this.runOptions || { dtype: "bf16" };
+    const changed = Object.entries(this.options()).filter(([name, value]) => value !== (start[name] ?? "")).length;
     for (const name of ["dtype", "gpu", "sequential"]) el[`${name}Mark`].hidden = !this.overrides.has(name);
-    el.advancedTitle.textContent = changed ? `Advanced options (${changed} changed)` : "Advanced options";
+    el.advancedTitle.textContent = changed ? `Advanced options (${changed} changed)` : this.runOptions ? "Advanced options (same as the run)" : "Advanced options";
     el.sampledFields.hidden = !isSampled;
     el.gpuField.hidden = this.gpus.length < 2 && el.gpu.value === "";
     const report = this.isCurrent ? this.checked.report : null;
