@@ -1681,23 +1681,56 @@ def test_sequential_mode_minimizes_model_reloads_and_matches_dual(
 def test_forward_completion_logits_with_logits_to_keep_matches_full_forward_on_cpu(
     tiny_checkpoints: dict[str, Path | int],
 ) -> None:
-    """Lockstep forward with logits_to_keep is bit-identical to full forward on CPU and falls back cleanly."""
-    from difflens.engine.diff_engine import _forward_completion_logits, _supports_logits_to_keep
+    """Lockstep forward gates logits_to_keep to long prompts on verified backends and matches full forward bit-for-bit."""
+    from difflens.engine.diff_engine import (
+        _forward_completion_logits,
+        _should_use_logits_to_keep,
+        _supports_logits_to_keep,
+    )
     from difflens.engine.loader import load_model_pair
 
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
     handle = load_model_pair(ref_a, ref_a, dtype="fp32", device="cpu", sequential=True)
     try:
         with handle.use_model("a") as model:
-            prompt_ids = [1, 2, 3, 4, 5, 6]
-            comp_ids = [7, 8, 9, 10]
             assert _supports_logits_to_keep(model)
-            fast = _forward_completion_logits(model, prompt_ids, comp_ids, torch.device("cpu"))
-            with torch.no_grad():
-                full = model(input_ids=torch.tensor([prompt_ids + comp_ids]), use_cache=False).logits[
-                    0, len(prompt_ids) - 1 : len(prompt_ids) - 1 + len(comp_ids), :
-                ].float()
-            assert torch.equal(fast, full)
+            # Backend / shape gating: disabled for short prompts, MPS T < 16, and unverified backends like CUDA
+            assert not _should_use_logits_to_keep(model, 64, 32, torch.device("cpu"))
+            assert _should_use_logits_to_keep(model, 256, 2, torch.device("cpu"))
+            assert not _should_use_logits_to_keep(model, 256, 8, torch.device("mps"))
+            assert _should_use_logits_to_keep(model, 256, 16, torch.device("mps"))
+            assert not _should_use_logits_to_keep(model, 512, 64, torch.device("cuda"))
+
+            # Short prompt (safe path) and long prompt (logits_to_keep active) on CPU
+            for prompt_ids, comp_ids in (
+                ([1, 2, 3, 4, 5, 6], [7, 8, 9, 10]),
+                ([(i % 20) + 1 for i in range(256)], [7, 8, 9, 10]),
+            ):
+                got = _forward_completion_logits(model, prompt_ids, comp_ids, torch.device("cpu"))
+                with torch.no_grad():
+                    full = model(input_ids=torch.tensor([prompt_ids + comp_ids]), use_cache=False).logits[
+                        0, len(prompt_ids) - 1 : len(prompt_ids) - 1 + len(comp_ids), :
+                    ].float()
+                assert torch.equal(got, full)
+
+            # On MPS (when available), short completions (<= 8) AND long completions (>= 16) are bit-identical
+            if torch.backends.mps.is_available():
+                mps_dev = torch.device("mps")
+                model_mps = model.to(mps_dev)
+                try:
+                    for prompt_ids, comp_ids in (
+                        ([1, 2, 3, 4, 5, 6, 7, 8], [9, 10, 11]),
+                        ([(i % 20) + 1 for i in range(256)], [(i % 20) + 5 for i in range(8)]),
+                        ([(i % 20) + 1 for i in range(256)], [(i % 20) + 5 for i in range(16)]),
+                    ):
+                        got_m = _forward_completion_logits(model_mps, prompt_ids, comp_ids, mps_dev)
+                        with torch.no_grad():
+                            full_m = model_mps(
+                                input_ids=torch.tensor([prompt_ids + comp_ids], device=mps_dev), use_cache=False
+                            ).logits[0, len(prompt_ids) - 1 : len(prompt_ids) - 1 + len(comp_ids), :].float().cpu()
+                        assert torch.equal(got_m, full_m)
+                finally:
+                    model.to("cpu")
 
             # Fallback for a custom model without logits_to_keep parameter
             class _NoKeepModel(torch.nn.Module):
@@ -1710,8 +1743,14 @@ def test_forward_completion_logits_with_logits_to_keep_matches_full_forward_on_c
 
             wrapped = _NoKeepModel(model)
             assert not _supports_logits_to_keep(wrapped)
+            assert not _should_use_logits_to_keep(wrapped, 256, 16, torch.device("cpu"))
+            prompt_ids, comp_ids = [1, 2, 3, 4, 5, 6], [7, 8, 9, 10]
             fallback = _forward_completion_logits(wrapped, prompt_ids, comp_ids, torch.device("cpu"))
-            assert torch.equal(fallback, full)
+            with torch.no_grad():
+                full_short = model(input_ids=torch.tensor([prompt_ids + comp_ids]), use_cache=False).logits[
+                    0, len(prompt_ids) - 1 : len(prompt_ids) - 1 + len(comp_ids), :
+                ].float()
+            assert torch.equal(fallback, full_short)
     finally:
         handle.unload()
 

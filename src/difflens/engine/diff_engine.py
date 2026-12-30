@@ -491,6 +491,33 @@ def _supports_logits_to_keep(model: nn.Module) -> bool:
     return supported
 
 
+_LOGITS_TO_KEEP_MIN_PROMPT_TOKENS = 256
+_LOGITS_TO_KEEP_MIN_COMPLETION_MPS = 16
+
+
+def _should_use_logits_to_keep(
+    model: nn.Module,
+    prompt_len: int,
+    completion_len: int,
+    device: torch.device,
+) -> bool:
+    """Use `logits_to_keep` only on long prompts and backends verified bit-identical to full forward.
+
+    - Short prompts (< 256 tokens): negligible memory savings; always use the safe full forward.
+    - MPS: Metal switches to a different skinny GEMM kernel for <= 8 rows (up to 0.125 bf16 delta),
+      so require `completion_len >= 16` (verified bit-identical across bf16/fp16/fp32).
+    - CPU: verified bit-identical for `completion_len >= 2`.
+    - CUDA and any other unverified backend: default to the safe full forward path.
+    """
+    if prompt_len < _LOGITS_TO_KEEP_MIN_PROMPT_TOKENS or completion_len < 2:
+        return False
+    if device.type == "cpu":
+        return _supports_logits_to_keep(model)
+    if device.type == "mps":
+        return completion_len >= _LOGITS_TO_KEEP_MIN_COMPLETION_MPS and _supports_logits_to_keep(model)
+    return False
+
+
 def _forward_completion_logits(
     model: nn.Module,
     prompt_ids: list[int],
@@ -500,8 +527,7 @@ def _forward_completion_logits(
     """Run exact raw-token-ID teacher-forcing and return completion logits `[T, V]` on float32 CPU.
 
     Excludes prompt template prefix positions: index `prompt_len - 1 + pos` predicts
-    `completion_ids[pos]`. Uses `logits_to_keep` when supported to avoid materializing
-    prompt-prefix vocabulary logits on long prompts.
+    `completion_ids[pos]`. Uses `logits_to_keep` only on long prompts and verified backends.
     """
     if not completion_ids or not prompt_ids:
         return torch.empty((0, 0), dtype=torch.float32)
@@ -510,10 +536,8 @@ def _forward_completion_logits(
     input_ids = torch.tensor([full_ids], dtype=torch.long, device=device)
     start = len(prompt_ids) - 1
     end = start + len(completion_ids)
-    # Skip single-token completions so GEMM does not degrade to a different GEMV kernel,
-    # and skip length-1 prompts where logits_to_keep would keep the entire sequence anyway.
     keep = len(completion_ids) + 1
-    use_keep = len(prompt_ids) > 1 and len(completion_ids) >= 2 and _supports_logits_to_keep(model)
+    use_keep = _should_use_logits_to_keep(model, len(prompt_ids), len(completion_ids), device)
     with torch.no_grad():
         outputs = None
         if use_keep:
