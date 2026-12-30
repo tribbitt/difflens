@@ -51,7 +51,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .story-tab:hover { color: var(--ink); background: var(--bg-hover); }
 .story-tab[aria-expanded="true"] { color: var(--ink); background: var(--bg-active); }
 .story-tab .icon { width: 14px; height: 14px; color: var(--ink-3); }
-.story-tab .badge { padding: 0 5px; line-height: 16px; }
+.tab-mark { width: 6px; height: 6px; background: var(--warn); border-radius: 50%; }
 .caret { transform: rotate(90deg); transition: transform var(--fast); }
 [aria-expanded="true"] > .caret { transform: rotate(-90deg); }
 /*

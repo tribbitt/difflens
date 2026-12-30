@@ -162,11 +162,13 @@ FL.RunView = class RunView {
     // A run that failed or that gave invalid numbers starts open, because its headline is not enough to act on.
     const panel = this.state.panel === undefined ? (run.status === "failed" || story.level === "unreliable" ? "summary" : null) : this.state.panel;
     this.openPanel = panel;
-    // Only notes that stop a run or can change answers. Notes about loading or training are in the panel, without a count.
-    const { counts: notes } = FL.explain.summarizePreflight(run.preflight);
-    const warnings = run.preflight ? notes.blocks + notes.comparison : 0;
-    const tab = (key, text, count) => h("button", { type: "button", class: "story-tab", "data-panel": key, "aria-expanded": String(panel === key), onclick: () => this.setPanel(panel === key ? null : key, key) },
-      text, count > 0 && h("span", { class: "badge is-warn" }, count), icon("chevron", "caret"));
+    // Setup shows when the check left any note. It has no count, because the launcher counts all notes and this
+    // list has them all too. An amber dot says that a note can change answers or stopped the run.
+    const { counts: notes, groups } = FL.explain.summarizePreflight(run.preflight);
+    const hasNotes = Boolean(run.preflight) && groups.length > 0;
+    const matters = run.preflight ? notes.blocks + notes.comparison > 0 : false;
+    const tab = (key, text, isMarked = false) => h("button", { type: "button", class: "story-tab", "data-panel": key, "aria-expanded": String(panel === key), onclick: () => this.setPanel(panel === key ? null : key, key) },
+      text, isMarked && h("span", { class: "tab-mark", role: "img", "aria-label": "A note can change answers", title: "A note can change answers" }), icon("chevron", "caret"));
     const broke = run.prompts.filter((p) => p.check_delta === "pass->fail").length;
     const canRerun = this.isLiveHost && run.mode === "gpu_diff" && !this.isRunning && broke > 0 && this.host.onRerunRegressions;
     // A live run draws the strip again for each prompt, so give the focus back to the same control.
@@ -181,7 +183,7 @@ FL.RunView = class RunView {
         h("div", { class: "story-tabs" },
           run.status === "queued" && this.isLiveHost && h("button", { type: "button", class: "btn", onclick: (ev) => { ev.currentTarget.disabled = true; this.cancelRun(); } }, "Cancel run"),
           canRerun && h("button", { type: "button", class: "story-tab", title: `Run ${plural(broke, "prompt")} again with the same settings`, onclick: () => this.host.onRerunRegressions(run.run_id) }, "Re-run regressions"),
-          warnings > 0 && tab("setup", "Setup", warnings), tab("summary", hasSummary ? "Summary" : "Run details"))),
+          hasNotes && tab("setup", "Setup", matters), tab("summary", hasSummary ? "Summary" : "Run details"))),
       panel === "setup" && h("div", { class: `story-panel ${this.isPanelEntering ? "is-entering" : ""}` }, this.setupNotes()),
       panel === "summary" && h("div", { class: `story-panel ${this.isPanelEntering ? "is-entering" : ""}` },
         story.takeaways.length > 0 && h("ul", { class: "takeaways" }, story.takeaways.map((item) => h("li", null, point(item)))),
