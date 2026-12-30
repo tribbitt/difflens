@@ -711,7 +711,7 @@ FL.Launcher = class Launcher {
   memory(report, speed) {
     const { h, num } = FL;
     // Without both models the estimate is too low, so show it only for a run that can start or that needs too much memory.
-    const isKnown = !report.findings.some((f) => f.code === "VRAM_ESTIMATE_UNKNOWN");
+    const isKnown = !report.execution_plan?.estimate_partial && !report.findings.some((f) => f.code === "VRAM_ESTIMATE_UNKNOWN");
     const isUseful = isKnown && report.execution_plan?.estimated_peak_vram_gb > 0 && (!this.isBlocked(report) || report.vram_error);
     const plan = isUseful ? report.execution_plan : null;
     if (!plan && !speed) return null;
