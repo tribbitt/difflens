@@ -87,11 +87,11 @@ html, body, .app { height: 100%; overflow: hidden; }
 @media (max-width: 1399px) { .app[data-xray="open"] .brand { flex: none; } }
 
 /*
- * The page draws under the macOS title bar (`?inset=1` from desktop.py). The window buttons take the first 76px of a
- * 38px strip. The rail is as wide as they are, so its border does not cut through them.
+ * The page draws under the macOS title bar (`?inset=1` from desktop.py). The window buttons take the first 78px of a
+ * 38px strip, and their middle is 19px from the top. The top bar has the same height, so one line goes through all. The rail is as wide as they are, so its border does not cut through them.
  */
-:root[data-inset="1"] { --w-rail: 76px; }
-:root[data-inset="1"] .sidebar-head { height: 38px; padding: 0 var(--s2) 8px 76px; } /* the middle of the window buttons is 14px from the top */
+:root[data-inset="1"] { --w-rail: 78px; --h-topbar: 38px; }
+:root[data-inset="1"] .sidebar-head { padding: 0 var(--s2) 0 78px; }
 @container sidebar (max-width: 80px) {
   :root[data-inset="1"] .sidebar-head { height: auto; padding: 38px 0 var(--s1); }
 }
@@ -121,7 +121,7 @@ html, body, .app { height: 100%; overflow: hidden; }
 }
 .launch-head { grid-column: 1 / -1; display: flex; align-items: flex-end; gap: var(--s4); }
 .launch-title { font-size: var(--fs-display); line-height: 28px; }
-.run-on { display: flex; align-items: center; gap: var(--s1); flex: none; min-height: var(--h-control); white-space: nowrap; }
+.run-on { display: flex; align-items: center; gap: var(--s1); flex: none; min-height: var(--h-control); margin-right: -7px; white-space: nowrap; }
 .launch-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s4); }
 .host-note.is-warn { color: var(--warn); }
 

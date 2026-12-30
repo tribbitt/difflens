@@ -213,7 +213,8 @@
   /** Color of the dot of a run. A run is never green just because it finished. The line under the name says the same in words. */
   const runTone = (row, tone) => (LIVE.has(row.status) ? "is-live" : { bad: "is-bad", warn: "is-warn", change: "is-warn", good: "is-good" }[tone] || "muted");
 
-  function runItem(row) {
+  /** `isRepeated` is true when another run has a Model B of the same name. Only then the line needs the name of A. */
+  function runItem(row, isRepeated) {
     const { names, headline, tone } = FL.explain.summarizeRunRow(row);
     const { completed_prompts: done = 0, total_prompts: planned = 0 } = row.progress || {};
     const isLive = LIVE.has(row.status);
@@ -221,7 +222,7 @@
     return h("a", { class: "run-item", href: runHash(row.run_id), title: `${names.a} → ${names.b}\n${headline}\n${row.run_id}, ${when}`, "aria-current": page === "run" && row.run_id === current?.run_id ? "page" : null },
       h("i", { class: `run-dot ${runTone(row, tone)}` }),
       h("span", { class: "run-name truncate" }, names.b), h("span", { class: "run-when" }, isLive ? "" : when.replace(/^just | ago$/g, "")),
-      h("span", { class: "run-line truncate" }, `${headline} · vs ${names.a}`),
+      h("span", { class: "run-line truncate" }, isRepeated ? `${headline} · vs ${names.a}` : headline),
       isLive && h("div", { class: `meter ${done ? "" : "is-waiting"}` }, h("i", { style: { width: `${planned ? (100 * done) / planned : 0}%` } })));
   }
 
@@ -238,8 +239,10 @@
     drawnRuns = key;
     const shown = runs.filter((row) => words.every((w) => runText(row).includes(w)));
     shown.sort((a, b) => LIVE.has(b.status) - LIVE.has(a.status)); // the sort is stable, so the newest stay first
+    const names = runs.map((row) => FL.explain.summarizeRunRow(row).names.b);
+    const isRepeated = ({ names: { b } }) => names.indexOf(b) !== names.lastIndexOf(b);
     const focused = list.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
-    fill(list, shown.length ? shown.map(runItem) : h("p", { class: "run-empty" }, runs.length ? "No run matches this filter." : "Finished runs show here."));
+    fill(list, shown.length ? shown.map((row) => runItem(row, isRepeated(FL.explain.summarizeRunRow(row)))) : h("p", { class: "run-empty" }, runs.length ? "No run matches this filter." : "Finished runs show here."));
     if (focused) [...list.children].find((el) => el.getAttribute("href") === focused)?.focus();
   }
 
@@ -561,9 +564,12 @@
   // The native window takes ⌘N. A browser keeps it for itself.
   FL.desktop.onReady(() => byId("new-comparison").append(kbd(isMac ? "⌘N" : "Ctrl N")));
   // An empty part of these bars moves the native window. pywebview also starts a move from what is inside, so stop that.
+  // A double click does what a title bar does.
+  const isControl = (ev) => ev.target.closest("a, button, input, .select");
   for (const bar of [document.querySelector(".sidebar-head"), byId("topbar")]) {
     bar.classList.add("pywebview-drag-region");
-    bar.addEventListener("mousedown", (ev) => { if (ev.target.closest("a, button, input, .select")) ev.stopPropagation(); });
+    bar.addEventListener("mousedown", (ev) => { if (isControl(ev)) ev.stopPropagation(); });
+    bar.addEventListener("dblclick", (ev) => { if (!isControl(ev)) FL.desktop.zoomWindow().catch(() => {}); }); // the window keeps its size
   }
   renderSettings();
   renderHost();

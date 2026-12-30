@@ -9,7 +9,7 @@
   color-scheme: light dark;
 
   /* Surfaces, back to front. desktop.py reads --bg-window, so keep it as two hex values. */
-  --bg-window: light-dark(#f8f8f7, #0e0f11);
+  --bg-window: light-dark(#ffffff, #0e0f11);
   --bg-sidebar: light-dark(#f1f1ef, #121316);
   --bg-panel: light-dark(#ffffff, #15171b);
   --bg-raised: light-dark(#ffffff, #1c1f24);

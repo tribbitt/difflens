@@ -85,9 +85,8 @@ FL.Launcher = class Launcher {
     el.suiteField = h("div", { class: "prompt-set-body", hidden: true },
       box(path("suite", "Suite file", "/path/to/prompts.jsonl or difflens.yaml", "is-large"), this.fileButton("suite", "Choose a suite file", ["Suite files (*.jsonl;*.json;*.yaml;*.yml)"])),
       h("p", { class: "hint example" }, "One line of a .jsonl suite: ", h("code", null, '{"id": "refund-1", "prompt": "…", "tag": "guard", "checks": ["json"]}')));
-    el.previewTitle = h("span", null, "Preview prompts");
     el.pack = h("div", { class: "pack" }, h("p", { class: "empty" }, "Loading the prompts"));
-    el.preview = h("details", { class: "preview" }, h("summary", null, icon("chevron", "twist"), el.previewTitle), el.pack);
+    el.preview = h("details", { class: "preview" }, h("summary", null, icon("chevron", "twist"), "Preview prompts"), el.pack);
     this.suiteKind = "smoke";
 
     // Advanced options
@@ -398,13 +397,12 @@ FL.Launcher = class Launcher {
     const title = { smoke: "Built-in smoke pack", file: "Suite file", run: "Broken prompts" }[kind];
     FL.fill(el.suiteTitle, title, kind !== "file" && prompts && h("span", { class: "tag" }, ` · ${FL.plural(prompts.length, "prompt")}`));
     el.suiteNote.textContent = {
-      smoke: prompts ? `${FL.plural(count("guard"), "regression guard")} · ${FL.plural(count("target"), "capability check")}` : "Loading the prompts",
+      smoke: prompts ? `${count("guard")} must keep working · ${count("target")} should improve` : "Loading the prompts",
       file: "Your own prompts and checks. DiffLens reads the file when the run starts.",
       run: `Only what broke in ${this.fromRun?.run_id}, to see if a new Model B fixed it.`,
     }[kind];
     el.suiteField.hidden = kind !== "file";
     el.preview.hidden = kind === "file";
-    el.previewTitle.textContent = prompts ? `Preview prompts (${prompts.length})` : "Preview prompts";
     if (prompts) this.renderPack(prompts);
   }
 

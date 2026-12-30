@@ -35,6 +35,8 @@ FL.desktop = (() => {
     saveFile: (defaultName, content, fileTypes = null) => call("save_file", defaultName, content, fileTypes),
     setTitle: (title) => call("set_title", title),
     setTheme: (theme) => call("set_theme", theme),
+    /** What a double click on a title bar does. The bridge follows the macOS setting: zoom, minimize, or nothing. */
+    zoomWindow: () => call("titlebar_double_click"),
     /** Open a web page in the default browser. Resolves to false if the URL is not allowed. */
     openExternal: (url) => call("open_external", url),
     /** Resolves to false if the path does not exist or the platform is not macOS. */

@@ -135,7 +135,7 @@ kbd { min-width: 18px; padding: 0 var(--s1); line-height: 16px; text-align: cent
 .help-wrap { display: contents; }
 .help {
   display: inline-grid; place-items: center; flex: none; position: relative; width: 16px; height: 16px; border-radius: 50%;
-  font: 600 11px/1 var(--sans); color: var(--ink-3); border: 1px solid var(--line-strong);
+  font: 500 12px/1 var(--sans); color: var(--ink-3);
 }
 .help:hover, .help[aria-expanded="true"] { color: var(--ink); background: var(--bg-active); }
 .help::before { content: "?"; }

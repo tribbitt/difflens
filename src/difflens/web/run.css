@@ -17,7 +17,7 @@
 
 /* One row, so the prompts and the answers get the height. More opens under it, and scrolls inside when it is long. */
 .story { container: story / inline-size; min-width: 0; background: var(--bg-window); border-bottom: 1px solid var(--line); }
-.story-strip { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto auto; align-items: center; gap: var(--s1) var(--s3); min-height: 48px; padding: var(--s2) var(--s4); }
+.story-strip { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto auto; align-items: center; gap: var(--s1) var(--s3); min-height: 48px; padding: var(--s1) var(--s4); }
 .story-mark { display: grid; place-items: center; width: 24px; height: 24px; color: var(--ink-2); background: var(--bg-active); border-radius: var(--r-control); }
 .story-mark.is-bad { color: var(--bad); background: var(--bad-soft); }
 .story-mark:is(.is-warn, .is-change) { color: var(--warn); background: var(--warn-soft); }
@@ -77,7 +77,8 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .has-xray .run-body { grid-template-columns: var(--w-prompts) minmax(0, 1fr) var(--w-xray); }
 .run-body > * { min-width: 0; min-height: 0; }
 
-.prompts { display: flex; flex-direction: column; background: var(--bg-panel); border-right: 1px solid var(--line); }
+/* In light mode the gray fades from the sidebar to the white page. In dark mode the list and the page are one surface. */
+.prompts { display: flex; flex-direction: column; background: light-dark(var(--bg-well), var(--bg-window)); border-right: 1px solid var(--line); }
 .prompts > .guide-note { padding: 0 var(--s4) var(--s2); }
 .prompts-head { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: var(--s1); flex: none; padding: var(--s2) var(--s2) var(--s1); }
 .prompt-list { position: relative; flex: 1; min-height: 0; padding: var(--s1) var(--s2) var(--s2); overflow: auto; }
@@ -93,7 +94,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .badge.is-change { color: var(--ink-2); background: none; box-shadow: inset 0 0 0 1px var(--line-strong); }
 .badge.is-neutral { color: var(--ink-3); }
 
-.kl-meter { display: inline-grid; grid-template-columns: 40px 62px; align-items: center; gap: var(--s2); font-size: var(--fs-small); line-height: 16px; color: var(--ink-3); white-space: nowrap; }
+.kl-meter { display: inline-grid; grid-template-columns: auto 40px; align-items: center; gap: var(--s2); font-size: var(--fs-small); line-height: 16px; color: var(--ink-3); white-space: nowrap; }
 .kl-track { height: 3px; overflow: hidden; background: var(--bg-active); border-radius: 2px; }
 .kl-track i { display: block; height: 100%; background: var(--diverge); border-radius: 2px; }
 .kl-meter.is-unknown .kl-track { background: repeating-linear-gradient(135deg, var(--line-strong) 0 2px, transparent 2px 5px); }
@@ -107,15 +108,18 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .detail-title { min-width: 0; padding: 3px 0; font-size: var(--fs-title); line-height: 22px; overflow-wrap: anywhere; }
 .detail-head .badge { flex: none; margin-top: 5px; }
 .detail-head .btn { padding: 0 var(--s2); }
+.detail-head > .btn:last-child, .stepper { margin-right: calc(-1 * var(--s2)); } /* the icon ends at the edge of the text */
 .detail-tags { margin-top: -10px; }
-/* One quiet line. It always shows, because the prompt format alone can change every answer. */
-.format-note { display: flex; align-items: flex-start; gap: 6px; padding: 5px var(--s2); font-size: var(--fs-small); line-height: 18px; color: var(--ink-2); background: var(--warn-soft); border-radius: var(--r-control); }
+/* One quiet line. It always shows, because the chat format alone can change every answer. */
+.format-note { display: flex; align-items: flex-start; gap: 6px; font-size: var(--fs-small); line-height: 18px; color: var(--ink-2); }
 .format-note .icon { width: 14px; height: 14px; margin-top: 2px; color: var(--warn); }
 .format-note p { min-width: 0; }
 .format-note b { font-weight: 500; color: var(--ink); }
 .format-note .link { flex: none; margin-left: auto; color: var(--ink); }
 .summary { display: grid; gap: var(--s1); color: var(--ink-2); max-width: 92ch; text-wrap: pretty; }
 .summary-text { color: var(--ink); }
+/* The open X-ray says the same sentence. */
+.has-xray .summary .is-inside { display: none; }
 .notice p { min-width: 0; }
 .asked > summary { width: fit-content; font-weight: 500; color: var(--ink-2); }
 .asked > summary:hover { color: var(--ink); }
@@ -166,7 +170,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 /* ---- tokens */
 
 .agreement b { font-weight: 500; }
-.agreement .help { vertical-align: -3px; }
+.agreement .help { vertical-align: middle; margin-top: -2px; }
 .stepper { display: flex; align-items: center; font-size: var(--fs-small); color: var(--ink-2); white-space: nowrap; }
 .stepper > span { min-width: 48px; text-align: center; }
 
@@ -181,32 +185,32 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .moment-rank { color: var(--ink-3); }
 .moment-pair { display: inline-flex; align-items: center; gap: var(--s1); min-width: 0; }
 .moment .tok-chip { min-width: 0; max-width: 120px; padding: 0 var(--s1); line-height: 18px; }
-.moment-level::before { content: "·"; margin-right: 6px; color: var(--ink-3); }
-.moment > .icon { width: 13px; height: 13px; color: var(--ink-3); }
-.moment:is(.is-ready, :hover) > .icon { color: var(--ink); }
+.moment > .icon { width: 13px; height: 13px; }
 .calm { flex: 1; display: flex; align-items: center; justify-content: space-between; gap: var(--s3); color: var(--ink-2); }
 @container detail (max-width: 600px) { .detail-head .btn > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
 
 .trace { display: grid; gap: var(--s1); margin-top: var(--s1); }
 .trace-title { font-size: var(--fs-small); line-height: 16px; color: var(--ink-3); }
-.stream { padding: var(--s3) var(--s3) var(--s2); font: var(--fs-body)/36px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-well); border: 1px solid var(--line); border-radius: var(--r-panel); }
+/* 35px is the least that keeps the small text off the fill and the ring of the line above it. */
+.stream { padding: 18px var(--s3) var(--s2); font: var(--fs-body)/35px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-well); border: 1px solid var(--line); border-radius: var(--r-panel); }
 .stream:focus-visible { outline-offset: -2px; }
 
 /*
  * Fill is the difference, underline is a disagreement where A had a clear favorite, ring is the selected token.
  * Most tokens of a normal run are on the first step, so it stays close to no fill.
  */
-.tok { padding: 3px 0; cursor: pointer; border-radius: 3px; }
+.tok { padding: 2px 0; cursor: pointer; border-radius: 2px; }
 .tok.is-moderate { background: rgba(var(--diverge-rgb), 0.08); }
 .tok.is-large { background: var(--heat-2); color: var(--on-heat); }
 .tok.is-extreme { background: var(--heat-3); color: var(--on-heat); }
 .tok.is-unknown { background: repeating-linear-gradient(135deg, var(--line-strong) 0 1px, transparent 1px 5px); }
-.tok.is-flip { box-shadow: inset 0 -2px var(--ink); }
-.stream .tok:hover { outline: 1.5px solid var(--ink-2); }
-.stream .tok.is-cursor { outline: 2px solid var(--ink); outline-offset: 1px; }
-.tok .icon { width: 12px; height: 12px; margin: 0 1px 0 3px; vertical-align: -1px; stroke-width: 1.8; }
+/* Shadows, because an outline in WebKit also goes around the small text. On top, so the next fill does not cover the ring. */
+.tok { --mark: 0 0 transparent; --ring: 0 0 transparent; box-shadow: var(--ring), var(--mark); }
+.tok.is-flip { --mark: inset 0 -2px var(--ink); }
+.stream .tok:hover { --ring: 0 0 0 1.5px var(--ink-2); position: relative; z-index: 1; }
+.stream .tok.is-cursor { --ring: 0 0 0 1.5px var(--ink); position: relative; z-index: 1; }
 ruby { ruby-align: center; }
-rt { padding-bottom: 4px; font: var(--fs-small)/1 var(--mono); color: var(--ink-2); user-select: none; -webkit-user-select: none; }
+rt { padding: 0 2px 5px; font: var(--fs-small)/1 var(--mono); color: var(--ink-2); user-select: none; -webkit-user-select: none; }
 
 .think { display: inline-flex; align-items: center; gap: var(--s2); height: 24px; padding: 0 10px 0 6px; font: 500 var(--fs-small)/1 var(--sans); vertical-align: middle; color: var(--ink-2); background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 12px; }
 .think:hover { color: var(--ink); background: var(--bg-active); }
@@ -272,8 +276,8 @@ rt { padding-bottom: 4px; font: var(--fs-small)/1 var(--mono); color: var(--ink-
 .odds { display: grid; grid-template-columns: minmax(0, 1fr) 46px; align-items: center; gap: 6px; font-size: var(--fs-small); }
 .odds > span { text-align: right; }
 .odds.is-top > span { font-weight: 600; color: var(--ink); }
-.odds-track { height: 6px; }
-.odds-track i { display: block; min-width: 1px; height: 100%; border-radius: 0 3px 3px 0; }
+.odds-track { height: 4px; overflow: hidden; background: var(--bg-active); border-radius: 2px; }
+.odds-track i { display: block; height: 100%; border-radius: 2px; }
 .odds.is-a .odds-track i { background: var(--side-a); }
 .odds.is-b .odds-track i { background: var(--side-b); }
 .is-rest .odds-track i { opacity: 0.4; }
@@ -300,7 +304,7 @@ rt { padding-bottom: 4px; font: var(--fs-small)/1 var(--mono); color: var(--ink-
 .chart.is-layers svg { touch-action: pan-y; cursor: crosshair; }
 .chart.is-clickable svg { cursor: pointer; }
 .axis-text, .axis-name, .callout { font: 12px var(--sans); fill: var(--ink-2); font-variant-numeric: tabular-nums; }
-.axis-text { font-size: 11px; fill: var(--ink-3); }
+.axis-text { fill: var(--ink-3); }
 .callout { font-weight: 600; fill: var(--ink); stroke: var(--bg-panel); stroke-width: 4px; stroke-linejoin: round; paint-order: stroke; }
 .callout-back { fill: var(--bg-panel); }
 .grid { stroke: var(--line-strong); stroke-dasharray: 1 3; }
@@ -318,6 +322,7 @@ rt { padding-bottom: 4px; font: var(--fs-small)/1 var(--mono); color: var(--ink-
 .sparkline polyline { fill: none; stroke: var(--diverge); stroke-width: 1.5; stroke-linejoin: round; }
 .lean-line { fill: none; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
 .lean-line.is-a { stroke: var(--side-a); }
+.lean-line.is-under { stroke-width: 5; }
 .lean-line.is-b { stroke: var(--side-b); }
 .lean-line.is-delta { stroke: var(--diverge); }
 .lean-line.is-drift { stroke: var(--ink-2); }

@@ -291,7 +291,7 @@ FL.explain = (() => {
     return { same, total, lost, text: `The models agreed on the next token ${same} of ${total} times.${tail}` };
   }
 
-  /** What both models read while they were scored. Needed when the prompt formats differ. */
+  /** What both models read while they were scored. Needed when the chat formats differ. */
   function lockstepContext(p, run) {
     if (p.lockstep_source === "none" || !p.lockstep_tokens?.length) return null;
     const n = names(run);
@@ -301,7 +301,7 @@ FL.explain = (() => {
     return `${base} Here both read the prompt in ${writer}'s format, so the token that ${reader} expected can differ from what it wrote on its own.`;
   }
 
-  /** How the prompt format differs between the models, or null if both read the same text. */
+  /** How the chat format differs between the models, or null if both read the same text. */
   function formatNote(p, run) {
     if (p.rendered_prompt_match !== false) return null;
     const n = names(run);
@@ -481,7 +481,7 @@ FL.explain = (() => {
     const codes = new Set((run.preflight?.findings || []).map((f) => f.code));
     const formatted = (run.prompts || []).some((p) => p.rendered_prompt_match === false);
     return [
-      codes.has("CHAT_TEMPLATE_MISMATCH") && formatted && "prompt format (chat template)",
+      codes.has("CHAT_TEMPLATE_MISMATCH") && formatted && "chat format",
       codes.has("EOS_TOKEN_DRIFT") && "stop token",
       codes.has("VOCAB_SIZE_MISMATCH") && "vocabulary",
       codes.has("LORA_BASE_MISMATCH") && "base model",
@@ -589,7 +589,8 @@ FL.explain = (() => {
   /**
    * Level, tone and headline for a row of the run list, which has counts and no prompts. The levels are those
    * of `summarizeRun`, plus "unknown" for a row without `outcomes`. `difference` is the level of the prompt
-   * with the largest mean KL. A row cannot see how small an edit is, so small edits count as changed.
+   * with the largest mean KL. A row cannot see how small an edit is, so small edits count as changed. Its headline
+   * has one count, because "changed" here leaves out the prompts that both models failed, and the run view counts them.
    */
   function summarizeRunRow(row) {
     const n = names({ model_a: { raw: row.model_a }, model_b: { raw: row.model_b } });
@@ -617,9 +618,9 @@ FL.explain = (() => {
       return difference.step > 0 ? done("minor_shift", "neutral", "Same answers, with small shifts in confidence")
         : done("identical", "neutral", `Same answers on ${every(total)}`);
     }
-    const parts = [c.changed && `${c.changed} changed`, c.both_failed && `${c.both_failed} failed in both`, c.same && `${c.same} the same`].filter(Boolean);
+    const count = c.both_failed ? `, ${c.both_failed} failed in both` : c.changed ? `, ${c.changed} changed` : `: ${c.same} the same`;
     const moved = c.changed || difference.step > 0;
-    return done(moved ? "behavior_changed" : "identical", moved ? "change" : "neutral", `Nothing broke: ${joined(parts)}`);
+    return done(moved ? "behavior_changed" : "identical", moved ? "change" : "neutral", `Nothing broke${count}`);
   }
 
   // ---------------------------------------------------------------- help text

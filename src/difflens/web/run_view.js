@@ -129,8 +129,6 @@ FL.RunView = class RunView {
     this.host.onRunChange?.(this.run);
     if (prompt !== this.prompt) return;
     this.detailKey = this.currentDetailKey();
-    const t = this.tokens.find((o) => this.refOf(o) === ref);
-    this.tokenEls.get(t.pos)?.replaceWith(this.tokenNode(t));
     this.renderMoments();
   }
 
@@ -164,7 +162,7 @@ FL.RunView = class RunView {
           FL.charts.guideNote("story")),
         run.prompts.length > 0 && this.stats(story),
         h("div", { class: "story-tabs" },
-          canRerun && h("button", { type: "button", class: "story-tab", title: `Run the ${plural(broke, "broken prompt")} again`, onclick: () => this.host.onRerunRegressions(run.run_id) }, icon("swap"), "Re-run broken"),
+          canRerun && h("button", { type: "button", class: "story-tab", title: `Run the ${plural(broke, "broken prompt")} again`, onclick: () => this.host.onRerunRegressions(run.run_id) }, "Re-run broken"),
           warnings > 0 && tab("setup", "Setup notes", warnings), tab("summary", hasSummary ? "Summary" : "Run details"))),
       panel === "setup" && h("div", { class: "story-panel" }, this.setupNotes()),
       panel === "summary" && h("div", { class: "story-panel" },
@@ -188,7 +186,7 @@ FL.RunView = class RunView {
       h("span", { class: "muted" }, r.preserves_measurement ? "Keeps the measurement the same." : "Changes the measurement."))));
   }
 
-  /** The run in a few counts, such as "0 broke, 3 changed, Strong". */
+  /** The run in a few counts, such as "0 broke, 3 changed, Strong difference". */
   stats({ counts }) {
     const { h, insights } = FL;
     const { prompts } = this.run;
@@ -205,7 +203,8 @@ FL.RunView = class RunView {
         : stat(null, "No checks", "No prompt has a check to pass or fail", "is-zero"),
       counts.fixed > 0 && stat(counts.fixed, "fixed", `${counts.fixed} of ${checked.length} checked prompts failed in A and passed in B`, "is-good"),
       stat(changed, "changed", `${changed} of ${prompts.length} prompts have two different answers`, changed ? "" : "is-zero"),
-      median !== null && h("li", { class: `stat ${level.step ? "" : "is-zero"}`, title: `Difference of the typical prompt: ${level.label.toLowerCase()}, median ${level.klText}` }, h("span", { class: "sr" }, "Difference: "), h("b", null, level.shortLabel)));
+      median !== null && stat(...[[null, "No difference"], ["Tiny", "difference"], ["Noticeable", "difference"], ["Strong", "difference"], ["Completely", "different"]][level.step],
+        `Difference of the typical prompt: ${level.label.toLowerCase()}, median ${level.klText}`, level.step ? "" : "is-zero"));
   }
 
   setupNotes() {
@@ -378,9 +377,8 @@ FL.RunView = class RunView {
     const isOwn = (text) => !/^(Biggest disagreement|The models never disagreed)/.test(text);
     const more = summary.details.filter(isOwn);
     const last = summary.details.length - 1;
-    if (summary.top?.isFlip && last >= 0 && isOwn(summary.details[last]) && !isOwn(summary.details[last - 1] ?? "")) {
-      more[more.length - 1] = `Inside the models, at token ${summary.top.token.pos + 1}: ${summary.details[last]}`;
-    }
+    const hasInside = summary.top?.isFlip && last >= 0 && isOwn(summary.details[last]) && !isOwn(summary.details[last - 1] ?? "");
+    const inside = hasInside && `Inside the models, at token ${summary.top.token.pos + 1}: ${more.pop()}`;
 
     FL.fill(box,
       h("div", { class: "detail-head" },
@@ -389,7 +387,7 @@ FL.RunView = class RunView {
       h("p", { class: "detail-tags tag" }, [p.prompt_id, tag, p.category].filter(Boolean).join(" · ")),
       this.state.form && this.renderForm(),
       this.annotationList(p),
-      h("div", { class: "summary" }, h("p", { class: "summary-text" }, summary.text), more.map((text) => h("p", null, text))),
+      h("div", { class: "summary" }, h("p", { class: "summary-text" }, summary.text), more.map((text) => h("p", null, text)), inside && h("p", { class: "is-inside" }, inside)),
       format && this.formatBanner(p, format),
       summary.note && h("p", { class: "notice" }, icon("alert"), summary.note),
       this.promptBlock(p, format),
@@ -398,7 +396,7 @@ FL.RunView = class RunView {
       this.tokens.length ? this.tokenSection(p) : h("p", { class: "hint" }, this.run.mode === "results_diff" ? "Results files have no token scores. Compare the two checkpoints to see where the models part." : "This prompt has no token scores."));
   }
 
-  /** One line, because the prompt format can change every answer. Its button shows the prompt and the full sentence `text`. */
+  /** One line, because the chat format can change every answer. Its button shows the prompt and the full sentence `text`. */
   formatBanner(p, text) {
     const { h, icon } = FL;
     const [a, b] = [p.prompt_token_count_a, p.prompt_token_count_b];
@@ -408,7 +406,7 @@ FL.RunView = class RunView {
       this.els.detail.querySelector(".format-note .link").focus({ preventScroll: true });
     };
     return h("div", { class: "format-note", title: text }, icon("info"),
-      h("p", null, h("b", null, "Different chat templates"), a && b ? ` (${a} vs ${b} tokens)` : "", " — this alone can change outputs"),
+      h("p", null, h("b", null, "Different chat formats"), a && b ? ` (${a} and ${b} tokens)` : "", ". This alone can change the answers."),
       h("button", { type: "button", class: "link", "aria-expanded": String(this.isPromptOpen), title: "What each model read", onclick: toggle }, this.isPromptOpen ? "Hide" : "Inspect"));
   }
 
@@ -443,13 +441,21 @@ FL.RunView = class RunView {
   /** Marks help to find a small edit. On two answers that share few words they would cover almost all the text. */
   isMarking(p) { return this.markChoices.get(p.prompt_id) ?? FL.explain.overlap(p) >= RunView.MARK_OVERLAP; }
 
-  /** How one answer ended, in a few words for its header. The full sentence is the tooltip. */
-  endTag(p, key) {
+  /** How one answer ended, in a few words for its header. The full sentence is the tooltip. Null if nobody knows. */
+  endOf(p, key) {
     const { kind, text } = FL.explain.ending(p, key);
     const count = p.lockstep_source !== "none" && p[`token_count_${key}`]; // results files only have estimated counts
     // The first part goes away in a narrow header, to leave room for the name.
     const short = { loop: ["stuck in a ", "loop"], cut: ["hit ", count ? `${count}-token limit` : "token limit"], stopped: count ? ["stopped after ", FL.plural(count, "token")] : ["stopped ", "by itself"] }[kind];
-    return short && FL.h("span", { class: `answer-end ${kind === "loop" ? "is-bad" : ""}`, title: text.charAt(0).toUpperCase() + text.slice(1) }, FL.h("span", null, short[0]), short[1]);
+    return short && { kind, short, title: text.charAt(0).toUpperCase() + text.slice(1) };
+  }
+
+  endTag({ kind, title }, ...text) { return FL.h("span", { class: `answer-end ${kind === "loop" ? "is-bad" : ""}`, title }, text); }
+
+  /** The words for both answers when they ended the same way, or null. */
+  sharedEnd(a, b) {
+    if (!a || !b || a.short.join("") !== b.short.join("")) return null;
+    return `Both ${a.short.join("").replace(/^hit /, "hit the ").replace("by itself", "by themselves")}`;
   }
 
   answers(p) {
@@ -461,11 +467,13 @@ FL.RunView = class RunView {
     const toggle = !isSame && h("label", { class: "switch", title: explain.overlap(p) < RunView.MARK_OVERLAP ? "Off at first, because the two answers share few words" : null },
       h("input", { type: "checkbox", role: "switch", checked: isMarking, onchange: (ev) => { this.markChoices.set(p.prompt_id, ev.target.checked); this.renderDetail(); this.els.detail.querySelector(".answers-block .switch input")?.focus({ preventScroll: true }); } }), "Mark changed words");
     const names = explain.names(this.run);
+    const ends = { a: this.endOf(p, "a"), b: this.endOf(p, "b") };
+    const shared = this.sharedEnd(ends.a, ends.b); // said once, so the cards have room for the names
     const card = (key, text) => h("article", { class: "answer", "aria-label": `Answer of model ${key.toUpperCase()}` },
-      h("div", { class: "answer-head" }, FL.charts.side(key), h("b", { class: "truncate", title: this.run[`model_${key}`].raw }, names[key]), this.endTag(p, key)),
+      h("div", { class: "answer-head" }, FL.charts.side(key), h("b", { class: "truncate", title: this.run[`model_${key}`].raw }, names[key]), !shared && ends[key] && this.endTag(ends[key], h("span", null, ends[key].short[0]), ends[key].short[1])),
       h("div", { class: "answer-body" }, text ? this.answerText(key, text, p[`segments_${key}`], runs) : h("span", { class: "muted" }, "This model wrote nothing.")));
     return h("section", { class: `block answers-block ${this.tokens.length ? "" : "is-tall"}` },
-      this.sectionHead("Answers", "answers", isSame ? h("span", { class: "tag" }, "Both models wrote the same text") : toggle), FL.charts.guideNote("answers"),
+      this.sectionHead("Answers", "answers", shared && this.endTag({ kind: ends.a.kind, title: ends.a.title === ends.b.title ? ends.a.title : `A: ${ends.a.title}. B: ${ends.b.title}.` }, shared), toggle), FL.charts.guideNote("answers"),
       h("div", { class: "answers" }, card("a", a), card("b", b)));
   }
 
@@ -561,7 +569,6 @@ FL.RunView = class RunView {
     const [writer, other] = this.side === "a" ? ["A", "B"] : ["B", "A"];
     // Flat bars would only look like a fault. The text above says that nothing changed.
     const isFlat = tokens.every((t) => this.levelOf(t).step === 0);
-    const hasSaved = Object.keys(p.internals || {}).length > 0;
 
     this.trace = charts.klTrace(p, {
       selectedPos: this.state.pos, skipThink,
@@ -591,7 +598,6 @@ FL.RunView = class RunView {
       h("div", { class: "legend" },
         !isFlat && [["is-moderate", "Noticeable shift"], ["is-large", "Strong disagreement"], ["is-extreme", "Completely different choice"]].map(([cls, text]) => h("span", { class: "legend-item" }, h("i", { class: `swatch tok ${cls}` }), text)),
         tokens.some((t) => insights.tokenKl(t) === null) && h("span", { class: "legend-item" }, h("i", { class: "swatch tok is-unknown" }), "Could not be measured"),
-        hasSaved && h("span", { class: "legend-item" }, icon("layers"), "Layers saved"),
         steps > 0 && h("span", { class: "legend-item" }, `Small text above a token: what Model ${other} expected`)),
       charts.guideNote("tokens"));
     this.renderMoments();
@@ -606,10 +612,10 @@ FL.RunView = class RunView {
     const list = insights.moments(this.prompt, this.run, 5, this.state);
     if (!list.length) {
       const top = explain.rankedTokens(this.prompt, this.run)[0];
-      FL.fill(this.momentsBox, top && h("p", { class: "calm" }, "No token stands out. The odds are close everywhere.", h("button", { type: "button", class: "btn", onclick: () => this.openToken(top.ref) }, icon("layers"), "Look inside anyway")));
+      FL.fill(this.momentsBox, top && h("p", { class: "calm" }, "No token stands out. The odds are close everywhere.", h("button", { type: "button", class: "btn", onclick: () => this.openToken(top.ref) }, icon("layers"), `Inspect token ${top.token.pos + 1}`)));
       return;
     }
-    /** What a click does. The icon shows it: full color when the layers are saved. */
+    /** What a click does. An icon marks the tokens whose layers are saved. */
     const action = (entry) => (entry.isReady ? "Inspect layers" : this.canCompute ? "Load layers" : "See the odds");
     FL.fill(this.momentsBox,
       h("h4", null, "Biggest moments"), FL.charts.guideNote("moments"),
@@ -617,9 +623,9 @@ FL.RunView = class RunView {
         const { token: t, change } = entry;
         const pair = change === "flip" ? [FL.tokenChip(t.top1_text_a), h("span", { class: "muted" }, "→"), FL.tokenChip(t.top1_text_b)] : [FL.tokenChip(t.top1_text_a), h("span", { class: "tag" }, `${explain.percent(t.top1_prob_a)} → ${explain.percent(t.top1_prob_b)}`)];
         return h("button", {
-          type: "button", class: `moment ${entry.isReady ? "is-ready" : ""}`, "aria-label": `${insights.plainText(entry.headline)} ${entry.level.label}. ${action(entry)}.`, title: `Token ${t.pos + 1}: ${entry.level.label.toLowerCase()}. ${action(entry)}.`, "data-pos": t.pos,
+          type: "button", class: "moment", "aria-label": `${insights.plainText(entry.headline)} ${entry.level.label}. ${action(entry)}.`, title: `Token ${t.pos + 1}: ${entry.level.label.toLowerCase()}. ${action(entry)}.`, "data-pos": t.pos,
           "aria-current": String(this.isXrayOpen && t.pos === this.state.pos), onclick: () => this.openToken(entry.ref),
-        }, h("span", { class: "moment-rank" }, `#${i + 1}`), h("span", { class: "moment-pair" }, pair), h("span", { class: "moment-level" }, entry.level.shortLabel), icon("layers"));
+        }, h("span", { class: "moment-rank" }, `#${i + 1}`), h("span", { class: "moment-pair" }, pair), entry.isReady && icon("layers"));
       })));
   }
 
@@ -641,17 +647,15 @@ FL.RunView = class RunView {
   }
 
   tokenNode(t) {
-    const { h, icon, tokenText } = FL;
+    const { h, tokenText } = FL;
     const { level, change } = { level: this.levelOf(t), change: FL.insights.change(t) };
-    const isSaved = Boolean(this.internalsOf(this.refOf(t)));
     const shown = t.token_text ? t.token_text.replace(/\n/g, "↵\n") : "∅";
     const cut = shown.includes("\n") ? shown.indexOf("\n") : shown.length; // a <ruby> cannot hold a line break
     const other = this.side === "a" ? t.top1_text_b : t.top1_text_a;
     const isMuted = this.state.skipThink && t.segment === "think";
-    // The break goes last, so the icon stays with its token and code keeps its indents.
     const el = h("span", {
-      class: ["tok", !isMuted && level.tintClass, isSaved && "is-saved", t.is_confident_flip && !isMuted && change === "flip" && "is-flip", t.pos === this.state.pos && "is-cursor"].filter(Boolean).join(" "), "data-pos": t.pos,
-    }, change === "flip" && !isMuted ? h("ruby", null, shown.slice(0, cut), h("rt", null, tokenText(other))) : shown.slice(0, cut), isSaved && icon("layers"), shown.slice(cut));
+      class: ["tok", !isMuted && level.tintClass, t.is_confident_flip && !isMuted && change === "flip" && "is-flip", t.pos === this.state.pos && "is-cursor"].filter(Boolean).join(" "), "data-pos": t.pos,
+    }, change === "flip" && !isMuted ? h("ruby", null, shown.slice(0, cut), h("rt", null, tokenText(other))) : shown.slice(0, cut), shown.slice(cut));
     this.tokenEls.set(t.pos, el);
     return el;
   }
@@ -724,7 +728,7 @@ FL.RunView = class RunView {
     };
     return h("form", { class: "inline-form", onsubmit: submit },
       isPin ? [
-        field("Prompt file", h("input", { class: "input", name: "suite_path", value: "difflens.yaml", spellcheck: "false" }), "is-wide"),
+        field("Suite file", h("input", { class: "input", name: "suite_path", value: "difflens.yaml", spellcheck: "false" }), "is-wide"),
         choice("What to expect", "tag", p.tag, [["guard", "Must keep working"], ["target", "Should improve"], ["neutral", "No expectation"]]),
         field("Add a check (optional)", h("input", { class: "input", name: "check", placeholder: "json, no_loop, contains:text", spellcheck: "false" }), "is-wide"),
       ] : [
@@ -878,7 +882,7 @@ FL.RunView = class RunView {
     const { prompts, run_id: runId } = this.run;
     const list = [];
     const add = (text, run, note = "", key = "") => list.push({ group: "This run", text, run, note, key });
-    if (this.host.onExport && prompts.length) add("Export HTML", () => this.host.onExport());
+    if (this.host.onExport && prompts.length) add("Export", () => this.host.onExport(), "HTML file");
     if (this.isLiveHost && this.isRunning) add("Cancel the run", () => this.cancelRun());
     if (this.tokens.length) add(this.isXrayOpen ? "Close X-ray" : "Open X-ray", () => this.toggleXray(), "", "i");
     if (prompts.length > 1) {
@@ -900,7 +904,7 @@ FL.RunView = class RunView {
   static KEYS = [
     ["j / k", "Next or previous prompt"], ["n / p", "Next or previous disagreement"], ["← / →", "Move by one token, or by one layer in a chart"],
     ["i", "Open or close the X-ray"], ["Enter", "X-ray the selected token"], ["e", "Try another token (in the X-ray)"],
-    ["x", "Pin the prompt to a prompt file"], ["a", "Annotate the prompt"], ["Esc", "Close the open form or panel"],
+    ["x", "Pin the prompt to a suite file"], ["a", "Annotate the prompt"], ["Esc", "Close the open form or panel"],
   ];
 
   /** Handle a shortcut. The view listens on the page itself, so the host does not need to call this. */

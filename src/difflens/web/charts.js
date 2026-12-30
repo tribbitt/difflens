@@ -61,9 +61,10 @@ FL.charts = (() => {
   /** Bar for one KL value on the fixed scale, with its level in words. `level` is from `explainDivergenceLevel`. */
   function klMeter(level) {
     const title = level.kl === null ? level.detail : `${level.label}, ${level.klText}. The bar is full at KL ${I.KL_FULL}.`;
+    const fill = level.step ? I.klFraction(level.kl) : 0; // a sliver would look like a stray mark next to "Identical"
     return h("span", { class: `kl-meter ${level.kl === null ? "is-unknown" : ""}`, title },
-      h("i", { class: "kl-track" }, h("i", { style: { width: `${I.klFraction(level.kl) * 100}%` } })),
-      h("span", null, level.shortLabel));
+      h("span", null, level.shortLabel),
+      h("i", { class: "kl-track" }, h("i", { style: { width: `${fill * 100}%` } })));
   }
 
   /** Bar from `from` to `to` with a rounded end away from the base line. */
@@ -86,7 +87,7 @@ FL.charts = (() => {
     const value = (t) => I.tokenKl(t) ?? -1;
 
     const host = responsive((width) => {
-      const step = Math.max(4, Math.min(28, width / tokens.length));
+      const step = Math.max(4, Math.min(14, width / tokens.length));
       const perBin = Math.ceil(tokens.length / Math.floor(width / step));
       const bins = [];
       for (let i = 0; i < tokens.length; i += perBin) {
@@ -216,7 +217,7 @@ FL.charts = (() => {
         below && s("text", { class: "axis-name", x: pad.l, y: height - 32 }, below),
         crosshair,
         draw({ x, y, band, width, height, pad, signal }),
-        layers.map((layer, i) => i % labelEvery === 0 && s("text", { class: "axis-text", x: x(i), y: height - 12, "text-anchor": "middle" }, `L${layer}`)));
+        layers.map((layer, i) => (i === layers.length - 1 || (i % labelEvery === 0 && (layers.length - 1 - i) * band >= 28)) && s("text", { class: "axis-text", x: x(i), y: height - 12, "text-anchor": "middle" }, `L${layer}`)));
       scope.subscribe((i) => { for (const end of ["x1", "x2"]) crosshair.setAttribute(end, crisp(x(clamp(i)))); }, signal);
       const point = (ev) => scope.set(clamp(Math.floor((ev.clientX - svg.getBoundingClientRect().left - pad.l) / band)));
       svg.addEventListener("pointermove", point);
@@ -254,8 +255,8 @@ FL.charts = (() => {
   /** Rough width of 12px text. SVG has no layout before the chart is on the page. */
   const textWidth = (text) => text.length * 6.6;
 
-  const tracker = (cls, points, scope, signal) => {
-    const dot = s("circle", { class: `track-dot ${cls}`, r: 4 });
+  const tracker = (cls, points, scope, signal, r = 4) => {
+    const dot = s("circle", { class: `track-dot ${cls}`, r });
     scope.subscribe((i) => {
       const [cx, cy] = points[Math.min(i, points.length - 1)];
       dot.setAttribute("cx", cx);
@@ -299,19 +300,20 @@ FL.charts = (() => {
     const [nameA, nameB] = tokenLabels(view.tokenA, view.tokenB);
     const above = `↑ leans to ${nameB}`;
     return layerPlot({
-      layers: points.map((p) => p.layer), height: 238, domain: [0, 1], scope, above,
+      layers: points.map((p) => p.layer), height: 208, domain: [0, 1], scope, above,
       below: `↓ leans to ${nameA}`,
       ticks: [{ value: 1, label: "100%" }, { value: 0.5, label: "even", isBase: true }, { value: 0, label: "100%" }],
       label: `Lean of each model between two tokens, by layer. ${plainText(view.headline)}`,
       draw: (plot) => {
         const { x, y, width, pad, signal } = plot;
+        const isUnder = view.kind === "same"; // B covers A, so A shows as an edge around it
         const a = points.map((p, i) => [x(i), y(p.leanA)]);
         const b = points.map((p, i) => [x(i), y(p.leanB)]);
         return [
           s("path", { class: "lean-gap", d: `${linePath(b)}${linePath([...a].reverse()).replace("M", "L")}Z` }),
           splitMark(view, above, plot),
-          s("path", { class: "lean-line is-a", d: linePath(a) }), s("path", { class: "lean-line is-b", d: linePath(b) }),
-          tracker("is-a", a, scope, signal), tracker("is-b", b, scope, signal),
+          s("path", { class: `lean-line is-a ${isUnder ? "is-under" : ""}`, d: linePath(a) }), s("path", { class: "lean-line is-b", d: linePath(b) }),
+          tracker("is-a", a, scope, signal, isUnder ? 6.5 : 4), tracker("is-b", b, scope, signal),
           endMarks(width - pad.r + 5, a[a.length - 1][1], b[b.length - 1][1]),
         ];
       },
@@ -334,7 +336,7 @@ FL.charts = (() => {
     // Do not name a direction that no layer takes.
     const above = domain[1] > 0 ? `↑ B leans more to ${nameB}` : "";
     return layerPlot({
-      layers: points.map((p) => p.layer), height: 238, domain, scope, above,
+      layers: points.map((p) => p.layer), height: 208, domain, scope, above,
       below: domain[0] < 0 && `↓ B leans more to ${nameA}`,
       label: "Delta Logit Lens: the gap between the two models by layer, in logits.",
       draw: (plot) => {
