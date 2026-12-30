@@ -83,13 +83,16 @@ FL.explain = (() => {
     // Each name with the other at hand, so two models with the same short name each get the part that differs.
     const [rawA, rawB] = [run?.model_a?.raw, run?.model_b?.raw];
     const [a, b] = [modelName(rawA, rawB), modelName(rawB, rawA)];
-    return a && b ? { a, b } : { a: "Model A", b: "Model B" };
+    return a && b ? { a, b } : roles(run);
   }
+
+  /** "Model A" and "Model B", or "File A" and "File B" for a run of two eval files. */
+  const roles = (run) => (run?.mode === "results_diff" ? { a: "File A", b: "File B" } : { a: "Model A", b: "Model B" });
 
   /** Names for sentences: those of `names`, or "Model A" and "Model B" when both sides have the same name. */
   function speakers(run) {
     const n = names(run);
-    return n.a === n.b ? { a: "Model A", b: "Model B" } : n;
+    return n.a === n.b ? roles(run) : n;
   }
 
   /** First words of the prompt, for lists. The ID is not a title. */
@@ -540,11 +543,23 @@ FL.explain = (() => {
     RESULTS_FILE_NOT_FOUND: "An eval file was not found",
     RESULTS_DIFF_ERROR: "The eval files could not be compared",
   };
+  /** Headlines of the engine's model codes, for one model by its letter, or for "a model" when the error does not say which. */
   const MODEL_FAILURES = {
-    MODEL_NOT_FOUND: "A model was not found",
-    MODEL_ACCESS_DENIED: "No access to a model",
-    MODEL_NETWORK_UNAVAILABLE: "DiffLens could not download a model",
+    MODEL_NOT_FOUND: (who) => `${who} was not found`,
+    MODEL_ACCESS_DENIED: (who) => `No access to ${who}`,
+    MODEL_NETWORK_UNAVAILABLE: (who) => `${who} could not be downloaded`,
   };
+
+  /**
+   * The model that an error names, "a" or "b", or null. It looks for each model's name and path in the text. When
+   * one name holds the other, such as org/model in org/model-instruct, the longer one wins.
+   */
+  function failedSide(run, text) {
+    const marks = ["a", "b"].map((key) => [run[`model_${key}`]?.raw, run[`model_${key}`]?.path].filter((x) => x && text.includes(x)));
+    const longest = marks.map((list) => Math.max(0, ...list.map((x) => x.length)));
+    if (longest[0] === longest[1]) return null;
+    return longest[0] > longest[1] ? "a" : "b";
+  }
   const LOAD_ERROR = /from_pretrained|not a valid model|does not appear to have|unrecognized model|config\.json|safetensors|state_dict|trust_remote_code|no such file|can't load|could not load|error loading/i;
 
   /**
@@ -552,14 +567,12 @@ FL.explain = (() => {
    * when the error is about loading and names that model's path.
    */
   function failureReason(run) {
-    const { error_code: code, message = "" } = run.error || {};
-    // The engine writes a short text for these, and keeps its raw error in `details.raw_error`.
-    if (MODEL_FAILURES[code]) return message.trim() || MODEL_FAILURES[code];
+    const { error_code: code, message = "", details = {} } = run.error || {};
+    const side = failedSide(run, `${details.raw_error || ""}\n${message}`);
+    const who = side ? `Model ${side.toUpperCase()}` : "a model";
+    if (MODEL_FAILURES[code]) return upper(MODEL_FAILURES[code](who));
     if (FAILURES[code]) return FAILURES[code];
-    if (LOAD_ERROR.test(message)) {
-      const named = ["a", "b"].filter((key) => [run[`model_${key}`]?.raw, run[`model_${key}`]?.path].some((x) => x && message.includes(x)));
-      return named.length === 1 ? `Model ${named[0].toUpperCase()} could not be loaded` : "A model could not be loaded";
-    }
+    if (LOAD_ERROR.test(message)) return `${upper(who)} could not be loaded`;
     return "The run stopped with an error";
   }
 
@@ -730,7 +743,7 @@ FL.explain = (() => {
       const cut = count(prompts, (p) => p.stop_reason_a === "max_tokens" && p.stop_reason_b === "max_tokens");
       if (cut) {
         const limit = run.mode === "results_diff" || !run.sampling?.max_new_tokens ? "their token limit" : `the ${run.sampling.max_new_tokens}-token limit`;
-        list.push(takeaway("cut", `Both hit ${limit} on ${share(cut, total)}. Later differences are not shown.`));
+        list.push(takeaway("cut", `${cut === total ? `On ${total === 1 ? "the only prompt" : "every prompt"}, both models hit` : `On ${cut} of ${total} prompts, both models hit`} ${limit}. Later differences are not shown.`));
       }
       // A small run always says so, so it never gets cut by the limit.
       const few = total < FEW_PROMPTS && takeaway("coverage", `Based on ${plural(total, "prompt")}. Run more before you decide.`);
@@ -785,7 +798,7 @@ FL.explain = (() => {
     lockstep: { title: "Token agreement", text: "Both models read B's answer (A's when B wrote none), one token at a time. The count is how often they put the same token first. Where they did not, that is a disagreement, and the other model's first choice shows in small type above the token. The color and KL show how far apart their odds are. 0 is the same. In the chips, \"x → y\" is A's first choice, then B's. A chip with \"A 61% · B >99%\" has one first choice for both, with the odds of each.", technical: "Teacher forcing, mean KL(A‖B)" },
     answers: { title: "Answers", text: "What each model wrote on its own. One early difference can lead to a very different answer, so small changes can look large here.", technical: "Free-run generation" },
     xray: { title: "X-ray", text: "What happens inside both models at one token. It shows where a difference is visible. It does not prove what caused it.", technical: "Internals, observational evidence" },
-    layers: { title: "Layer by layer", text: "What each model would choose between the two tokens if it stopped after each layer. Early layers are a rough guide, because the model is not finished there. The split is the first layer from which A favors its own token and B favors its own, up to the last layer. Gaps of less than 0.25 logit count as a tie. There is no split when the models have different numbers of layers, agree at the last layer, or end close to a tie.", technical: "Logit lens, delta logit lens, split layer (inflection_layer)" },
+    layers: { title: "Layer by layer", text: "What each model would choose between the two tokens if it stopped after each layer. Early layers are a rough guide, because the model is not finished there. The split is the first layer from which A favors its own token and B favors its own, up to the last layer. A combined gap of less than 0.25 logit between the models counts as a tie. One model can be close to a tie if the other is clear. There is no split when the models have different numbers of layers, agree at the last layer, or end close to a tie.", technical: "Logit lens, delta logit lens, split layer (inflection_layer)" },
     blocks: { title: "Layer differences", text: "Each layer has a part that moves information between tokens (attention or a state-space block), and usually an MLP that works on one token. Each bar is how much more that part pushes B toward a token than the same part pushes A, in logits. It shows where the models differ, not what one model does.", technical: "Direct logit attribution (DLA), B minus A" },
     keep: { title: "Must keep working", text: "Things that must still pass after your change. A regression here is the most serious result.", technical: "tag: guard" },
     improve: { title: "Should improve", text: "Things that your change is meant to make better.", technical: "tag: target" },
@@ -798,7 +811,7 @@ FL.explain = (() => {
   return {
     GLOSSARY,
     names, promptTitle, percent, tokenName, plainText, adoptMemos,
-    overlap, repeatedPhrase, ending, checkRows,
+    overlap, repeatedPhrase, ending, explainCheck, checkRows,
     tokenKl, promptKl, explainDivergenceLevel, promptLevel,
     change, summarizeTokenFlip, rankedTokens, agreement, lockstepFormatNote, formatNote, mixerKind, mixerName,
     promptStatus, summarizePrompt, failureReason, failureKind, remedyAction, progressMessage,

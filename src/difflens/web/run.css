@@ -155,8 +155,6 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .detail-head > .btn:last-child, .stepper { margin-right: calc(-1 * var(--s2)); } /* the icon ends at the edge of the text */
 .detail-tags { margin-top: calc(-1 * var(--s2)); }
 /* One quiet line. It always shows, because the chat format alone can change every answer. */
-.format-tag { display: flex; align-items: center; gap: 6px; margin-top: calc(-1 * var(--s1)); font-size: var(--fs-small); color: var(--ink-3); }
-.format-tag .icon { width: 14px; height: 14px; }
 .format-note { display: flex; align-items: flex-start; gap: 6px; font-size: var(--fs-small); line-height: 18px; color: var(--ink-2); }
 .format-note .icon { width: 14px; height: 14px; margin-top: 2px; color: var(--warn); }
 .format-note p { min-width: 0; }
@@ -229,6 +227,8 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .note-actions .icon { width: 14px; height: 14px; }
 .note-input { height: auto; min-height: var(--h-control); padding: 5px var(--s2); font: var(--fs-body)/18px var(--sans); resize: vertical; }
 .form-actions { display: flex; flex-basis: 100%; gap: var(--s2); }
+.field-hint { display: block; max-width: 100%; }
+.pin-keeps { flex-basis: 100%; }
 
 /* ---- tokens */
 

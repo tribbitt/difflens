@@ -132,6 +132,9 @@ FL.RunView = class RunView {
   /** When the chat formats differ, what the token scores read, in one sentence. Null otherwise. */
   get formatNote() { return this.prompt && FL.explain.lockstepFormatNote(this.prompt, this.run); }
 
+  /** What A and B are: two models, or two eval files. */
+  get sideWord() { return this.run?.mode === "results_diff" ? "File" : "Model"; }
+
   get isRunning() { return this.run?.status === "running" || this.run?.status === "queued"; }
   get isLiveHost() { return this.host.mode !== "report" && Boolean(this.host.api); }
   /** Layers and re-branch need a server and two checkpoints. */
@@ -233,8 +236,9 @@ FL.RunView = class RunView {
     const { h, icon, explain } = FL;
     const { run } = this;
     const remedies = run.error?.remedies || [];
-    // The engine's own text, which says the cause, at the top. The headline above it is short.
-    const raw = String(run.error?.details?.raw_error || run.error?.message || "").trim();
+    // The engine's own text, which says the cause, at the top. The headline above it is short. For a model that did
+    // not load, the engine's message is advice, and its raw error is the cause, so both are here.
+    const raw = [...new Set([run.error?.message, run.error?.details?.raw_error].map((t) => String(t || "").trim()).filter(Boolean))].join("\n\n");
     const error = raw && h("div", { class: "error-text" }, h("pre", { class: "text-block" }, raw),
       h("button", { type: "button", class: "btn btn-quiet", onclick: async () => { if (await FL.copyText(raw)) this.notify("Copied the error", "good"); } }, icon("copy"), "Copy"));
     const canEdit = this.isLiveHost && run.mode === "gpu_diff" && this.host.onEditRun;
@@ -302,8 +306,8 @@ FL.RunView = class RunView {
     const { metadata: meta = {}, sampling = {}, thresholds = {} } = run;
     const isGpu = run.mode === "gpu_diff";
     const rows = [
-      ["Model A", run.model_a.raw], run.model_a.base_model && ["Base of A", run.model_a.base_model],
-      ["Model B", run.model_b.raw], run.model_b.base_model && ["Base of B", run.model_b.base_model],
+      [`${this.sideWord} A`, run.model_a.raw], run.model_a.base_model && ["Base of A", run.model_a.base_model],
+      [`${this.sideWord} B`, run.model_b.raw], run.model_b.base_model && ["Base of B", run.model_b.base_model],
       ["Prompt set", RunView.suiteName(run.coverage?.suite_source)],
       // The same name for this machine as in the sidebar.
       isGpu && ["Ran on", [plan?.host || run.model_a.host || ((meta.device || plan?.device) === "mps" ? "This Mac" : "This computer"), meta.device || plan?.device, String(meta.dtype || plan?.dtype || "").replace("torch.", ""), RunView.STRATEGIES[meta.strategy || plan?.strategy] || meta.strategy || plan?.strategy].filter(Boolean).join(", ")],
@@ -537,7 +541,7 @@ FL.RunView = class RunView {
       this.promptNav(p),
       h("div", { class: "detail-head" },
         h("h2", { class: "detail-title", title: explain.promptTitle(p, 400) }, explain.promptTitle(p, 160)), h("div", { class: "spacer" }),
-        this.isLiveHost && button("pin", "pin", "Pin", "x"), this.isLiveHost && button("annotate", "note", "Annotate", "a")),
+        this.isLiveHost && button("pin", "pin", "Pin", "x"), this.isLiveHost && button("annotate", "note", "Note", "a")),
       h("p", { class: "detail-tags tag" }, [p.prompt_id, tag, p.category].filter(Boolean).join(" · ")),
       this.state.form && this.renderForm(),
       this.annotationList(p),
@@ -578,7 +582,7 @@ FL.RunView = class RunView {
       this.els.detail.querySelector(".format-note .link").focus({ preventScroll: true });
     };
     return h("div", { class: "format-note", title: text }, icon("info"),
-      h("p", null, h("b", null, "Different chat formats"), " can change answers"),
+      h("p", null, h("b", null, "Different chat formats"), " can change answers.", this.formatNote && ` The tokens below are read in ${this.side.toUpperCase()}'s format.`),
       h("button", { type: "button", class: "link", "aria-expanded": String(this.isPromptOpen), title: "Show what each model read", onclick: toggle }, this.isPromptOpen ? "Hide" : "Show"));
   }
 
@@ -618,7 +622,7 @@ FL.RunView = class RunView {
     const { kind, text } = FL.explain.ending(p, key);
     const count = p.lockstep_source !== "none" && p[`token_count_${key}`]; // results files only have estimated counts
     // The first part goes away in a narrow header, to leave room for the name.
-    const short = { loop: ["stuck in a ", "loop"], cut: ["hit ", count ? `${count}-token limit` : "token limit"], stopped: count ? ["stopped after ", FL.plural(count, "token")] : ["stopped ", "by itself"] }[kind];
+    const short = { loop: ["stuck in a ", "loop"], cut: ["hit the ", count ? `${count}-token limit` : "token limit"], stopped: count ? ["stopped after ", FL.plural(count, "token")] : ["stopped ", "by itself"] }[kind];
     return short && { kind, short, title: text.charAt(0).toUpperCase() + text.slice(1) };
   }
 
@@ -627,7 +631,7 @@ FL.RunView = class RunView {
   /** The words for both answers when they ended the same way, or null. */
   sharedEnd(a, b) {
     if (!a || !b || a.short.join("") !== b.short.join("")) return null;
-    return `Both ${a.short.join("").replace(/^hit /, "hit the ").replace("by itself", "by themselves")}`;
+    return `Both ${a.short.join("").replace("by itself", "by themselves")}`;
   }
 
   answers(p) {
@@ -641,7 +645,7 @@ FL.RunView = class RunView {
     const names = explain.names(this.run);
     const ends = { a: this.endOf(p, "a"), b: this.endOf(p, "b") };
     const shared = this.sharedEnd(ends.a, ends.b); // said once, so the cards have room for the names
-    const card = (key, text) => h("article", { class: "answer", "aria-label": `Answer of model ${key.toUpperCase()}` },
+    const card = (key, text) => h("article", { class: "answer", "aria-label": `Answer of ${this.sideWord.toLowerCase()} ${key.toUpperCase()}` },
       h("div", { class: "answer-head" }, FL.charts.side(key), h("b", { class: "truncate", title: this.run[`model_${key}`].raw }, names[key]), !shared && ends[key] && this.endTag(ends[key], h("span", null, ends[key].short[0]), ends[key].short[1])),
       h("div", { class: "answer-body" }, text ? this.answerText(key, text, p[`segments_${key}`], runs) : h("span", { class: "muted" }, "Empty answer")));
     // The same text, ended the same way, shows once.
@@ -726,7 +730,7 @@ FL.RunView = class RunView {
     if (!rows.length) return h("p", { class: "hint checks-block" }, `No checks on this prompt.${this.isLiveHost ? " Pin it to add one." : ""}`);
     const cell = (passed) => h("td", null, passed === null ? h("span", { class: "muted" }, "not run")
       : h("span", { class: `check ${passed ? "is-good" : "is-bad"}` }, icon(passed ? "check" : "close"), passed ? "Pass" : "Fail"));
-    const head = (key) => h("th", null, h("span", { class: "check" }, charts.side(key), h("span", { class: "sr" }, `Model ${key.toUpperCase()}`)));
+    const head = (key) => h("th", null, h("span", { class: "check" }, charts.side(key), h("span", { class: "sr" }, `${this.sideWord} ${key.toUpperCase()}`)));
     return h("section", { class: "block checks-block" },
       h("table", { class: "checks" },
         h("thead", null, h("tr", null, h("th", null, h("span", { class: "check" }, "Checks")), head("a"), head("b"))),
@@ -781,8 +785,6 @@ FL.RunView = class RunView {
           this.stepButtons[0],
           this.stepLabel = h("span", { "aria-live": "polite", title: "Tokens where the models put different tokens first" }),
           this.stepButtons[1])),
-      // The notice under the prompt says the formats differ. Here a short tag says which one the scores read.
-      this.formatNote && h("p", { class: "format-tag", title: this.formatNote }, icon("info"), h("span", null, FL.explain.lockstepFormatNote(p, this.run, { isShort: true }))),
       reasoning && charts.headline(reasoning),
       (this.trace || legend.childElementCount > 0) && h("div", { class: "trace" }, h("div", { class: "trace-head" }, this.trace && h("span", { class: "trace-title", title: scale }, "Difference by token"), legend), this.trace),
       this.momentsBox,
@@ -949,8 +951,12 @@ FL.RunView = class RunView {
             button.disabled = false;
             return;
           }
-          const saved = await this.call("/pin", { method: "POST", body: { prompt_id: p.prompt_id, suite_path: data.suite_path.trim() || "difflens.yaml", tag: data.tag, check } });
-          this.notify(`Pinned ${saved.prompt_id} to ${saved.suite_path}`, "good");
+          // A check that the prompt has already is kept anyway, so it is not added twice.
+          const isKept = (p.original_prompt?.checks || []).some((spec) => RunView.sameCheck(data.check_kind, data.check_value || "", spec));
+          const suite = data.suite_path.trim() || "difflens.yaml";
+          const saved = await this.call("/pin", { method: "POST", body: { prompt_id: p.prompt_id, suite_path: suite, tag: data.tag, check: isKept ? null : check } });
+          RunView.rememberSuite(suite, saved.suite_path);
+          this.notify(RunView.pinnedText(saved.prompt_id, suite, saved.suite_path), "good");
         } else if (!data.label) {
           form.querySelector(".form-error").textContent = "Choose what this change is.";
           form.querySelector(".select-button").focus();
@@ -979,10 +985,13 @@ FL.RunView = class RunView {
     };
     return h("form", { class: "inline-form", onsubmit: submit },
       isPin ? [
-        field("Suite file", h("input", { class: "input", name: "suite_path", value: "difflens.yaml", spellcheck: "false" }), "is-wide"),
+        field("Suite file", [h("input", { class: "input", name: "suite_path", value: RunView.lastSuite().suite, spellcheck: "false" }),
+          RunView.lastSuite().folder && h("span", { class: "hint field-hint truncate", title: RunView.lastSuite().folder }, `In ${RunView.lastSuite().folder}`)], "is-wide"),
         choice("What to expect", "tag", p.tag, [["guard", "Must keep working"], ["target", "Should improve"], ["neutral", "No expectation"]]),
-        h("div", { class: "field" }, h("span", { class: "field-label" }, "Check"), controls.select({
-          label: "Check", name: "check_kind", value: "", options: Object.entries(RunView.CHECKS).map(([key, spec]) => [key, spec.label]),
+        // The checks that the prompt has go into the suite file with it.
+        (p.original_prompt?.checks || []).length > 0 && h("p", { class: "hint pin-keeps" }, `Keeps: ${p.original_prompt.checks.map((spec) => FL.explain.explainCheck(spec, null).asks).join(", ")}`),
+        h("div", { class: "field" }, h("span", { class: "field-label" }, "Add a check"), controls.select({
+          label: "Add a check", name: "check_kind", value: "", options: Object.entries(RunView.CHECKS).map(([key, spec]) => [key, spec.label]),
           onChange: () => this.showCheck(this.els.detail.querySelector(".inline-form")),
         })),
         h("label", { class: "field is-wide check-value", hidden: true }, h("span", { class: "field-label" }, "Value"),
@@ -1374,7 +1383,39 @@ FL.RunView = class RunView {
   static suiteName(source) {
     const [, runId, part] = String(source ?? "").match(/^from_run:([^:]+)(?::(\w+))?$/) || [];
     if (runId) return `${part === "regressions" ? "The regressed prompts" : "The prompts"} of run ${runId}`;
+    if (/^results_diff\b/.test(String(source ?? ""))) return "The rows that both files have";
     return source === "smoke_pack" ? "Built-in prompts" : source;
+  }
+
+  /** Whether a check from the pin menu is the same as `spec`, a check that the prompt has. */
+  static sameCheck(kind, value, spec) {
+    if (!kind) return false;
+    if (kind === "json" || kind === "no_loop") return spec.type === (kind === "json" ? "json" : "stop_reason");
+    return spec.type === kind && (kind === "regex" ? spec.pattern ?? spec.value : spec.value ?? spec.pattern) === value;
+  }
+
+  /** The suite file that the pin form used last, and the folder the server put it in. Only for this browser. */
+  static lastSuite() {
+    try {
+      return { suite: "difflens.yaml", folder: "", ...JSON.parse(localStorage.getItem("difflens.pin") || "{}") };
+    } catch {
+      return { suite: "difflens.yaml", folder: "" };
+    }
+  }
+
+  static rememberSuite(suite, written) {
+    try {
+      localStorage.setItem("difflens.pin", JSON.stringify({ suite, folder: String(written).replace(/\/[^/]*$/, "") }));
+    } catch {
+      // A private window can refuse storage. The form then starts with the default again.
+    }
+  }
+
+  /** "Pinned g1 to difflens_suite.jsonl, the prompt file of difflens.yaml": each file by its own name. */
+  static pinnedText(promptId, suite, written) {
+    const name = (path) => String(path).split("/").pop();
+    const [suiteName, file] = [name(suite), name(written)];
+    return `Pinned ${promptId} to ${file}${file !== suiteName ? `, the prompt file of ${suiteName}` : ""}`;
   }
 
   /** The checks that the pin form offers, with the key that api.py reads. */
@@ -1396,7 +1437,7 @@ FL.RunView = class RunView {
   static KEYS = [
     ["j / k", "Next or previous prompt"], ["n / p", "Next or previous disagreement, where the models put different tokens first"], ["← / →", "Move by one token, or by one layer in a chart"],
     ["i", "Open or close the X-ray"], ["Enter", "X-ray the selected token"], ["e", "Try another token (in the X-ray)"],
-    ["x", "Pin the prompt to a suite file"], ["a", "Annotate the prompt"], ["Esc", "Close the open form or panel"],
+    ["x", "Pin the prompt to a suite file"], ["a", "Add a note"], ["Esc", "Close the open form or panel"],
   ];
 
   /** Handle a shortcut. The view listens on the page itself, so the host does not need to call this. */
