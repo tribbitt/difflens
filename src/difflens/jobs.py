@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import inspect
 import json
 import os
@@ -460,6 +461,14 @@ def cancel_job(run_id: str, store: RunStore | None = None) -> bool:
         _SPAWNED_PROCS.pop(run_id, None)
 
     bundle.status = "cancelled"
+    if bundle.started_at:
+        try:
+            started_dt = datetime.fromisoformat(bundle.started_at.replace("Z", "+00:00"))
+            if started_dt.tzinfo is None:
+                started_dt = started_dt.replace(tzinfo=timezone.utc)
+            bundle.duration_sec = round(max(0.0, (datetime.now(timezone.utc) - started_dt).total_seconds()), 2)
+        except ValueError:
+            pass
     bundle.progress = RunProgress(
         stage="cancelled",
         message="Job cancelled by user",

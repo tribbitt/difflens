@@ -2278,3 +2278,39 @@ def test_remote_scripts_parse_on_python_36() -> None:
     assert len(scripts) >= 3
     for name, src in scripts:
         ast.parse(src, filename=name, feature_version=(3, 6))
+
+
+def test_duration_sec_for_cancelled_and_dead_worker_runs(tmp_path: Path) -> None:
+    """Cancelled runs set duration_sec when started_at is known; queued cancels and dead workers leave it None."""
+    from datetime import datetime, timedelta, timezone
+    from difflens.jobs import cancel_job, get_job_status
+
+    store = RunStore(home=tmp_path / "store")
+
+    # 1. Cancelled while running with known started_at -> sets duration_sec
+    running = _make_sample_bundle(run_id="run_cancel_run", fingerprint="fp_cr")
+    running.status = "running"
+    running.started_at = (datetime.now(timezone.utc) - timedelta(seconds=12)).isoformat()
+    store.save_run(running)
+    assert cancel_job("run_cancel_run", store=store) is True
+    cancelled = store.load_run("run_cancel_run")
+    assert cancelled.status == "cancelled"
+    assert cancelled.duration_sec is not None and 10.0 <= cancelled.duration_sec <= 30.0
+
+    # 2. Cancelled while queued with no started_at -> leaves duration_sec as None
+    queued = _make_sample_bundle(run_id="run_cancel_q", fingerprint="fp_cq")
+    queued.status = "queued"
+    queued.started_at = None
+    store.save_run(queued)
+    assert cancel_job("run_cancel_q", store=store) is True
+    assert store.load_run("run_cancel_q").duration_sec is None
+
+    # 3. Dead worker detected later -> end time unknown, so duration_sec stays None
+    dead = _make_sample_bundle(run_id="run_dead_worker", fingerprint="fp_dw")
+    dead.status = "running"
+    dead.started_at = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
+    dead.worker_pid = 999999999
+    store.save_run(dead)
+    st = get_job_status("run_dead_worker", store=store)
+    assert st["status"] == "failed"
+    assert store.load_run("run_dead_worker").duration_sec is None
