@@ -15,6 +15,7 @@ import torch.nn as nn
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
 
 from difflens.schemas import ModelRef, PromptItem
+from difflens.specs import compare_model_identities
 
 Strategy = Literal["lora_hot_swap", "dual", "sequential"]
 
@@ -626,7 +627,7 @@ def _detect_lora_hot_swap(ref_a: ModelRef, ref_b: ModelRef) -> tuple[str | None,
         base_b = _resolve_lora_base(ref_b)
         rev_a = ref_a.revision or None
         rev_b = _resolve_lora_base_revision(ref_b)
-        if base_b and _normalize_ref_id(base_b) == _normalize_ref_id(ref_a.path) and rev_a == rev_b:
+        if base_b and compare_model_identities(base_b, ref_a.path, rev_a=rev_b, rev_b=rev_a) == "same":
             return "base_vs_lora", ref_a.path, rev_a
     elif a_lora and not b_lora:
         if _adapter_hot_swap_incompatible(ref_a):
@@ -634,7 +635,7 @@ def _detect_lora_hot_swap(ref_a: ModelRef, ref_b: ModelRef) -> tuple[str | None,
         base_a = _resolve_lora_base(ref_a)
         rev_a = _resolve_lora_base_revision(ref_a)
         rev_b = ref_b.revision or None
-        if base_a and _normalize_ref_id(base_a) == _normalize_ref_id(ref_b.path) and rev_a == rev_b:
+        if base_a and compare_model_identities(base_a, ref_b.path, rev_a=rev_a, rev_b=rev_b) == "same":
             return "lora_vs_base", ref_b.path, rev_b
     elif a_lora and b_lora:
         if _adapter_hot_swap_incompatible(ref_a) or _adapter_hot_swap_incompatible(ref_b):
@@ -643,7 +644,7 @@ def _detect_lora_hot_swap(ref_a: ModelRef, ref_b: ModelRef) -> tuple[str | None,
         base_b = _resolve_lora_base(ref_b)
         rev_a = _resolve_lora_base_revision(ref_a)
         rev_b = _resolve_lora_base_revision(ref_b)
-        if base_a and base_b and _normalize_ref_id(base_a) == _normalize_ref_id(base_b) and rev_a == rev_b:
+        if base_a and base_b and compare_model_identities(base_a, base_b, rev_a=rev_a, rev_b=rev_b) == "same":
             return "lora_vs_lora", base_a, rev_a
 
     return None, None, None

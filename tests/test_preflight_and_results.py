@@ -1250,3 +1250,40 @@ def test_results_diff_identical_tokens_short_circuits_sequence_matcher(
 
     monkeypatch.setattr(rd_mod, "SequenceMatcher", _forbid)
     assert rd_mod._lexical_calibrated_divergence("Hello, world! 42", "hello,   world! 42") == 0.0
+
+
+def test_lora_base_matches_hub_repo_against_cached_snapshot_and_flags_revision_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hub repo ID and its cached snapshot path are the same base; differing revisions report revision mismatch."""
+    from huggingface_hub import constants
+
+    from difflens.engine.loader import _detect_lora_hot_swap
+
+    hub_cache = tmp_path / "hub"
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(hub_cache))
+    sha_main = "a" * 40
+    sha_old = "b" * 40
+    snap_main = _write_hf_cache_ref(hub_cache, "org/base-model", sha_main)
+    _make_hf_safetensors_ckpt(snap_main)
+    snap_old = hub_cache / "models--org--base-model" / "snapshots" / sha_old
+    _make_hf_safetensors_ckpt(snap_old)
+
+    lora = _make_lora_ckpt(tmp_path / "lora", base_model="org/base-model")
+
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        # Matching snapshot -> no LORA_BASE_MISMATCH, hot-swap eligible
+        rep_same = run_preflight(str(snap_main), str(lora))
+        codes_same = {f.code for f in rep_same.findings}
+        assert "LORA_BASE_MISMATCH" not in codes_same
+        assert "LORA_BASE_REVISION_MISMATCH" not in codes_same
+        assert "LORA_HOT_SWAP_ELIGIBLE" in codes_same
+        assert _detect_lora_hot_swap(parse_model_ref(str(snap_main)), parse_model_ref(str(lora)))[0] == "base_vs_lora"
+
+        # Different snapshot revision -> LORA_BASE_REVISION_MISMATCH (not LORA_BASE_MISMATCH), no hot-swap
+        rep_rev = run_preflight(str(snap_old), str(lora))
+        codes_rev = {f.code for f in rep_rev.findings}
+        assert "LORA_BASE_MISMATCH" not in codes_rev
+        assert "LORA_BASE_REVISION_MISMATCH" in codes_rev
+        assert "LORA_HOT_SWAP_ELIGIBLE" not in codes_rev
+        assert _detect_lora_hot_swap(parse_model_ref(str(snap_old)), parse_model_ref(str(lora)))[0] is None

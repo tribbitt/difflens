@@ -31,6 +31,7 @@ from difflens.schemas import (
 )
 from difflens.specs import (
     absolute_if_local_dir,
+    compare_model_identities,
     fingerprint_hub_model,
     fingerprint_local_checkpoint,
     parse_model_ref,
@@ -1104,19 +1105,6 @@ def _has_double_bos_hazard(extras: _LocalInspectExtras) -> bool:
     return False
 
 
-def _paths_or_ids_match(a: str | None, b: str | None) -> bool:
-    if not a or not b:
-        return False
-    sa, sb = a.strip(), b.strip()
-    if sa == sb:
-        return True
-    pa = Path(os.path.expanduser(sa))
-    pb = Path(os.path.expanduser(sb))
-    if pa.exists() and pb.exists():
-        return pa.resolve() == pb.resolve()
-    return False
-
-
 def _usable_vram_gb(gpu: GpuInfo) -> float:
     """Leave max(10% of free VRAM, 1.5 GB) safety margin so we never OOM a busy GPU."""
     margin = max(gpu.free_vram_gb * 0.10, 1.5)
@@ -1581,7 +1569,18 @@ def run_preflight(
             )
 
         # LoRA base matching & hot-swap eligibility (must match loader.py rules on both local and SSH)
-        def _hot_swap_block_reasons() -> list[str]:
+        rev_a_base = (
+            (info_a.adapter_base_revision or extras_a.adapter_base_revision)
+            if info_a.format == "lora_adapter"
+            else (ref_a.revision or None)
+        )
+        rev_b_base = (
+            (info_b.adapter_base_revision or extras_b.adapter_base_revision)
+            if info_b.format == "lora_adapter"
+            else (ref_b.revision or None)
+        )
+
+        def _hot_swap_block_reasons(*, check_revisions: bool = True) -> list[str]:
             reasons: list[str] = []
             bias_a = info_a.lora_bias or extras_a.lora_bias
             bias_b = info_b.lora_bias or extras_b.lora_bias
@@ -1595,26 +1594,36 @@ def run_preflight(
                     reasons.append(f"Model B sets modules_to_save={info_b.lora_modules_to_save}")
                 if bias_b and bias_b != "none":
                     reasons.append(f"Model B sets LoRA bias='{bias_b}'")
-            rev_a_base = (
-                (info_a.adapter_base_revision or extras_a.adapter_base_revision)
-                if a_is_lora
-                else (ref_a.revision or None)
-            )
-            rev_b_base = (
-                (info_b.adapter_base_revision or extras_b.adapter_base_revision)
-                if b_is_lora
-                else (ref_b.revision or None)
-            )
-            if rev_a_base != rev_b_base:
+            if check_revisions and rev_a_base != rev_b_base:
                 reasons.append(f"base revisions differ (A={rev_a_base!r} vs B={rev_b_base!r})")
             return reasons
+
+        def _match_lora_base(
+            base_id: str,
+            other_path: str,
+            other_raw: str | None,
+            *,
+            rev_base: str | None,
+            rev_other: str | None,
+        ) -> Literal["same", "different_revision", "different"]:
+            res = compare_model_identities(base_id, other_path, rev_a=rev_base, rev_b=rev_other)
+            if res == "different" and other_raw and other_raw != other_path:
+                res = compare_model_identities(base_id, other_raw, rev_a=rev_base, rev_b=rev_other)
+            return res
 
         a_is_lora = info_a.format == "lora_adapter"
         b_is_lora = info_b.format == "lora_adapter"
         if a_is_lora and b_is_lora:
             if info_a.base_model_name_or_path and info_b.base_model_name_or_path:
-                if _paths_or_ids_match(info_a.base_model_name_or_path, info_b.base_model_name_or_path):
-                    blockers = _hot_swap_block_reasons()
+                match = _match_lora_base(
+                    info_a.base_model_name_or_path,
+                    info_b.base_model_name_or_path,
+                    None,
+                    rev_base=rev_a_base,
+                    rev_other=rev_b_base,
+                )
+                if match == "same":
+                    blockers = _hot_swap_block_reasons(check_revisions=False)
                     if blockers:
                         findings.append(
                             PreflightFinding(
@@ -1640,6 +1649,20 @@ def run_preflight(
                                 side="both",
                             )
                         )
+                elif match == "different_revision":
+                    findings.append(
+                        PreflightFinding(
+                            severity="warning",
+                            code="LORA_BASE_REVISION_MISMATCH",
+                            message=(
+                                f"LoRA Model A and Model B target the same base repo, but at different revisions "
+                                f"('{info_a.base_model_name_or_path}' vs '{info_b.base_model_name_or_path}'); "
+                                "loading separate models."
+                            ),
+                            side="both",
+                            fix_hint="Align both adapters to the same base revision to share a single base load.",
+                        )
+                    )
                 else:
                     findings.append(
                         PreflightFinding(
@@ -1680,8 +1703,9 @@ def run_preflight(
         elif b_is_lora and not a_is_lora:
             b_base = info_b.base_model_name_or_path
             if b_base:
-                if _paths_or_ids_match(b_base, ref_a.path) or _paths_or_ids_match(b_base, ref_a.raw):
-                    blockers = _hot_swap_block_reasons()
+                match = _match_lora_base(b_base, ref_a.path, ref_a.raw, rev_base=rev_b_base, rev_other=rev_a_base)
+                if match == "same":
+                    blockers = _hot_swap_block_reasons(check_revisions=False)
                     if blockers:
                         findings.append(
                             PreflightFinding(
@@ -1707,6 +1731,19 @@ def run_preflight(
                                 side="both",
                             )
                         )
+                elif match == "different_revision":
+                    findings.append(
+                        PreflightFinding(
+                            severity="warning",
+                            code="LORA_BASE_REVISION_MISMATCH",
+                            message=(
+                                f"Model B LoRA targets the same repo as Model A ('{b_base}'), "
+                                f"but at a different revision than Model A ('{ref_a.path}'); loading separate models."
+                            ),
+                            side="b",
+                            fix_hint="Use the same revision for Model A and the LoRA base to share one base load.",
+                        )
+                    )
                 else:
                     findings.append(
                         PreflightFinding(
@@ -1723,8 +1760,9 @@ def run_preflight(
         elif a_is_lora and not b_is_lora:
             a_base = info_a.base_model_name_or_path
             if a_base:
-                if _paths_or_ids_match(a_base, ref_b.path) or _paths_or_ids_match(a_base, ref_b.raw):
-                    blockers = _hot_swap_block_reasons()
+                match = _match_lora_base(a_base, ref_b.path, ref_b.raw, rev_base=rev_a_base, rev_other=rev_b_base)
+                if match == "same":
+                    blockers = _hot_swap_block_reasons(check_revisions=False)
                     if blockers:
                         findings.append(
                             PreflightFinding(
@@ -1750,6 +1788,19 @@ def run_preflight(
                                 side="both",
                             )
                         )
+                elif match == "different_revision":
+                    findings.append(
+                        PreflightFinding(
+                            severity="warning",
+                            code="LORA_BASE_REVISION_MISMATCH",
+                            message=(
+                                f"Model A LoRA targets the same repo as Model B ('{a_base}'), "
+                                f"but at a different revision than Model B ('{ref_b.path}'); loading separate models."
+                            ),
+                            side="a",
+                            fix_hint="Use the same revision for Model B and the LoRA base to share one base load.",
+                        )
+                    )
                 else:
                     findings.append(
                         PreflightFinding(

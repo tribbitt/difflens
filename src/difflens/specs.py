@@ -7,7 +7,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from difflens.schemas import ModelRef, RunBundle
 
@@ -276,6 +276,101 @@ def resolve_hub_commit(repo_id: str, revision: str | None = None) -> str | None:
     except (OSError, ValueError):
         return None
     return sha if _COMMIT_SHA_RE.match(sha) else None
+
+
+def parse_hub_snapshot_path(path_or_id: str | None) -> tuple[str, str] | None:
+    """If `path_or_id` is a HuggingFace Hub cache snapshot directory (`.../models--org--repo/snapshots/<rev>`),
+    return `(repo_id, snapshot_rev)`, else `None`.
+    """
+    if not path_or_id:
+        return None
+    raw = path_or_id.strip()
+    if not raw:
+        return None
+    p = Path(os.path.expanduser(raw))
+    candidates = [p]
+    try:
+        if p.exists():
+            resolved = p.resolve()
+            if resolved != p:
+                candidates.append(resolved)
+    except OSError:
+        pass
+    for cand in candidates:
+        parts = cand.parts
+        if len(parts) >= 3 and parts[-2] == "snapshots" and parts[-3].startswith("models--"):
+            raw_repo = parts[-3][len("models--") :]
+            repo_id = raw_repo.replace("--", "/", 1) if "--" in raw_repo else raw_repo
+            rev = parts[-1]
+            if repo_id and rev:
+                return repo_id, rev
+    return None
+
+
+def _extract_hub_identity(path_or_id: str, explicit_revision: str | None = None) -> tuple[str, str | None] | None:
+    """Extract `(repo_id, resolved_commit_or_revision)` for a Hub repo ID or Hub cache snapshot path."""
+    snap = parse_hub_snapshot_path(path_or_id)
+    if snap is not None:
+        return snap[0], snap[1]
+    s = path_or_id.strip()
+    inline_rev: str | None = None
+    if not s.startswith(("ssh://", "/", "./", "../", "~")) and "@" in s and ":" not in s:
+        repo_part, rev_part = s.rsplit("@", 1)
+        if _HF_HUB_RE.match(repo_part):
+            s = repo_part
+            inline_rev = rev_part
+    if _HF_HUB_RE.match(s):
+        rev = explicit_revision or inline_rev
+        resolved = resolve_hub_commit(s, rev) or rev
+        return s, resolved
+    return None
+
+
+def compare_model_identities(
+    a: str | None,
+    b: str | None,
+    *,
+    rev_a: str | None = None,
+    rev_b: str | None = None,
+) -> Literal["same", "different_revision", "different"]:
+    """Compare two model paths or Hub IDs, treating a Hub repo ID and its cached snapshot as the same repo.
+
+    Returns:
+    - `"same"`: identical local path, identical string with matching revisions, or same Hub repo at matching revision.
+    - `"different_revision"`: same Hub repo (including repo ID vs cached snapshot), but known revisions differ.
+    - `"different"`: different checkpoints/repos.
+    """
+    if not a or not b:
+        return "different"
+    sa, sb = a.strip(), b.strip()
+    hub_a = _extract_hub_identity(sa, rev_a)
+    hub_b = _extract_hub_identity(sb, rev_b)
+
+    if sa == sb:
+        if hub_a is not None and hub_b is not None:
+            ra = hub_a[1] or rev_a or "main"
+            rb = hub_b[1] or rev_b or "main"
+            if ra != rb:
+                return "different_revision"
+        elif (rev_a or None) != (rev_b or None):
+            return "different_revision"
+        return "same"
+
+    pa = Path(os.path.expanduser(sa))
+    pb = Path(os.path.expanduser(sb))
+    if pa.exists() and pb.exists():
+        try:
+            if pa.resolve() == pb.resolve():
+                return "same"
+        except OSError:
+            pass
+
+    if hub_a is not None and hub_b is not None and hub_a[0].lower() == hub_b[0].lower():
+        if hub_a[1] is not None and hub_b[1] is not None and hub_a[1] != hub_b[1]:
+            return "different_revision"
+        return "same"
+
+    return "different"
 
 
 def fingerprint_hub_model(repo_id: str, revision: str | None = None) -> str:
