@@ -538,7 +538,12 @@ def load_prompts_from_jsonl(jsonl_path: Path, named_checks: dict[str, CheckSpec]
         line = line.strip()
         if not line:
             continue
-        row = json.loads(line)
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Invalid JSON in '{jsonl_path}' at line {idx} (column {exc.colno}): {exc.msg}"
+            ) from exc
         if not isinstance(row, dict):
             raise ValueError(f"Line {idx} of {jsonl_path} is not a JSON object.")
         pid = str(row.get("id") or f"p{idx}")
@@ -596,7 +601,12 @@ def load_suite(path: str | Path | None) -> tuple[list[PromptItem], DiffLensConfi
         return load_prompts_from_jsonl(p), None, str(p)
 
     if p.suffix == ".json":
-        raw = json.loads(p.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Invalid JSON in '{p}' at line {exc.lineno} (column {exc.colno}): {exc.msg}"
+            ) from exc
         rows = raw if isinstance(raw, list) else raw.get("prompts", [])
         items = [PromptItem.model_validate(r) for r in rows]
         return items, None, str(p)

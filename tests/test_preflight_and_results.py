@@ -1349,3 +1349,33 @@ def test_vocab_mismatch_handles_transformers5_format_lora_base_and_uninspected_h
         assert rep_uncached.execution_plan.estimate_partial is True
         assert rep_uncached.execution_plan.unknown_vram_sides == ["b"]
         assert "Partial memory estimate" in rep_uncached.execution_plan.note
+
+
+def test_jsonl_parse_errors_report_filename_and_line_number(tmp_path: Path) -> None:
+    """Bad JSONL in results_diff or suite loading names the file and 1-based line number."""
+    from difflens.checks import load_prompts_from_jsonl, load_suite
+
+    bad_first = tmp_path / "broken_first.jsonl"
+    bad_first.write_text("not json at all\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"broken_first\.jsonl.*line 1"):
+        load_results_jsonl(bad_first)
+
+    bad_mid = tmp_path / "eval_b.jsonl"
+    bad_mid.write_text('{"id": "p1", "output": "ok"}\n\n{"id": "p2", bad}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"eval_b\.jsonl.*line 3"):
+        load_results_jsonl(bad_mid)
+
+    good = tmp_path / "eval_a.jsonl"
+    good.write_text('{"id": "p1", "output": "ok"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"eval_b\.jsonl.*line 3"):
+        run_results_diff(good, bad_mid)
+
+    bad_suite = tmp_path / "bad_suite.jsonl"
+    bad_suite.write_text('{"id": "p1", "prompt": "hi"}\n{broken\n', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"bad_suite\.jsonl.*line 2"):
+        load_prompts_from_jsonl(bad_suite)
+
+    bad_json = tmp_path / "bad_suite.json"
+    bad_json.write_text('[\n  {"id": "p1"}\n  bad\n]', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"bad_suite\.json.*line 3"):
+        load_suite(bad_json)

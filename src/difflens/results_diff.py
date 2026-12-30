@@ -112,11 +112,16 @@ def load_results_jsonl(path: Path) -> list[dict[str, Any]]:
     """Load and normalize an eval/rollout JSONL file with flexible key mapping."""
     p = Path(path)
     rows: list[dict[str, Any]] = []
-    for line in p.read_text(encoding="utf-8").split("\n"):
-        line = line.strip()
+    for line_no, raw_line in enumerate(p.read_text(encoding="utf-8").split("\n"), start=1):
+        line = raw_line.strip()
         if not line:
             continue
-        raw = json.loads(line)
+        try:
+            raw = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Invalid JSON in '{p}' at line {line_no} (column {exc.colno}): {exc.msg}"
+            ) from exc
         if not isinstance(raw, dict):
             continue
 
