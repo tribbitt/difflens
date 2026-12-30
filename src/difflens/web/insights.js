@@ -187,10 +187,11 @@ FL.insights = (() => {
    * How each model leans between the two compared tokens, layer by layer.
    *
    * `kind` is "split", "same", "unclear", "not_aligned", "unreliable", "unavailable" or "empty". Draw the chart
-   * by default only if `comparable`. `split` is the first index into `points` from which A leans to its own token
-   * and B to its own, up to the last layer, or -1. `splitLayer` is the number of that layer, or null: this is the
-   * layer to mark. `mover` is the one model that changed there ("a" or "b"), or null. `widest` is the index where
-   * the curves are furthest apart. `reason` is the engine's own text if the layers could not be read.
+   * by default only if `comparable`. `split` is the index into `points` of the engine's split layer
+   * (`inflection_layer`), or -1. `splitLayer` is the number of that layer, or null: this is the layer to mark.
+   * `mover` is the model that moved most at the engine's largest step (`largest_step_layer`), or null. `widest` is
+   * the index where the curves are furthest apart. `reason` is the engine's own text if the layers could not be read.
+   * Only the layer counts must match: the lens compares token logits, which do not depend on the hidden size.
    */
   function leans(internals, run) {
     const { shape, sameChoice, unreliable } = context(internals, run);
@@ -214,36 +215,32 @@ FL.insights = (() => {
     }
     if (!points.length) return view("empty", ["No layers were saved for this token."]);
     if (unreliable) return view("unreliable", UNRELIABLE);
-    if (!shape.aligned) return view("not_aligned", [`${mismatch(shape)}, so their layers do not line up.`]);
+    if (shape.layersDiffer) return view("not_aligned", [`${mismatch(shape)}, so their layers do not line up.`]);
     if (sameChoice) {
       return view("same", gapAt(points[widest]) < SAME_LEAN ? ["No split. The two lines stay close at every layer."]
         : [`No split. The models are furthest apart at layer ${points[widest].layer}.`]);
     }
 
-    // The engine's layer when it gives one, so the screen and the CLI name the same layer. Older runs have none.
-    const engineAt = isNum(internals.inflection_layer) ? points.findIndex((p) => p.layer === internals.inflection_layer) : -1;
-    if (engineAt >= 0) {
-      const at = { split: engineAt, splitLayer: points[engineAt].layer };
-      if (engineAt === 0) return view("split", [`Split at layer ${at.splitLayer}, the first layer.`], at);
-      // What each model did at that layer, in logits of the gap between the two tokens.
-      const [before, here] = [points[engineAt - 1], points[engineAt]];
-      const step = (key) => here[key] - before[key];
-      const move = (name, d) => [`${name} moves ${FL.num(Math.abs(d), 1)} logits toward `, d < 0 ? A : B];
-      const [dA, dB] = [step("gapA"), step("gapB")];
-      return view("split", [`Split at layer ${at.splitLayer}. There, `, ...move("A", dA), ", and ", ...move("B", dB), "."],
-        { ...at, mover: Math.abs(dA) >= Math.abs(dB) ? "a" : "b" });
+    // The split layer is the engine's, the same as in the CLI. Saved runs get it when they load.
+    const last = points[points.length - 1];
+    const toward = (gap) => (gap < 0 ? A : B);
+    const indexOf = (layer) => (isNum(layer) ? points.findIndex((p) => p.layer === layer) : -1);
+    const [splitAt, stepAt] = [indexOf(internals.inflection_layer), indexOf(internals.largest_step_layer)];
+    // What each model did at the layer of the largest step, from the layer before it. It can differ from the split.
+    let step = [];
+    let mover = null;
+    if (stepAt > 0) {
+      const [dA, dB] = [points[stepAt].gapA - points[stepAt - 1].gapA, points[stepAt].gapB - points[stepAt - 1].gapB];
+      const where = stepAt === splitAt ? `At layer ${points[stepAt].layer} itself` : `The largest change is at layer ${points[stepAt].layer}`;
+      step = [` ${where}: A moves ${FL.num(Math.abs(dA), 1)} logits toward `, toward(dA), ` and B ${FL.num(Math.abs(dB), 1)} toward `, toward(dB), "."];
+      mover = Math.abs(dA) >= Math.abs(dB) ? "a" : "b";
     }
-
-    let split = points.length;
-    while (split > 0 && points[split - 1].gapA < 0 && points[split - 1].gapB > 0) split--;
-    if (split === points.length) return view("unclear", ["No clear split."]);
-    const at = { split, splitLayer: points[split].layer };
-    if (split === 0) return view("split", ["A leans to ", A, " and B to ", B, " from the first layer."], at);
-    const before = points[split - 1];
-    const [movedA, movedB] = [before.gapA >= 0, before.gapB <= 0];
-    if (movedA && movedB) return view("split", [`At layer ${at.splitLayer}, A switches to `, A, " and B to ", B, "."], at);
-    const [mover, name, to] = movedA ? ["a", "A", A] : ["b", "B", B];
-    return view("split", [`${name} switches to `, to, ` at layer ${at.splitLayer}.`], { ...at, mover });
+    if (splitAt >= 0) {
+      return view("split", [`Split at layer ${points[splitAt].layer}: from there on, A favors `, toward(last.gapA), " and B favors ", toward(last.gapB), ".", ...step],
+        { split: splitAt, splitLayer: points[splitAt].layer, mover });
+    }
+    if (last.gapA * last.gapB >= 0) return view("unclear", ["No split. At the last layer both favor ", toward(last.gapA), "."]);
+    return view("unclear", ["No clear split. At the last layer the gap between the models is too small to count."]);
   }
 
   /**
@@ -269,7 +266,8 @@ FL.insights = (() => {
     });
 
     // Before the check on `available`: runs from an older engine have a false error for models of different depth.
-    if (!shape.aligned) return view("not_aligned", [`${mismatch(shape)}, so their layers do not line up.`]);
+    // The parts push token logits, so only the layer counts must match, as for the lens.
+    if (shape.layersDiffer) return view("not_aligned", [`${mismatch(shape)}, so their layers do not line up.`]);
     if (!available) return view("unavailable", ["The parts of each layer cannot be read for this token."], { reason: internals.dla_unavailable_reason || internals.lens_unavailable_reason || null });
     if (!layers.length) return view("empty", ["No layer parts were saved for this token."]);
     if (unreliable) return view("unreliable", UNRELIABLE);

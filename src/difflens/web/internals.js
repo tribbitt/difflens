@@ -211,8 +211,11 @@ FL.XrayPanel = class XrayPanel {
 
   lensSection(view, scope) {
     const { charts } = FL;
+    // The rule for a split is in its own card, at the end of the sentence that names it.
+    const line = view.comparable && charts.headline(view.headline);
+    if (line && view.kind === "split") line.append(" ", FL.helpButton("split"));
     return this.section("Layer by layer", { technical: "Logit lens", help: "layers" },
-      view.comparable && charts.headline(view.headline), this.chartOrReason("lens", view, view.points.length, () => this.lensChart(view, scope)));
+      line, this.chartOrReason("lens", view, view.points.length, () => this.lensChart(view, scope)));
   }
 
   /** Delta logit lens: the gap between the two lines of the layer chart, in logits. In Details. */
