@@ -118,6 +118,9 @@ FL.RunView = class RunView {
   /** The models put different tokens first. Leaves out reasoning if the user does. */
   isDisagreement(t) { return t.is_rank1_flip && FL.insights.tokenKl(t) !== null && !(this.state.skipThink && t.segment === "think"); }
 
+  /** When the chat formats differ, what the token scores read, in one sentence. Null otherwise. */
+  get formatNote() { return this.prompt && FL.explain.lockstepFormatNote(this.prompt, this.run); }
+
   get isRunning() { return this.run?.status === "running" || this.run?.status === "queued"; }
   get isLiveHost() { return this.host.mode !== "report" && Boolean(this.host.api); }
   /** Layers and re-branch need a server and two checkpoints. */
@@ -149,11 +152,13 @@ FL.RunView = class RunView {
     const point = ({ text, promptId }) => (promptId
       ? h("button", { type: "button", class: "takeaway", title: text, onclick: () => this.selectPrompt(promptId) }, h("span", null, text), icon("chevron"))
       : h("span", { class: "takeaway" }, text));
-    const remedies = this.remedies();
+    const remedies = run.status === "failed" && this.failure();
     const hasSummary = story.takeaways.length > 0 || Boolean(remedies);
     // A run that failed or that gave invalid numbers starts open, because its headline is not enough to act on.
     const panel = this.state.panel === undefined ? (run.status === "failed" || story.level === "unreliable" ? "summary" : null) : this.state.panel;
-    const warnings = (run.preflight?.findings || []).filter((f) => f.severity !== "info").length;
+    // Only notes that stop a run or can change answers. Notes about loading or training are in the panel, without a count.
+    const { counts: notes } = FL.explain.summarizePreflight(run.preflight);
+    const warnings = run.preflight ? notes.blocks + notes.comparison : 0;
     const tab = (key, text, count) => h("button", { type: "button", class: "story-tab", "data-panel": key, "aria-expanded": String(panel === key), onclick: () => this.setPanel(panel === key ? null : key) },
       text, count > 0 && h("span", { class: "badge is-warn" }, count), icon("chevron", "caret"));
     const broke = run.prompts.filter((p) => p.check_delta === "pass->fail").length;
@@ -165,10 +170,10 @@ FL.RunView = class RunView {
     FL.fill(this.els.story,
       h("div", { class: "story-strip" },
         h("span", { class: `story-mark is-${story.tone}` }, icon(marks[story.tone])),
-        h("div", { class: "story-head" }, h("h1", { class: "story-title" }, story.headline),
-          FL.charts.guideNote("story")),
+        h("div", { class: "story-head" }, h("h1", { class: "story-title" }, story.headline)),
         run.prompts.length > 0 && this.stats(story),
         h("div", { class: "story-tabs" },
+          run.status === "queued" && this.isLiveHost && h("button", { type: "button", class: "btn", onclick: (ev) => { ev.currentTarget.disabled = true; this.cancelRun(); } }, "Cancel run"),
           canRerun && h("button", { type: "button", class: "story-tab", title: `Run ${plural(broke, "prompt")} again with the same settings`, onclick: () => this.host.onRerunRegressions(run.run_id) }, "Re-run regressions"),
           warnings > 0 && tab("setup", "Setup", warnings), tab("summary", hasSummary ? "Summary" : "Run details"))),
       panel === "setup" && h("div", { class: "story-panel" }, this.setupNotes()),
@@ -185,11 +190,37 @@ FL.RunView = class RunView {
     this.renderStory();
   }
 
-  remedies() {
-    const { h } = FL;
-    const list = this.run.error?.remedies || [];
-    return list.length > 0 && h("ul", { class: "remedies" }, list.map((r) => h("li", null, h("code", null, r.flag), ` ${r.note} `,
-      h("span", { class: "muted" }, r.preserves_measurement ? "Keeps the measurement the same." : "Changes the measurement."))));
+  /**
+   * What a failed run can do next, as buttons that open the setup with the fix set. The engine's own text and its
+   * command line flags are in the run details. A report has no setup, so it lists the fixes as text.
+   */
+  failure() {
+    const { h, explain } = FL;
+    const { run } = this;
+    const remedies = run.error?.remedies || [];
+    const canEdit = this.isLiveHost && run.mode === "gpu_diff" && this.host.onEditRun;
+    if (!canEdit) {
+      return remedies.length > 0 && h("ul", { class: "remedies" }, remedies.map((r) => h("li", null, h("code", null, r.flag), ` ${r.note}`)));
+    }
+    const isSequential = (run.metadata?.strategy || run.preflight?.execution_plan?.strategy) === "sequential";
+    const actions = [...new Map(remedies.map(explain.remedyAction).filter((a) => a && !(isSequential && Object.keys(a.settings).join() === "sequential"))
+      .map((a) => [a.text, a])).values()];
+    const canUnload = remedies.some((r) => r.flag === "POST /api/worker/unload");
+    return h("div", { class: "fixes" },
+      actions.map((a, i) => h("button", { type: "button", class: `btn ${i ? "" : "btn-primary"}`, onclick: () => this.host.onEditRun(run.run_id, "same", a.settings) }, a.text)),
+      canUnload && h("button", { type: "button", class: "btn", title: "Free the GPU memory that DiffLens holds", onclick: (ev) => this.unload(ev.currentTarget) }, "Unload models"),
+      h("button", { type: "button", class: `btn ${actions.length ? "" : "btn-primary"}`, onclick: () => this.host.onEditRun(run.run_id, "same") }, "Change models"));
+  }
+
+  async unload(button) {
+    button.disabled = true;
+    try {
+      const { unloaded } = await this.host.api("/api/worker/unload", { method: "POST" });
+      this.notify(unloaded ? "The models are unloaded" : "No models are loaded", unloaded ? "good" : undefined);
+    } catch (err) {
+      this.notify(err.message, "bad");
+    }
+    button.disabled = false;
   }
 
   /** The run in a few counts, such as "2 regressed, 3 changed, Strong difference". A click on a count filters the prompts. */
@@ -215,6 +246,8 @@ FL.RunView = class RunView {
       counts.fixed > 0 && stat(counts.fixed, "fixed", "Failed in A, passed in B", "is-good", "fixed"),
       counts.both_failed > 0 && stat(counts.both_failed, "both failed", "Failed in A and in B", "", "both_failed"),
       counts.changed > 0 && stat(counts.changed, "changed", "The answers differ", "", "changed"),
+      // Eval files: rows whose ID is in one file only. They have no result, so they are not in the list.
+      ["a", "b"].map((key) => this.run.coverage?.[`unmatched_${key}`] > 0 && stat(this.run.coverage[`unmatched_${key}`], `only in ${key.toUpperCase()}`, `Rows that only file ${key.toUpperCase()} has, so they could not be compared`, "is-warn")),
       median !== null && stat(...[[null, "No difference"], ["Tiny", "difference"], ["Noticeable", "difference"], ["Strong", "difference"]][level.step],
         `Typical prompt: ${level.label.toLowerCase()}, median ${level.klText}`, level.step ? "" : "is-zero"));
   }
@@ -243,6 +276,8 @@ FL.RunView = class RunView {
         : `greedy, at most ${sampling.max_new_tokens} tokens`],
       isGpu && ["Thresholds", `confident flip: margin of ${num(thresholds.confident_flip_margin)} in A. Noise floor: KL ${kl(run.noise_floor_kl)}`],
       run.verdict && ["Engine verdict", FL.arrows(run.verdict)],
+      run.error && ["Error", `${run.error.error_code}: ${run.error.message}`],
+      run.error?.remedies?.length > 0 && ["Fixes for the CLI", run.error.remedies.map((r) => `${r.flag}: ${r.note}`).join("\n")],
       run.coverage?.untested_note && ["Not covered", run.coverage.untested_note],
       ["Run", `${run.run_id}, ${new Date(run.created_at).toLocaleString()}`],
     ].filter(Boolean);
@@ -256,7 +291,8 @@ FL.RunView = class RunView {
   renderProgress() {
     const { h, duration, num } = FL;
     const box = this.els.progress;
-    box.hidden = !this.isRunning;
+    // A queued run is one line: the story says that it waits, and has the Cancel button.
+    box.hidden = !this.isRunning || this.run.status === "queued";
     if (box.hidden) { FL.fill(box); this.progressEls = null; return; }
     if (!this.progressEls) {
       const els = this.progressEls = {
@@ -275,7 +311,8 @@ FL.RunView = class RunView {
     const stage = stages[p.stage] || "Working";
     // The headline above already says how many prompts are done, or that the run waits.
     els.stage.textContent = stage === this.headline ? "" : stage;
-    els.message.textContent = p.message || "";
+    const message = FL.explain.progressMessage(p.message);
+    els.message.textContent = message === stage ? "" : message;
     els.eta.textContent = p.eta_sec > 0 ? `about ${duration(p.eta_sec)} left` : "";
     els.memory.textContent = FL.isNum(p.vram_used_gb) ? `${num(p.vram_used_gb, 1)}${p.vram_total_gb ? ` of ${num(p.vram_total_gb, 1)}` : ""} GB` : "";
     els.meter.classList.toggle("is-waiting", !isKnown);
@@ -297,6 +334,7 @@ FL.RunView = class RunView {
     } catch (err) {
       this.notify(err.message, "bad");
       if (this.progressEls?.cancel) this.progressEls.cancel.disabled = false;
+      if (this.run?.status === "queued") this.renderStory();
     }
   }
 
@@ -346,15 +384,13 @@ FL.RunView = class RunView {
       const els = this.listEls = {
         filter: controls.select({ label: "Show", options: filters, value: filter, onChange: (value) => this.setView({ filter: value }) }),
         sort: controls.select({ label: "Sort by", options: [["impact", "Impact"], ["difference", "Difference"], ["id", "Prompt ID"]], value: sort, onChange: (value) => this.setView({ sort: value }) }),
-        note: FL.charts.guideNote("prompts"),
         list: h("div", { class: "prompt-list" }),
       };
       els.head = h("div", { class: "prompts-head" }, els.filter, els.sort);
-      FL.fill(this.els.prompts, els.head, els.note, els.list);
+      FL.fill(this.els.prompts, els.head, els.list);
     }
-    const { head, note, list } = this.listEls;
+    const { head, list } = this.listEls;
     head.hidden = prompts.length < 2;
-    note.hidden = prompts.length < 2 || sort !== "impact";
     this.listEls.filter.setOptions(filters, filter);
     this.listEls.sort.value = sort;
     const rows = this.visiblePrompts();
@@ -549,7 +585,7 @@ FL.RunView = class RunView {
       h("div", { class: "answer-head" }, FL.charts.side("a"), FL.charts.side("b"), h("b", null, "Both models wrote this")),
       h("div", { class: "answer-body" }, b ? this.answerText("b", b, p.segments_b, null) : h("span", { class: "muted" }, "Empty answers")));
     return h("section", { class: `block answers-block ${this.tokens.length ? "" : "is-tall"}` },
-      this.sectionHead("Answers", "answers", shared && this.endTag({ kind: ends.a.kind, title: ends.a.title === ends.b.title ? ends.a.title : `A: ${ends.a.title}. B: ${ends.b.title}.` }, shared), toggle), FL.charts.guideNote("answers"),
+      this.sectionHead("Answers", "answers", shared && this.endTag({ kind: ends.a.kind, title: ends.a.title === ends.b.title ? ends.a.title : `A: ${ends.a.title}. B: ${ends.b.title}.` }, shared), toggle),
       h("div", { class: `answers ${isOne ? "is-one" : ""}` }, isOne ? both : [card("a", a), card("b", b)]));
   }
 
@@ -629,8 +665,7 @@ FL.RunView = class RunView {
     return h("section", { class: "block" },
       h("table", { class: "checks" },
         h("thead", null, h("tr", null, h("th", null, h("span", { class: "check" }, "Checks")), head("a"), head("b"))),
-        h("tbody", null, rows.map((row) => h("tr", { title: [row.name, row.detail].filter(Boolean).join(": ") }, h("td", null, row.asks), cell(row.a), cell(row.b))))),
-      charts.guideNote("checks"));
+        h("tbody", null, rows.map((row) => h("tr", { title: [row.name, row.detail].filter(Boolean).join(": ") }, h("td", null, row.asks), cell(row.a), cell(row.b))))));
   }
 
   // ---- tokens
@@ -649,7 +684,7 @@ FL.RunView = class RunView {
 
     this.trace = isFlat ? null : charts.klTrace(p, {
       selectedPos: this.state.pos, skipThink, levelOf: (t) => this.levelOf(t),
-      onHover: (t, rect) => { this.hoverToken(t.pos); FL.showTip(this.tokenCard(t), rect); },
+      onHover: (t, rect) => { this.hoverToken(t.pos); RunView.showCard(this.tokenCard(t), rect); },
       onLeave: () => { this.hoverToken(null); FL.hideTip(); },
       onPick: (t) => { FL.hideTip(); this.openToken(this.refOf(t)); },
     });
@@ -677,12 +712,11 @@ FL.RunView = class RunView {
           h("button", { type: "button", class: "btn btn-icon", title: "Previous disagreement (p)", "aria-label": "Previous disagreement", onclick: () => this.stepDisagreement(-1) }, icon("chevron", "is-left")),
           this.stepLabel = h("span", { "aria-live": "polite", title: "Tokens where the models put different tokens first" }),
           h("button", { type: "button", class: "btn btn-icon", title: "Next disagreement (n)", "aria-label": "Next disagreement", onclick: () => this.stepDisagreement(1) }, icon("chevron")))),
-      h("p", { class: "guide-note" }, explain.lockstepContext(p, this.run)),
+      this.formatNote && h("p", { class: "format-note" }, icon("info"), h("span", null, this.formatNote)),
       reasoning && charts.headline(reasoning),
       (this.trace || legend.childElementCount > 0) && h("div", { class: "trace" }, h("div", { class: "trace-head" }, this.trace && h("span", { class: "trace-title", title: scale }, "Difference by token"), legend), this.trace),
       this.momentsBox,
-      this.stream,
-      charts.guideNote("tokens"));
+      this.stream);
     this.renderMoments();
     this.showStep();
     return node;
@@ -718,14 +752,18 @@ FL.RunView = class RunView {
     /** What a click does. An icon marks the tokens whose layers are saved. */
     const action = (entry) => (entry.isReady ? "Layer details saved — click to inspect" : this.canCompute ? "Load layers" : "Show the odds");
     FL.fill(this.momentsBox,
-      h("h4", null, "Biggest differences"), FL.charts.guideNote("moments"), h("span", { class: "hint xray-hint" }, "Click any token to X-ray it"),
-      h("div", { class: "moment-list" }, list.map((entry, i) => {
-        const { token: t, change } = entry;
+      h("h4", null, "Biggest differences"), h("span", { class: "hint xray-hint" }, "Click any token to X-ray it"),
+      h("div", { class: "moment-list" }, list.map((entry) => {
+        const { token: t, change, isFirst } = entry;
+        // The first disagreement leads, marked as such. The others are in order of KL.
+        const rank = isFirst ? "First" : `#${list.filter((e) => !e.isFirst).indexOf(entry) + 1}`;
+        const what = isFirst ? "First disagreement" : entry.level.label;
         const pair = change === "flip" ? [FL.tokenChip(t.top1_text_a), h("span", { class: "muted" }, "→"), FL.tokenChip(t.top1_text_b)] : [FL.tokenChip(t.top1_text_a), h("span", { class: "tag" }, `${explain.percent(t.top1_prob_a)} → ${explain.percent(t.top1_prob_b)}`)];
         return h("button", {
-          type: "button", class: "moment", "aria-label": `Token ${t.pos + 1}. ${insights.plainText(entry.headline)} ${entry.level.label}. ${action(entry)}.`, title: `Token ${t.pos + 1}: ${entry.level.label.toLowerCase()}. ${action(entry)}.`, "data-pos": t.pos,
+          type: "button", class: `moment ${isFirst ? "is-first" : ""}`, "aria-label": `Token ${t.pos + 1}. ${what}. ${insights.plainText(entry.headline)} ${entry.level.klText}. ${action(entry)}.`,
+          title: `Token ${t.pos + 1}: ${what.toLowerCase()}, ${entry.level.klText}. ${action(entry)}.`, "data-pos": t.pos,
           "aria-current": String(this.isXrayOpen && t.pos === this.state.pos), onclick: () => this.openToken(entry.ref),
-        }, h("span", { class: "moment-rank" }, `#${i + 1}`), h("span", { class: "moment-pair" }, pair), entry.isReady && h("span", { class: "moment-saved", role: "img", title: action(entry), "aria-label": action(entry) }, icon("layers")));
+        }, h("span", { class: "moment-rank" }, rank), h("span", { class: "moment-pair" }, pair), entry.isReady && h("span", { class: "moment-saved", role: "img", title: action(entry), "aria-label": action(entry) }, icon("layers")));
       })));
   }
 
@@ -752,9 +790,10 @@ FL.RunView = class RunView {
     const shown = t.token_text ? t.token_text.replace(/\n/g, "↵\n") : "∅";
     const cut = shown.includes("\n") ? shown.indexOf("\n") : shown.length; // a <ruby> cannot hold a line break
     const isMuted = this.state.skipThink && t.segment === "think";
+    const hasAlt = change === "flip" && !isMuted;
     const el = h("span", {
-      class: ["tok", !isMuted && level.tintClass, t.pos === this.state.pos && "is-cursor"].filter(Boolean).join(" "), "data-pos": t.pos,
-    }, change === "flip" && !isMuted ? h("ruby", null, shown.slice(0, cut), h("rt", null, RunView.clip(tokenText(this.side === "a" ? t.top1_text_b : t.top1_text_a)))) : shown.slice(0, cut), shown.slice(cut));
+      class: ["tok", !isMuted && level.tintClass, hasAlt && "has-alt", t.pos === this.state.pos && "is-cursor"].filter(Boolean).join(" "), "data-pos": t.pos,
+    }, hasAlt ? h("span", { class: "alt" }, h("ruby", null, shown.slice(0, cut), h("rt", null, RunView.clip(tokenText(this.side === "a" ? t.top1_text_b : t.top1_text_a))))) : shown.slice(0, cut), shown.slice(cut));
     this.tokenEls.set(t.pos, el);
     return el;
   }
@@ -773,7 +812,7 @@ FL.RunView = class RunView {
       if (pos === hoveredPos) return;
       hoveredPos = pos;
       this.hoverToken(pos);
-      FL.showTip(this.tokenCard(t), el.getClientRects()[0] || el.getBoundingClientRect());
+      RunView.showCard(this.tokenCard(t), el.getClientRects()[0] || el.getBoundingClientRect());
     });
     stream.addEventListener("pointerleave", () => { hoveredPos = null; this.hoverToken(null); FL.hideTip(); });
     stream.addEventListener("click", (ev) => {
@@ -836,7 +875,15 @@ FL.RunView = class RunView {
       isPin ? [
         field("Suite file", h("input", { class: "input", name: "suite_path", value: "difflens.yaml", spellcheck: "false" }), "is-wide"),
         choice("What to expect", "tag", p.tag, [["guard", "Must keep working"], ["target", "Should improve"], ["neutral", "No expectation"]]),
-        field("Add a check (optional)", h("input", { class: "input", name: "check", placeholder: "json, no_loop, contains:text", spellcheck: "false" }), "is-wide"),
+        field("Add a check (optional)", h("input", {
+          class: "input", name: "check", placeholder: "json, no_loop, contains:…, not_contains:… or regex:…", spellcheck: "false",
+          oninput: (ev) => {
+            const read = FL.explain.checkShorthand(ev.target.value);
+            ev.target.closest("form").querySelector(".check-preview").textContent = !read ? ""
+              : read.isGuess ? `Saves as: ${read.asks}. Start with contains:, not_contains: or regex: to say what you mean.` : `Saves as: ${read.asks}`;
+          },
+        }), "is-wide"),
+        h("p", { class: "hint check-preview", "aria-live": "polite" }),
       ] : [
         choice("What this change is", "label", "expected_change", [["expected_change", "Expected change"], ["regression", "Regression"], ["noise", "Noise"], ["investigate", "Needs a look"], ["other", "Other"]]),
         field("Note", h("input", { class: "input", name: "note", placeholder: "Why this changed", autocomplete: "off" }), "is-wide"),
@@ -872,7 +919,7 @@ FL.RunView = class RunView {
     this.showStep();
     this.markMoment();
     if (reveal) this.reveal(el, this.els.detail);
-    if (card) FL.showTip(this.tokenCard(t), el.getClientRects()[0]);
+    if (card) RunView.showCard(this.tokenCard(t), el.getClientRects()[0]);
     if (this.isXrayOpen) this.xray.follow();
   }
 
@@ -960,12 +1007,18 @@ FL.RunView = class RunView {
   autoOpenXray() {
     const ranked = this.tokens.length ? FL.explain.rankedTokens(this.prompt, this.run) : [];
     const ready = ranked.find((entry) => entry.isReady);
-    const entry = ready || ranked[0];
+    const entry = this.firstToken(ranked);
     // Only where the panel fits next to the prompt list, so opening it by itself never hides or covers anything.
     const canOpen = RunView.canAutoOpen && ready && this.root.clientWidth >= RunView.PANES.three;
     if (!entry || !(this.isXrayOpen || canOpen)) { this.setXrayOpen(false); return; }
     this.setXrayOpen(true);
     this.setToken(entry.token.pos);
+  }
+
+  /** The token to show first: where the models first disagree, else the one with saved layers, else the most different. */
+  firstToken(ranked = this.tokens.length ? FL.explain.rankedTokens(this.prompt, this.run) : []) {
+    if (!ranked.length) return null;
+    return FL.insights.firstDisagreement(this.prompt, this.run, this.state) || ranked.find((entry) => entry.isReady) || ranked[0];
   }
 
   /** Close the panel for the user. It does not open by itself again, also not for other runs. Returns false if it was closed. */
@@ -983,8 +1036,7 @@ FL.RunView = class RunView {
 
   toggleXray() {
     if (this.closeXray()) return;
-    const ranked = this.tokens.length ? FL.explain.rankedTokens(this.prompt, this.run) : [];
-    const t = this.token || (ranked.find((entry) => entry.isReady) || ranked[0])?.token;
+    const t = this.token || this.firstToken()?.token;
     if (t) this.openToken(this.refOf(t));
     else this.notify("No token scores to X-ray");
   }
@@ -1001,11 +1053,6 @@ FL.RunView = class RunView {
     if (this.host.onExport && prompts.length) add("Export", () => this.host.onExport(), "HTML file");
     if (this.isLiveHost && this.isRunning) add("Cancel the run", () => this.cancelRun());
     if (this.tokens.length) add(this.isXrayOpen ? "Close X-ray" : "Open X-ray", () => this.toggleXray(), "", "i");
-    if (prompts.length > 1) {
-      add("Show all prompts", () => this.setView({ filter: "all" }));
-      if (prompts.some((p) => p.check_delta === "pass->fail")) add("Show regressed prompts", () => { if (this.state.filter !== "broke") this.toggleFilter("broke"); }, "Regressions Only");
-      add("Show changed prompts", () => { if (this.state.filter !== "changed") this.toggleFilter("changed"); });
-    }
     if (this.isLiveHost && !this.isRunning && this.host.onRerunRegressions && prompts.some((p) => p.check_delta === "pass->fail")) add("Re-run regressions", () => this.host.onRerunRegressions(runId));
     if (this.isLiveHost && !this.isRunning && this.host.onEditRun && this.run.mode === "gpu_diff") add("Change models or run again", () => this.host.onEditRun(runId));
     for (const p of prompts) list.push({ group: "Prompts", text: explain.promptTitle(p), run: () => this.selectPrompt(p.prompt_id), note: `${p.prompt_id}, ${explain.promptStatus(p).label}`, key: "" });
@@ -1022,6 +1069,16 @@ FL.RunView = class RunView {
   static clip(text, max = 10) {
     const chars = Array.from(text);
     return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : text;
+  }
+
+  /**
+   * The hover card of a token, under `rect` when it fits there, so it does not cover the chart and the list
+   * above the text. Above it when there is no room below.
+   */
+  static showCard(content, rect) {
+    FL.showTip(content, { left: rect.left, top: -Infinity, bottom: rect.bottom });
+    const card = document.querySelector(".tip.is-open")?.getBoundingClientRect();
+    if (card && card.top < rect.bottom) FL.showTip(content, rect);
   }
 
   /** A short fade for content that changed in place. It starts visible, so it never hides what the user asked for. */

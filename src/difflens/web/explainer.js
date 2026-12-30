@@ -182,8 +182,24 @@ FL.explain = (() => {
       }
       case "max_length": return make(`Stays within ${value || 500} characters`, `wrote ${length ?? "too many"} characters, over the limit of ${value || 500}`, `both models wrote more than ${value || 500} characters`);
       case "min_length": return make(`Has at least ${value || 1} characters`, `wrote only ${length ?? "a few"} characters, under the minimum of ${value || 1}`, `both models wrote fewer than ${value || 1} characters`);
-      default: return make(`Passes the check "${name}"`, `failed the check "${name}"`, `both models failed the check "${name}"`);
+      default:
+        // Eval files carry their own pass or fail, which DiffLens reads as this one check.
+        if (name === "jsonl_passed") return make("Marked as passed in the file", "is marked as failed in the file", "both are marked as failed in their files");
+        return make(`Passes the check "${name}"`, `failed the check "${name}"`, `both models failed the check "${name}"`);
     }
+  }
+
+  /**
+   * The check that the pin form saves for the text a person typed, as `{ asks, isGuess }`, or null for none.
+   * The same rules as `_build_check_from_shorthand` in api.py: text without a known form becomes "contains".
+   */
+  function checkShorthand(text) {
+    const c = String(text ?? "").trim();
+    if (!c) return null;
+    const [, kind, value] = c.match(/^(contains|not_contains|regex):([\s\S]*)$/) || [];
+    const spec = c === "json" ? { type: "json" } : c === "no_loop" ? { type: "stop_reason" }
+      : kind ? { type: kind, value, pattern: value } : { type: "contains", value: c };
+    return { asks: explainCheck(spec, null).asks, isGuess: !kind && c !== "json" && c !== "no_loop" };
   }
 
   /** Every check of a prompt with its result for both models. `a` and `b` are null where a check did not run. */
@@ -305,14 +321,15 @@ FL.explain = (() => {
     return { same, total, lost, text: `${same} of ${total}${lost ? ` · ${lost} not measured` : ""}` };
   }
 
-  /** What both models read while they were scored. Needed when the chat formats differ. */
-  function lockstepContext(p, run) {
-    if (p.lockstep_source === "none" || !p.lockstep_tokens?.length) return null;
+  /**
+   * What both models read while their tokens were scored, when the chat formats differ, or null. Both read the
+   * writer's format then, so the other model's odds are for a format that it did not answer in.
+   */
+  function lockstepFormatNote(p, run) {
+    if (p.lockstep_source === "none" || !p.lockstep_tokens?.length || p.rendered_prompt_match !== false) return null;
     const n = names(run);
     const [writer, reader] = p.lockstep_source === "a" ? [n.a, n.b] : [n.b, n.a];
-    const base = `${writer} wrote this text. DiffLens then asked both models, at each token, what they expected next.`;
-    if (p.rendered_prompt_match !== false) return base;
-    return `${base} Here both read the prompt in ${writer}'s format, so the token that ${reader} expected can differ from what it wrote on its own.`;
+    return `Both models read ${writer}'s chat format here. ${reader} wrote its own answer in its own format.`;
   }
 
   /** How the chat format differs between the models, or null if both read the same text. */
@@ -496,6 +513,72 @@ FL.explain = (() => {
 
   // ---------------------------------------------------------------- runs
 
+  const FAILURES = {
+    OUT_OF_MEMORY: "Out of GPU memory",
+    VRAM_INSUFFICIENT: "Not enough GPU memory",
+    GPU_LEASE_CONFLICT: "Another run is using the GPU",
+    PREFLIGHT_FAILED: "The setup check found a problem",
+    PREFLIGHT_ERROR: "The setup check could not run",
+    CROSS_HOST_REFUSED: "The models are on different machines",
+    SSH_UNREACHABLE: "DiffLens could not reach the remote machine",
+    REMOTE_SSH_FAILED: "DiffLens could not reach the remote machine",
+    WORKER_START_FAILED: "The background worker did not start",
+    WORKER_EXITED_UNEXPECTEDLY: "The background worker stopped",
+    CHECKPOINT_CHANGED: "A model changed on disk during the run",
+    RESULTS_FILE_NOT_FOUND: "An eval file was not found",
+    RESULTS_DIFF_ERROR: "The eval files could not be compared",
+  };
+  const LOAD_ERROR = /from_pretrained|not a valid model|does not appear to have|unrecognized model|config\.json|safetensors|state_dict|trust_remote_code|no such file|can't load|could not load|error loading/i;
+
+  /**
+   * Why a run failed, in a few words for a headline. The engine's own text goes under it. A model is only named
+   * when the error is about loading and names that model's path.
+   */
+  function failureReason(run) {
+    const { error_code: code, message = "" } = run.error || {};
+    if (FAILURES[code]) return FAILURES[code];
+    if (LOAD_ERROR.test(message)) {
+      const named = ["a", "b"].filter((key) => [run[`model_${key}`]?.raw, run[`model_${key}`]?.path].some((x) => x && message.includes(x)));
+      return named.length === 1 ? `Model ${named[0].toUpperCase()} could not be loaded` : "A model could not be loaded";
+    }
+    return "The run stopped with an error";
+  }
+
+  /**
+   * What a remedy from the engine changes in the setup, as `{ text, settings }` for a button, or null when it is
+   * not a setting. `settings` has the keys of the launcher's request.
+   */
+  function remedyAction(remedy) {
+    const flag = String(remedy?.flag || "");
+    const gpu = flag.match(/--gpu (\d+)/)?.[1];
+    const dtype = flag.match(/--dtype (\w+)/)?.[1];
+    const sequential = /--sequential/.test(flag);
+    if (gpu !== undefined) return { text: `Use GPU ${gpu}${sequential ? ", one model at a time" : ""}`, settings: { gpu_index: Number(gpu), ...(sequential && { sequential: true }) } };
+    if (dtype) return { text: `Load in ${dtype}`, settings: { dtype } };
+    if (sequential) return { text: "Load one model at a time", settings: { sequential: true } };
+    return null;
+  }
+
+  /** A progress message from the engine in plain words. Unknown text comes back as it is, and steps the stage says already come back empty. */
+  function progressMessage(text) {
+    const raw = String(text ?? "").trim();
+    const rules = [
+      [/^(Completed|Could not run) prompt (?:\d+\/\d+ )?\(?([^()]+?)\)?$/, (m) => `${m[1] === "Completed" ? "Finished" : "Could not run"} ${m[2]}`],
+      [/^Precomputing X-ray internals for top (\d+) diverged token\(s\)/, (m) => `Saving layers for ${plural(Number(m[1]), "token")}`],
+      [/^Capturing X-ray internals \(Model ([AB])\) for (\d+) token\(s\)/, (m) => `Saving Model ${m[1]}'s layers for ${plural(Number(m[2]), "token")}`],
+      [/^Sequential pass 1\/3/, () => "Model A writes its answers, step 1 of 3"],
+      [/^Sequential pass 2\/3/, () => "Model B writes and both score it, step 2 of 3"],
+      [/^Sequential pass 3\/3/, () => "Model A scores Model B's text, step 3 of 3"],
+      [/^Launching remote worker on '([^']+)'/, (m) => `Starting on ${m[1]}`],
+      [/^(Loading models|Running preflight checks|Queued detached diff job|Diff completed)/, () => ""],
+    ];
+    for (const [rule, say] of rules) {
+      const m = raw.match(rule);
+      if (m) return say(m);
+    }
+    return raw;
+  }
+
   /** Headline of a run that did not complete, for the run view and the run list. */
   function unfinishedHeadline(status, done, planned, broke) {
     const total = Math.max(planned || 0, done);
@@ -523,9 +606,9 @@ FL.explain = (() => {
 
     if (run.status !== "completed" || !total) {
       // The run view shows the counts next to the headline, so it leaves them out here.
-      const headline = unfinishedHeadline(run.status, total, run.coverage?.total_prompts || run.progress?.total_prompts, 0);
+      const headline = unfinishedHeadline(run.status, total, run.progress?.total_prompts || run.coverage?.total_prompts, 0);
       const failed = run.status === "failed";
-      return done("unfinished", failed ? "bad" : "neutral", (failed && run.error?.message) || headline, []);
+      return done("unfinished", failed ? "bad" : "neutral", failed ? failureReason(run) : headline, []);
     }
 
     // An invalid prompt can also have a regression, so count those from the checks and not from the status.
@@ -581,16 +664,20 @@ FL.explain = (() => {
     const setup = setupDifferences(run);
     if (setup.length) list.push(takeaway("setup", `The models also differ in ${joined(setup)}. That alone can change answers.`));
     if (level === "identical" && run.model_b?.is_lora && run.preflight?.model_b?.lora_b_max_abs > 0) {
-      list.push(takeaway("adapter", "The adapter is not empty, but its effect on these prompts is too small to measure."));
+      const flips = prompts.some((p) => (p.lockstep_tokens || []).some((t) => t.is_rank1_flip));
+      list.push(takeaway("adapter", flips ? "The adapter is not empty. On these prompts its effect stays below the noise floor."
+        : "The adapter is not empty, but on these prompts it is too small to change any top choice."));
     }
-    const cut = count(prompts, (p) => ending(p, "a").kind === "cut" && ending(p, "b").kind === "cut");
+    // From the stop reasons, so an answer that loops until the limit counts too.
+    const cut = count(prompts, (p) => p.stop_reason_a === "max_tokens" && p.stop_reason_b === "max_tokens");
     if (cut) {
       const limit = run.mode === "results_diff" || !run.sampling?.max_new_tokens ? "their token limit" : `the ${run.sampling.max_new_tokens}-token limit`;
       list.push(takeaway("cut", `Both hit ${limit} on ${share(cut, total)}. Later differences are not shown.`));
     }
-    if (total < FEW_PROMPTS) list.push(takeaway("coverage", `Based on ${plural(total, "prompt")}. Run more before you decide.`));
-    if (list.length < 2) list.push(takeaway("coverage", "Long conversations were not tested."));
-    return done(level, tone, headline, list.slice(0, MAX_TAKEAWAYS));
+    // A small run always says so, so it never gets cut by the limit.
+    const few = total < FEW_PROMPTS && takeaway("coverage", `Based on ${plural(total, "prompt")}. Run more before you decide.`);
+    if (list.length + (few ? 1 : 0) < 2) list.push(takeaway("coverage", "Long conversations were not tested."));
+    return done(level, tone, headline, few ? [...list.slice(0, MAX_TAKEAWAYS - 1), few] : list.slice(0, MAX_TAKEAWAYS));
   }
 
   /**
@@ -614,7 +701,7 @@ FL.explain = (() => {
     const invalid = c?.unreliable || row.non_finite_prompts || 0;
 
     if (row.status !== "completed" || !total) {
-      return done("unfinished", row.status === "failed" ? "bad" : "neutral", unfinishedHeadline(row.status, finishedSoFar, row.total_prompts || row.progress?.total_prompts, broke));
+      return done("unfinished", row.status === "failed" ? "bad" : "neutral", unfinishedHeadline(row.status, finishedSoFar, row.progress?.total_prompts || row.total_prompts, broke));
     }
     const counts = [[invalid, "invalid"], [broke, "regressed"], [c?.fixed, "fixed"], [c?.both_failed, "both failed"], [c?.changed, "changed"]]
       .filter(([k]) => k > 0).slice(0, 2).map(([k, text]) => `${k} ${text}`).join(" · ");
@@ -674,10 +761,10 @@ FL.explain = (() => {
   return {
     GLOSSARY, GUIDE_NOTES,
     names, promptTitle, percent, tokenName, plainText, adoptMemos,
-    overlap, repeatedPhrase, ending, checkRows,
+    overlap, repeatedPhrase, ending, checkRows, checkShorthand,
     tokenKl, promptKl, explainDivergenceLevel, promptLevel,
-    change, summarizeTokenFlip, rankedTokens, agreement, lockstepContext, formatNote, mixerKind, mixerName,
-    promptStatus, summarizePrompt,
+    change, summarizeTokenFlip, rankedTokens, agreement, lockstepFormatNote, formatNote, mixerKind, mixerName,
+    promptStatus, summarizePrompt, failureReason, remedyAction, progressMessage,
     explainFinding, summarizePreflight,
     summarizeRun, summarizeRunRow,
   };

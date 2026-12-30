@@ -357,11 +357,10 @@ def test_export_html_self_contained_and_escaped(tmp_path: Path) -> None:
     assert "<!-- comment --></script>" in parsed["prompts"][0]["text_b"]
 
     # Key UI / visualization elements present
-    assert "Regressions Only" in html
-    assert "evidence_type" in html
-    assert "Delta Logit Lens" in html
-    assert "Block-Level Attention vs MLP DLA" in html
-    assert "Residual Stream Shift" in html
+    assert '"Regressed"' in html  # the filter of the prompt list
+    assert "Gap between the models" in html  # delta logit lens
+    assert "Layer differences" in html  # block-level DLA
+    assert "Internal state" in html  # residual stream shift
 
 
 def test_web_assets_served_offline_safe_and_shared_with_report(tmp_path: Path) -> None:

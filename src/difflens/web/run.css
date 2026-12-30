@@ -4,6 +4,7 @@
  *
  * A pane never grows the page. The story takes what it needs, and each pane under it scrolls inside.
  */
+/* Only launcher.js still has guide notes. */
 .guide-note { font-size: var(--fs-small); line-height: 16px; color: var(--ink-2); }
 :root[data-guide="off"] .guide-note { display: none; }
 
@@ -32,7 +33,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .stats { display: flex; align-items: center; font-size: var(--fs-small); white-space: nowrap; color: var(--ink-2); }
 .stat + .stat::before { content: "·"; margin: 0 var(--s2); font-weight: 400; color: var(--ink-3); }
 .stat b { color: var(--ink); }
-.stat:is(.is-bad, .is-good) b { color: inherit; }
+.stat:is(.is-bad, .is-good, .is-warn) b { color: inherit; }
 .stat.is-zero, .stat.is-zero b { font-weight: 400; color: var(--ink-3); }
 .stat-filter { height: 22px; margin: 0 -5px; padding: 0 5px; color: inherit; border-radius: var(--r-small); }
 .stat-filter:hover { background: var(--bg-hover); }
@@ -53,6 +54,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .takeaways li::before { content: ""; width: 4px; height: 4px; margin-top: 8px; background: var(--ink-3); border-radius: 50%; }
 .takeaways .takeaway { justify-self: start; }
 .remedies { display: grid; gap: var(--s1); }
+.fixes { display: flex; flex-wrap: wrap; gap: var(--s2); }
 @container story (max-width: 860px) {
   .story-strip { grid-template-columns: 24px minmax(0, 1fr) auto; }
   .story-head { grid-column: 2 / -1; }
@@ -67,7 +69,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .findings p { color: var(--ink-2); }
 .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--s1) var(--s4); }
 .facts dt { color: var(--ink-3); }
-.facts dd { overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.facts dd { white-space: pre-line; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 
 .run-progress { padding: var(--s2) var(--s4) var(--s3); background: var(--bg-panel); border-bottom: 1px solid var(--line); }
 .progress-row { display: flex; align-items: center; gap: var(--s3); min-height: 28px; margin-bottom: var(--s1); white-space: nowrap; }
@@ -81,7 +83,6 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 
 /* In light mode the gray fades from the sidebar to the white page. In dark mode the list stays subtly recessed. */
 .prompts { display: flex; flex-direction: column; background: var(--bg-well); border-right: 1px solid var(--line); }
-.prompts > .guide-note { padding: 0 var(--s4) var(--s2); }
 .prompts-head { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 6px; flex: none; padding: var(--s2) var(--s2) var(--s1); }
 .prompt-list { position: relative; flex: 1; min-height: 0; padding: var(--s1) var(--s2) var(--s3); overflow: auto; }
 .prompt-list:first-child { padding-top: var(--s2); }
@@ -159,7 +160,9 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .answers-block.is-tall .answer { max-height: none; }
 @container detail (max-width: 519px) { .answers { grid-template-columns: minmax(0, 1fr); } }
 
-.checks { font-variant-numeric: tabular-nums; }
+/* As wide as its text needs, so a result stays near its label on a wide window. */
+.checks { width: auto; min-width: min(100%, 360px); max-width: 100%; font-variant-numeric: tabular-nums; }
+.checks td:first-child { padding-right: var(--s5); }
 .checks :is(th, td) { padding: var(--s1) 0; border-bottom: 1px solid var(--line); }
 .checks :is(th, td):not(:first-child) { width: 72px; }
 .checks th { font-size: var(--fs-body); font-weight: 600; color: var(--ink); }
@@ -170,7 +173,8 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .inline-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s3); padding: var(--s3); background: var(--bg-panel); border: 1px solid var(--line); border-radius: var(--r-panel); }
 .inline-form .field { min-width: 156px; }
 .inline-form .is-wide { flex: 1 1 200px; }
-.form-error { flex-basis: 100%; }
+.form-error, .check-preview { flex-basis: 100%; }
+.check-preview:empty { display: none; }
 .form-error:empty { display: none; }
 .annotations { display: grid; gap: var(--s1); }
 .annotations li { display: flex; align-items: baseline; gap: var(--s2); }
@@ -183,7 +187,6 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 
 .moments { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px var(--s2); }
 .moments h4 { margin: 0; font-size: var(--fs-small); font-weight: 500; line-height: 16px; color: var(--ink-2); }
-.moments .guide-note { flex: 1; min-width: 240px; }
 .xray-hint { margin-left: auto; }
 .has-xray .xray-hint { display: none; }
 .moment-list { display: flex; flex-wrap: wrap; flex-basis: 100%; gap: 6px; min-width: 0; }
@@ -220,8 +223,12 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .stream .tok.is-hover { box-shadow: 0 0 0 1.5px var(--ink-3); position: relative; z-index: 1; }
 .stream .tok.is-cursor { box-shadow: 0 0 0 1.5px var(--ink); position: relative; z-index: 1; }
 ruby { ruby-align: center; }
+/* One box, so a token and the note above it never break over two lines. */
+.alt { display: inline-block; max-width: 100%; }
+/* Two notes side by side would read as one phrase. */
+.tok.has-alt + .tok.has-alt { margin-left: 0.5ch; }
 /* In the color of the model that did not write the text. */
-rt { padding: 0 2px 5px; font: var(--fs-small)/1 var(--mono); color: var(--side-a); user-select: none; -webkit-user-select: none; }
+rt { padding: 0 2px 5px; white-space: nowrap; font: var(--fs-small)/1 var(--mono); color: var(--side-a); user-select: none; -webkit-user-select: none; }
 .tokens-block.is-from-a rt { color: var(--side-b); }
 
 .think { display: inline-flex; align-items: center; gap: var(--s2); height: 24px; padding: 0 10px 0 6px; font: 500 var(--fs-small)/1 var(--sans); vertical-align: middle; color: var(--ink-2); background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 12px; }
@@ -276,6 +283,10 @@ rt { padding: 0 2px 5px; font: var(--fs-small)/1 var(--mono); color: var(--side-
 .fold-section { display: block; }
 .fold-section > :not(summary) { margin-top: var(--s3); }
 .fold-section .facts { font-size: var(--fs-small); line-height: 18px; }
+.detail-charts { display: grid; gap: var(--s4); }
+.detail-chart { display: grid; gap: var(--s2); }
+.detail-chart h4 { margin: 0; font-size: var(--fs-body); font-weight: 600; color: var(--ink); }
+.format-hint { color: var(--ink-2); }
 .raw-table { max-height: 280px; overflow: auto; border: 1px solid var(--line); border-radius: var(--r-control); }
 .raw-table :is(th, td) { padding: 3px var(--s2); font-size: var(--fs-small); line-height: 16px; white-space: nowrap; }
 .raw-table th { position: sticky; top: 0; background: var(--bg-panel); box-shadow: 0 1px var(--line); }
@@ -376,7 +387,6 @@ rt { padding: 0 2px 5px; font: var(--fs-small)/1 var(--mono); color: var(--side-
 
 /* ---- small windows */
 
-@media (max-height: 760px) { .story .guide-note { display: none; } }
 @media (max-width: 1079px) { :root { --w-prompts: 248px; } }
 /*
  * The X-ray never covers the prompt it explains. Without room for three panes it takes the place of the prompt
