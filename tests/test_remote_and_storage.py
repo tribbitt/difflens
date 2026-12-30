@@ -2141,3 +2141,33 @@ def test_legacy_run_json_is_never_mutated_by_read_export_annotate_pin_or_xray(
     assert old_on_disk.get("inflection_rule_version") is None
     assert new_on_disk["inflection_rule_version"] == INFLECTION_RULE_VERSION
     assert new_on_disk["inflection_layer"] == 1
+
+
+def test_stale_save_run_never_resurrects_deleted_or_duplicates_edited_annotations(tmp_path: Path) -> None:
+    """annotations.json is authoritative by ID; a stale save_run cannot undo edits or deletes."""
+    store = RunStore(home=tmp_path / "store")
+    bundle = _make_sample_bundle(run_id="run_ann_stale", fingerprint="fp_ann_stale")
+    store.save_run(bundle)
+
+    a1 = Annotation(prompt_id="p1", label="investigate", note="original 1")
+    a2 = Annotation(prompt_id="p1", label="regression", note="to delete")
+    store.add_annotation("run_ann_stale", a1)
+    store.add_annotation("run_ann_stale", a2)
+
+    # Simulate a worker holding a stale in-memory copy loaded before edits/deletes
+    stale_bundle = store.load_run("run_ann_stale")
+    assert [a.id for a in stale_bundle.annotations] == [a1.id, a2.id]
+
+    # User edits a1 and deletes a2 while the stale bundle is still in memory
+    store.update_annotation("run_ann_stale", a1.id, label="expected_change", note="edited 1")
+    assert store.delete_annotation("run_ann_stale", a2.id) is True
+
+    # Stale save_run must keep the edited a1 (no duplicate ID) and keep a2 deleted
+    store.save_run(stale_bundle)
+    reloaded = store.load_run("run_ann_stale")
+    assert len(reloaded.annotations) == 1
+    assert reloaded.annotations[0].id == a1.id
+    assert reloaded.annotations[0].note == "edited 1"
+    assert reloaded.annotations[0].label == "expected_change"
+    assert store.delete_annotation("run_ann_stale", a1.id) is True
+    assert store.load_run("run_ann_stale").annotations == []

@@ -362,20 +362,19 @@ class RunStore:
         afile = self.annotations_file(bundle.run_id)
 
         with self._run_lock(bundle.run_id):
-            # annotations.json is authoritative once present; merge so concurrent annotations are never lost
-            existing_anns = self._read_annotations_unlocked(bundle.run_id)
-            if existing_anns:
-                if not bundle.annotations:
-                    bundle.annotations = existing_anns
-                else:
-                    seen = {(a.prompt_id, a.label, a.note, a.author, a.created_at) for a in existing_anns}
-                    merged = list(existing_anns)
-                    for a in bundle.annotations:
-                        key = (a.prompt_id, a.label, a.note, a.author, a.created_at)
-                        if key not in seen:
-                            merged.append(a)
-                            seen.add(key)
-                    bundle.annotations = merged
+            # annotations.json is the authoritative source of truth once it exists: a stale
+            # save_run (e.g. from a finishing/cancelling job) must never resurrect deleted
+            # annotations or duplicate edited ones under the same ID.
+            if afile.is_file():
+                bundle.annotations = self._read_annotations_unlocked(bundle.run_id)
+            else:
+                deduped: list[Annotation] = []
+                seen_ids: set[str] = set()
+                for a in bundle.annotations:
+                    if a.id not in seen_ids:
+                        deduped.append(a)
+                        seen_ids.add(a.id)
+                bundle.annotations = deduped
             from difflens.checks import bundle_dump_preserving_legacy
 
             _atomic_write_json(afile, [a.model_dump(mode="json") for a in bundle.annotations])
