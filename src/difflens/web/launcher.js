@@ -429,7 +429,7 @@ FL.Launcher = class Launcher {
       el.launch.focus();
     };
     /** The name in a pair. Two folders with the same name also have the part of the path that differs. */
-    const nameIn = (ref, other) => (shortName(ref) === shortName(other) && ref !== other ? `${FL.models.placeParts(FL.models.place(ref), [FL.models.place(other)])[1].replace(/^\//, "")}/${shortName(ref).split("/").pop()}` : shortName(ref));
+    const nameIn = (ref, other) => (shortName(ref) === shortName(other) && ref !== other ? `${FL.models.ownPlace(FL.models.place(ref), [FL.models.place(other)])}/${shortName(ref).split("/").pop()}` : shortName(ref));
     const side = (letter) => h("span", { class: `side is-${letter}`, "aria-hidden": "true" }, letter.toUpperCase());
     el.pairs.hidden = pairs.size === 0;
     FL.fill(el.pairs, h("span", { class: "hint" }, "Recent"), [...pairs.values()].slice(0, FL.Launcher.MAX_PAIRS).map(([a, b]) =>

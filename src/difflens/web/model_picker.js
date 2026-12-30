@@ -45,24 +45,26 @@ FL.models = (() => {
     return host === "local" ? folder || "/" : [host, folder].filter(Boolean).join(":");
   }
 
-  /**
-   * The place of a model in two parts. A narrow line cuts the start of the first part. The second part starts where the
-   * place differs from `others`, the places of models with the same name.
-   */
-  function placeParts(text, others = []) {
+  /** The end of a place, from the first folder that differs from `others`, the places of models with the same name. */
+  function ownPlace(text, others = []) {
     const parts = text.split("/");
-    let at = parts.length - 1;
-    for (const other of others.filter((x) => x !== text)) at = Math.min(at, parts.findIndex((part, i) => part !== other.split("/")[i]));
-    const tail = (at > 0 ? "/" : "") + parts.slice(Math.max(0, at)).join("/");
-    return [text.slice(0, text.length - tail.length), tail];
+    const starts = others.filter((x) => x !== text).map((other) => parts.findIndex((part, i) => part !== other.split("/")[i])).filter((i) => i >= 0);
+    return parts.slice(Math.min(parts.length - 1, ...starts)).join("/");
+  }
+
+  /** A long place without its first folders. The last two stay, and all that `ownPlace` has. */
+  function nearPlace(text, others) {
+    const parts = text.split("/");
+    const start = Math.min(parts.length - 2, parts.length - ownPlace(text, others).split("/").length);
+    if (start < 2) return text;
+    return `${text.match(/^[^/]+:/)?.[0] ?? ""}…/${parts.slice(start).join("/")}`;
   }
 
   /** The line under a name. */
   function factLine(list, text, others) {
-    const [head, tail] = text ? placeParts(text, others) : ["", ""];
     return [
       list.length > 0 && FL.h("span", { class: "truncate" }, list.join(" · ")),
-      text && FL.h("span", { class: "place" }, list.length > 0 && "· ", head && FL.h("span", { class: "place-start truncate" }, FL.h("bdi", { dir: "ltr" }, head)), FL.h("span", { class: "place-end truncate" }, tail)),
+      text && FL.h("span", { class: "place truncate" }, list.length > 0 && "· ", nearPlace(text, others)),
     ];
   }
 
@@ -102,7 +104,7 @@ FL.models = (() => {
     return { text: isOffline ? `Can’t reach ${host}` : `${host} gave an error`, detail };
   }
 
-  return { HF_URL, HUB_NAME, parsePath, hostOf, shortName, shortPath, place, placeParts, factLine, size, params, problem, facts, elsewhere, sshProblem };
+  return { HF_URL, HUB_NAME, parsePath, hostOf, shortName, shortPath, place, ownPlace, factLine, size, params, problem, facts, elsewhere, sshProblem };
 })();
 
 FL.ModelPicker = class ModelPicker {

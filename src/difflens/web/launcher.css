@@ -42,13 +42,10 @@
 .picker-facts { display: flex; min-width: 0; font-size: var(--fs-small); line-height: 16px; white-space: nowrap; color: var(--ink-3); }
 .picker-field .picker-facts { height: 16px; overflow: hidden; }
 .picker-facts.is-bad > .truncate { color: var(--bad); }
-/* Only one part gives way. Two parts that shrink together get an ellipsis from a fraction of a pixel. */
-.picker-facts > .truncate:has(+ .place > :nth-child(2)) { flex: none; max-width: 72%; }
-.place { display: flex; min-width: 0; margin-left: 0.35em; white-space: pre; }
+.picker-facts > .truncate:first-child { flex: none; max-width: 72%; }
+.picker-facts > .truncate:only-child { max-width: 100%; }
+.place { margin-left: 0.35em; }
 .place:first-child { margin-left: 0; }
-.place:not(:has(> :nth-child(2))) { flex: none; max-width: 50%; }
-.place-start { direction: rtl; } /* the ellipsis goes to the left, next to the parts that are far away */
-.place-end { flex: none; max-width: 100%; }
 .picker-arrow { color: var(--ink-3); }
 .picker-copy { opacity: 0; }
 .picker:is(:hover, :focus-within):not(.is-open) .picker-copy { opacity: 1; }
