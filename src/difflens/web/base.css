@@ -132,7 +132,8 @@ kbd { flex: none; min-width: 18px; padding: 0 5px; font-family: var(--sans); lin
  */
 .menu, .popover, dialog { --rise: -4px; z-index: 70; transition: opacity var(--enter), translate var(--enter); }
 @starting-style { :is(.menu, .popover):popover-open, dialog[open] { opacity: 0; translate: 0 var(--rise); } }
-.is-leaving { pointer-events: none; }
+.is-leaving { pointer-events: none; animation: leave var(--exit) forwards; }
+@keyframes leave { from { opacity: var(--from-opacity); translate: var(--from-translate); } to { opacity: 0; translate: 0 var(--rise, 0); } }
 .menu:focus-visible { outline: none; } /* the marked row shows the focus */
 .menu { max-width: calc(100vw - 16px); max-height: min(320px, calc(100vh - 16px)); padding: var(--s1); overflow: auto; font-weight: 400; }
 .menu li { display: flex; align-items: center; gap: var(--s2); min-height: 28px; padding: var(--s1) var(--s3) var(--s1) var(--s2); border-radius: var(--r-control); white-space: nowrap; cursor: pointer; }

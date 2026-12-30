@@ -320,12 +320,25 @@ const FL = (() => {
     const motion = el.animate([{ opacity, translate }, end], { ...timing(token), fill: "forwards" });
     return motion.finished.then(() => true, () => false);
   }
-  const SHOWN = { opacity: 1, translate: "0 0" };
 
-  /** Play the way out of `el`. The caller takes it away after that. */
+  /**
+   * Play the way out of `el` from how it looks now. The caller takes it away after that. To show it again, before or after
+   * that, call `comeBack` or remove the class.
+   */
   function leave(el) {
+    const { opacity, translate } = getComputedStyle(el);
+    el.getAnimations().forEach((motion) => motion.cancel());
+    el.style.setProperty("--from-opacity", opacity);
+    el.style.setProperty("--from-translate", translate);
     el.classList.add("is-leaving");
-    return glide(el, { opacity: 0, translate: `0 ${getComputedStyle(el).getPropertyValue("--rise") || 0}` }, "--exit");
+    return Promise.all(el.getAnimations().map((motion) => motion.finished)).then(() => true, () => false);
+  }
+
+  /** Take back a `leave`, from how `el` looks now. */
+  function comeBack(el) {
+    const { opacity, translate } = getComputedStyle(el);
+    el.classList.remove("is-leaving");
+    el.animate([{ opacity, translate }, { opacity: 1, translate: "0 0" }], timing("--enter"));
   }
 
   // Safari drops a dialog or a popover when it closes, also if CSS has a transition for that. So keep each one with its own
@@ -337,11 +350,9 @@ const FL = (() => {
       if (!await leave(el)) return; // it is open again
       el.style.display = "";
       el.classList.remove("is-leaving");
-      el.getAnimations().forEach((motion) => motion.cancel());
     } else if (el.classList.contains("is-leaving")) {
+      comeBack(el);
       el.style.display = "";
-      el.classList.remove("is-leaving");
-      glide(el, SHOWN, "--enter");
     }
   }, { capture: true });
 
@@ -420,6 +431,6 @@ const FL = (() => {
 
   return {
     h, s, fill, icon, ICONS, isNum, num, signed, kl, pct, arrows, plural, tokenText, modelName, timeAgo, duration,
-    chip, kbd, tokenChip, segmented, diffText, showTip, hideTip, copyText, isTyping, timing, glide, leave, prefs,
+    chip, kbd, tokenChip, segmented, diffText, showTip, hideTip, copyText, isTyping, timing, glide, leave, comeBack, prefs,
   };
 })();
