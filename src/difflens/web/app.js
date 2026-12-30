@@ -318,24 +318,14 @@
   let runs = [];
   let runsLoaded = false;
   let pollTimer = null;
-  const drawnRuns = new Map(); // run_id to its row in the list, `{ key, el }`
-  const runCache = new Map(); // run_id to `{ run, bytes }`, the last used at the end
-  const MAX_CACHED_RUNS = 24;
-  const MAX_CACHED_BYTES = 32 * 2 ** 20;
+  const drawnRuns = new Map(); // run_id to its row in the list, `{ key, el, share }`
+  const runCache = new FL.RunCache();
   const runHash = (runId, ...rest) => `#run/${[runId, ...rest].filter(Boolean).map(encodeURIComponent).join("/")}`;
 
   function cacheRun(run) {
     if (!run?.run_id) return;
-    const bytes = sizes.get(run) ?? runCache.get(run.run_id)?.bytes ?? 0; // the view can change a run that it got from here
-    runCache.delete(run.run_id);
-    if (LIVE.has(run.status)) return;
-    runCache.set(run.run_id, { run, bytes });
-    let total = [...runCache.values()].reduce((sum, entry) => sum + entry.bytes, 0);
-    for (const [id, entry] of runCache) {
-      if (total <= MAX_CACHED_BYTES && runCache.size <= MAX_CACHED_RUNS) break;
-      runCache.delete(id); // also the new one, if it alone is too large
-      total -= entry.bytes;
-    }
+    if (LIVE.has(run.status)) runCache.delete(run.run_id);
+    else runCache.set(run, sizes.get(run));
   }
 
   function markSidebarRun(runId) {
@@ -407,17 +397,16 @@
   /** Color of the dot of a run. A run is never green just because it finished, and a run without a result has only a ring. The line under the name says the same in words. */
   const runTone = (row, tone) => (LIVE.has(row.status) ? "is-live" : ["failed", "cancelled"].includes(row.status) ? "is-off" : { bad: "is-bad", warn: "is-warn", change: "is-warn", good: "is-good" }[tone] || "muted");
 
-  /** `detail` is what tells this run from the ones that look the same, or empty. */
-  function runItem(row, detail, when) {
+  /** `detail` is what tells this run from the ones that look the same, or empty. `share` is how much of a live run is done. */
+  function runItem(row, detail, when, share) {
     const { names, headline, tone } = FL.explain.summarizeRunRow(row);
-    const { completed_prompts: done = 0, total_prompts: planned = 0 } = row.progress || {};
     const isLive = LIVE.has(row.status);
     const line = [detail, headline].filter(Boolean).join(" · "); // the end can be cut off, so the part that tells it apart comes first
     const link = h("a", { class: "run-item", href: runHash(row.run_id), title: `${names.a} → ${names.b}\n${headline}\n${row.run_id}, ${new Date(row.created_at).toLocaleString()}` },
       h("i", { class: `run-dot ${runTone(row, tone)}` }),
       h("span", { class: "run-name truncate" }, names.b), h("span", { class: "run-when" }, isLive ? "" : when.replace(/^just | ago$/g, "")),
       h("span", { class: "run-line truncate" }, line),
-      isLive && h("div", { class: `meter ${done ? "" : "is-waiting"}` }, h("i", { style: { width: `${planned ? (100 * done) / planned : 0}%` } })));
+      isLive && h("div", { class: `meter ${share ? "" : "is-waiting"}` }, h("i", { style: { width: `${100 * share}%` } })));
     return h("div", { class: "run-row" }, link,
       !isLive && h("button", { type: "button", class: "btn btn-icon run-delete", title: "Delete this run", "aria-label": `Delete the run ${names.a} → ${names.b}`, onclick: () => confirmDelete(row) }, icon("trash")));
   }
@@ -504,8 +493,12 @@
     const rows = shown.map((row) => {
       const { detail, when } = described.get(row);
       const key = JSON.stringify([row, detail, when]);
-      if (drawnRuns.get(row.run_id)?.key !== key) drawnRuns.set(row.run_id, { key, el: runItem(row, detail, when) });
-      return drawnRuns.get(row.run_id).el;
+      const drawn = drawnRuns.get(row.run_id);
+      if (drawn?.key === key) return drawn.el;
+      const share = Math.max(drawn?.share || 0, FL.explain.progressShare(row.progress)); // no step back while a model loads between two passes
+      const el = runItem(row, detail, when, share);
+      drawnRuns.set(row.run_id, { key, el, share });
+      return el;
     });
     if (!rows.length && runsLoaded) rows.push(h("p", { class: "run-empty" }, runs.length ? "No matches." : "No runs yet."));
     rows.forEach((el, i) => { if (list.children[i] !== el) list.insertBefore(el, list.children[i] || null); });
@@ -576,7 +569,7 @@
     const turn = ++loadTurn;
     // Highlight the clicked sidebar item immediately so navigation feels instant.
     markSidebarRun(runId);
-    const cached = runCache.get(runId)?.run;
+    const cached = runCache.get(runId);
     const slow = setTimeout(() => { if (turn === loadTurn) workspace.setAttribute("aria-busy", "true"); }, 150);
     let run;
     try {

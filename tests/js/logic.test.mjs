@@ -11,7 +11,7 @@ const facts = JSON.parse(process.env.DIFFLENS_FACTS);
 // The files only need a parser to read the SVG namespace, and a page for nothing else that is tested here.
 const DOMParser = class { parseFromString() { return { querySelector: () => ({ namespaceURI: "svg" }) }; } };
 const context = vm.createContext({ DOMParser, console, URLSearchParams });
-const source = ["core.js", "explainer.js", "insights.js", "model_picker.js", "run_view.js"].map((name) => fs.readFileSync(new URL(name, WEB), "utf8"));
+const source = ["core.js", "explainer.js", "insights.js", "model_picker.js", "run_view.js", "run_cache.js"].map((name) => fs.readFileSync(new URL(name, WEB), "utf8"));
 const FL = vm.runInContext(`${source.join("\n")}\nFL;`, context);
 const plain = (value) => JSON.parse(JSON.stringify(value)); // objects of the other context have other prototypes
 
@@ -148,4 +148,24 @@ test("live progress of one model at a time is said from its fields, and the bar 
   assert.equal(share({ completed_prompts: 5, total_prompts: 20 }), 0.25);
   assert.equal(share({ completed_prompts: 0, total_prompts: 0 }), 0);
   assert.equal(share({ ...pass1, pass_completed: null }), 0, "a pass without its count falls back to the prompts done");
+});
+
+test("the run cache keeps the last large run beside the small ones, and never two large ones", () => {
+  const cache = new FL.RunCache({ maxRuns: 3, maxBytes: 100 });
+  const run = (run_id) => ({ run_id });
+  const held = () => ["A", "B", "a", "b", "c", "d"].filter((id) => cache.has(id)).join("");
+  cache.set(run("A"), 5000);
+  for (const id of ["a", "b", "c"]) cache.set(run(id), 10);
+  assert.equal(held(), "Aabc", "a large run stays while small ones come");
+  cache.set(run("d"), 10);
+  assert.equal(held(), "Abcd", "the oldest small run goes");
+  cache.set(run("a"), 95);
+  assert.equal(held(), "Aa", "small runs share their space");
+  cache.set(run("B"), 200);
+  assert.equal(held(), "Ba", "a second large run takes the place of the first");
+  const edited = { ...run("B"), notes: 1 };
+  cache.set(edited);
+  assert.deepEqual([held(), cache.get("B") === edited], ["Ba", true], "a changed run keeps its size");
+  cache.delete("B");
+  assert.equal(held(), "a");
 });
