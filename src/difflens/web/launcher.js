@@ -29,6 +29,7 @@ FL.Launcher = class Launcher {
     this.machineNote = null; // { text, isBad } about a remote machine
     this.runs = [];
     this.fromRun = null; // the run whose prompts the next run repeats
+    this.overrides = new Set(); // the options that a fix for a failed run changed, until the user changes them
     this.checked = null; // { key, report } of the last finished setup check
     this.pending = null; // { key, promise } of the setup check that runs now
     this.checkError = null;
@@ -42,7 +43,7 @@ FL.Launcher = class Launcher {
       if (this.isLate) { this.isLate = false; this.renderAll(); }
     }), true);
     // An empty page starts in Model A. The app shows the page by changing `hidden`.
-    new MutationObserver(() => this.focusFirst()).observe(root, { attributes: true, attributeFilter: ["hidden"] });
+    new MutationObserver(() => { this.focusFirst(); this.reveal(); }).observe(root, { attributes: true, attributeFilter: ["hidden"] });
     // The native window adds its file dialog after the page loads. A browser cannot give the path of a file.
     FL.desktop.onReady(() => root.querySelectorAll(".pick-file").forEach((button) => { button.hidden = false; }));
   }
@@ -59,7 +60,9 @@ FL.Launcher = class Launcher {
     const number = (name, label, placeholder, props, note) => h("label", { class: "field" }, h("span", { class: "field-label" }, label),
       el[name] = h("input", { class: "input", type: "number", placeholder, ...props }), note && h("span", { class: "hint" }, note));
     const toggle = (name, label, note) => h("label", { class: "switch" }, el[name] = h("input", { type: "checkbox", role: "switch" }),
-      h("span", null, label, h("span", { class: "hint option-note" }, note)));
+      h("span", null, label, el[`${name}Mark`], h("span", { class: "hint option-note" }, note)));
+    for (const name of ["dtype", "gpu", "sequential"]) el[`${name}Mark`] = h("span", { class: "badge option-mark", hidden: true }, "Changed");
+    const choose = (name) => () => { this.overrides.delete(name); this.changed(); };
     /** An input with its buttons inside, at the end. */
     const box = (input, ...tools) => h("div", { class: "box" }, input, h("div", { class: "box-tools" }, tools));
     /** One side of a comparison: its name, its input, and a line under it. */
@@ -90,7 +93,7 @@ FL.Launcher = class Launcher {
     el.suiteKind = h("div");
     el.suiteTitle = h("h2");
     el.suiteNote = h("p", { class: "hint" });
-    el.packNote = h("p", { class: "notice is-info", hidden: true }, icon("info"), "These prompts expect chat models. A base model often fails them.");
+    el.packNote = h("p", { class: "hint prompt-note", hidden: true }, icon("info"), "These prompts expect chat models. A base model often fails them.");
     el.suiteField = h("div", { class: "prompt-set-body", hidden: true },
       box(path("suite", "Suite file", "/path/to/prompts.jsonl or difflens.yaml", "is-large"), this.fileButton("suite", "Choose a suite file", ["Suite files (*.jsonl;*.json;*.yaml;*.yml)"])),
       h("p", { class: "hint example" }, "One line of a .jsonl suite: ", h("code", null, '{"id": "refund-1", "prompt": "…", "tag": "guard", "checks": ["json"]}')));
@@ -99,8 +102,8 @@ FL.Launcher = class Launcher {
     this.suiteKind = "smoke";
 
     // Advanced options
-    el.dtype = select({ label: "Number format", options: [["bf16", "bf16"], ["fp16", "fp16"], ["fp32", "fp32"]], value: "bf16", onChange: () => this.changed() });
-    el.gpu = select({ label: "GPU", options: [["", "Automatic"]], value: "", onChange: () => this.changed() });
+    el.dtype = select({ label: "Number format", options: [["bf16", "bf16"], ["fp16", "fp16"], ["fp32", "fp32"]], value: "bf16", onChange: choose("dtype") });
+    el.gpu = select({ label: "GPU", options: [["", "Automatic"]], value: "", onChange: choose("gpu") });
     el.sampling = segmented("Sampling", [["", "Default"], ["greedy", "Greedy"], ["sampled", "Sampled"]], "", () => this.renderAdvanced());
     el.samplingNote = h("p", { class: "hint" });
     el.sampledFields = h("div", { class: "number-fields", hidden: true },
@@ -113,8 +116,8 @@ FL.Launcher = class Launcher {
       h("summary", null, icon("chevron", "twist"), el.advancedTitle),
       h("div", { class: "advanced-body" },
         h("div", { class: "number-fields" },
-          h("div", { class: "field" }, h("span", { class: "field-label" }, "Number format"), el.dtype),
-          el.gpuField = h("div", { class: "field", hidden: true }, h("span", { class: "field-label" }, "GPU"), el.gpu),
+          h("div", { class: "field" }, h("span", { class: "field-label" }, "Number format", el.dtypeMark), el.dtype),
+          el.gpuField = h("div", { class: "field", hidden: true }, h("span", { class: "field-label" }, "GPU", el.gpuMark), el.gpu),
           number("maxTokens", "Max tokens per answer", "256", { min: 1, max: 32768, step: 1 }, "Longer answers are cut off.")),
         h("div", { class: "field" }, h("span", { class: "field-label" }, "Sampling"), h("div", null, el.sampling), el.samplingNote, el.sampledFields),
         h("div", { class: "switches" },
@@ -139,8 +142,7 @@ FL.Launcher = class Launcher {
         el.pairNote,
         h("section", { class: "card prompt-set", "aria-label": "Prompts to test" },
           h("div", { class: "prompt-set-head" }, h("div", null, el.suiteTitle, el.suiteNote), el.suiteKind),
-          el.suiteField, el.preview),
-        el.packNote,
+          el.packNote, el.suiteField, el.preview),
         el.advanced),
       el.setup);
 
@@ -183,7 +185,7 @@ FL.Launcher = class Launcher {
 
   bind() {
     const { el } = this;
-    el.sequential.addEventListener("change", () => this.changed());
+    el.sequential.addEventListener("change", () => { this.overrides.delete("sequential"); this.changed(); });
     for (const name of ["maxTokens", "samples", "temperature", "topP", "seed", "force", "trustRemoteCode"]) el[name].addEventListener("input", () => { this.launchError = null; this.renderAdvanced(); this.renderLaunch(); });
     el.suite.addEventListener("input", () => { this.launchError = null; this.renderLaunch(); });
     for (const name of ["resultsA", "resultsB", "resultsSuite"]) el[name].addEventListener("input", () => { this.resultsError = null; this.renderResults(); });
@@ -235,7 +237,10 @@ FL.Launcher = class Launcher {
 
   setGpus(gpus) {
     this.gpus = gpus;
-    this.el.gpu.setOptions([["", "Automatic"], ...gpus.map((g) => [g.index, `${g.index}: ${g.name}`, `${FL.num(g.free_vram_gb, 1)} of ${FL.num(g.total_vram_gb, 1)} GB free`])]);
+    const chosen = this.el.gpu.value;
+    // A fix can name a GPU before the machine answers. It stays, and the setup check says if it does not exist.
+    const isUnlisted = chosen !== "" && !gpus.some((g) => g.index === chosen);
+    this.el.gpu.setOptions([["", "Automatic"], ...gpus.map((g) => [g.index, `${g.index}: ${g.name}`, `${FL.num(g.free_vram_gb, 1)} of ${FL.num(g.total_vram_gb, 1)} GB free`]), ...(isUnlisted ? [[chosen, `GPU ${chosen}`]] : [])]);
   }
 
   /** The run goes to the machine that has the model files. A Hugging Face name works on any machine. */
@@ -246,6 +251,8 @@ FL.Launcher = class Launcher {
     this.machine = next;
     this.doctorTurn++;
     this.machineNote = null;
+    this.el.gpu.value = ""; // the number means another GPU there
+    this.overrides.delete("gpu");
     this.setGpus((next === "local" && this.hosts.find((x) => x.host === "local")?.gpus) || []);
     if (next && next !== "local") this.checkHost(next);
   }
@@ -436,7 +443,7 @@ FL.Launcher = class Launcher {
     return this.machine === "local" && model?.kind === "hf_hub" && ["not_downloaded", "partial", "no_weights"].includes(model.state);
   }
 
-  /** What is known about one model: from its files, and from the setup check when that is done. */
+  /** What is known about one model: from its files, and from the setup check when that is done. `more` is for the hover text. */
   factsOf(ref, info, side) {
     const { models } = FL;
     const isHub = models.hostOf(ref) === null;
@@ -446,14 +453,13 @@ FL.Launcher = class Launcher {
     const isMissing = info && !info.exists && this.checked.report.findings.some((f) => f.code === "CHECKPOINT_NOT_FOUND" && f.side === side);
     const problem = models.problem(known) || (isMissing && !isHub ? "No folder at this path" : null);
     if (problem) return { problem, facts: [problem] };
-    const params = info?.estimated_params_b;
+    const model = { ...known, ...(isRead && {
+      is_lora: info.format === "lora_adapter", base: info.base_model_name_or_path || known.base, rank: info.lora_r || known.rank,
+      model_type: info.model_type || info.architecture, params_b: info.estimated_params_b,
+    }) };
     return {
-      facts: [
-        ...models.facts({ ...known, ...(isRead && { is_lora: info.format === "lora_adapter", base: info.base_model_name_or_path || known.base, model_type: info.model_type || info.architecture }) }),
-        info?.lora_r && `rank ${info.lora_r}`, info?.num_hidden_layers && `${info.num_hidden_layers} layers`,
-        this.isUnchecked(ref) && "Checked when the run starts",
-        params && `${params < 1 ? `${Math.round(params * 1000)}M` : `${FL.num(params, 1)}B`} parameters`,
-      ].filter(Boolean),
+      facts: [...models.facts(model), this.isUnchecked(ref) && "Checked when the run starts"].filter(Boolean),
+      more: [models.size(model.size_bytes), info?.num_hidden_layers && `${info.num_hidden_layers} layers`, models.params(model.params_b)].filter(Boolean),
     };
   }
 
@@ -467,8 +473,8 @@ FL.Launcher = class Launcher {
     const places = [a, b].map((ref) => (ref ? models.place(ref, this.known.get(ref)?.repo) : ""));
     const isTwin = a && b && models.shortName(a) === models.shortName(b);
     [[el.modelA, report?.model_a, places[0], "a"], [el.modelB, report?.model_b, places[1], "b"], [el.base]].forEach(([picker, info, place, side]) => {
-      const { facts, problem } = this.factsOf(picker.value, info, side);
-      picker.show(picker.value, models.factLine(facts, place ?? (picker.value && models.place(picker.value)), isTwin ? places : []), Boolean(problem));
+      const { facts, more = [], problem } = this.factsOf(picker.value, info, side);
+      picker.show(picker.value, models.factLine(facts, place ?? (picker.value && models.place(picker.value)), isTwin ? places : []), { isBad: Boolean(problem), more });
     });
 
     const adapter = this.known.get(b);
@@ -552,9 +558,9 @@ FL.Launcher = class Launcher {
 
   /**
    * Set the form from a run. `prompts` is "run" for its regressions or "same" for all of its prompts. `options` replaces
-   * options of the run, for example `{ sequential: true }` after a run that needed too much memory.
+   * options of the run after a failure. It has `sequential`, `dtype` and `gpu_index`, as in the request.
    */
-  prefillFromRun(run, prompts, { sequential } = {}) {
+  prefillFromRun(run, prompts, options = {}) {
     const { el } = this;
     this.setMode("checkpoints");
     this.fromRun = run;
@@ -566,9 +572,8 @@ FL.Launcher = class Launcher {
     el.base.value = base === run.model_a.raw ? el.modelA.value : base;
     const meta = run.metadata || {};
     const dtype = { "torch.bfloat16": "bf16", "torch.float16": "fp16", "torch.float32": "fp32" }[meta.dtype] || meta.dtype; // the engine stores the torch name
-    if (["bf16", "fp16", "fp32"].includes(dtype)) el.dtype.value = dtype;
+    el.dtype.value = ["bf16", "fp16", "fp32"].includes(dtype) ? dtype : "bf16";
     el.sequential.checked = (meta.strategy || run.preflight?.execution_plan?.strategy) === "sequential" || Boolean(meta.sequential);
-    if (sequential !== undefined) el.sequential.checked = sequential;
     el.trustRemoteCode.checked = Boolean(meta.trust_remote_code);
     const { sampling } = run;
     if (sampling) {
@@ -577,6 +582,7 @@ FL.Launcher = class Launcher {
       const isSampled = sampling.mode === "sampled";
       for (const [name, key] of [["samples", "k"], ["temperature", "temperature"], ["topP", "top_p"], ["seed", "seed"]]) el[name].value = isSampled ? sampling[key] : "";
     }
+    this.applyOptions(options);
     // The models have the same path after a new training run, so a saved result can look current.
     el.force.checked = true;
     // A run that failed early has no prompts.
@@ -584,6 +590,34 @@ FL.Launcher = class Launcher {
     if (!hasPrompts) this.app.notify("That run has no saved prompts, so the built-in prompts are set.");
     this.setSuiteKind(hasPrompts ? prompts : "smoke");
     this.changed();
+  }
+
+  /** Set the options of a fix, mark the ones that are new, and open their section. */
+  applyOptions({ sequential, dtype, gpu_index: gpu }) {
+    const { el } = this;
+    this.overrides.clear();
+    // The run saved the GPU that it got, also when the choice was automatic. So only a fix sets one.
+    el.gpu.value = "";
+    this.findMachine(); // before the GPU, because another machine clears it
+    if (sequential !== undefined && sequential !== el.sequential.checked) { el.sequential.checked = sequential; this.overrides.add("sequential"); }
+    if (["bf16", "fp16", "fp32"].includes(dtype) && dtype !== el.dtype.value) { el.dtype.value = dtype; this.overrides.add("dtype"); }
+    if (Number.isInteger(gpu)) {
+      el.gpu.setOptions([[gpu, `GPU ${gpu}`]], gpu);
+      this.setGpus(this.gpus);
+      this.overrides.add("gpu");
+    }
+    if (this.overrides.size) el.advanced.open = true;
+    this.isRevealing = this.overrides.size > 0;
+    this.reveal();
+  }
+
+  /** Scroll to the options that a fix changed. The app can set the form before it shows this page. */
+  reveal() {
+    if (!this.isRevealing || this.root.hidden) return;
+    this.isRevealing = false;
+    this.renderAdvanced();
+    // From the last one to the first, so all of them show if there is room.
+    for (const mark of [...this.root.querySelectorAll(".option-mark:not([hidden])")].reverse()) mark.closest(".field, .switch").scrollIntoView({ block: "nearest" });
   }
 
   // ---------------------------------------------------------------- setup check
@@ -695,7 +729,8 @@ FL.Launcher = class Launcher {
   findingGroup({ scope, title, findings }) {
     const { h } = FL;
     const [mark, tone] = { blocks: ["cross-circle", "is-bad"], comparison: ["alert", "is-warn"] }[scope] || ["info", "muted"];
-    return h("section", { class: "setup-group", "aria-label": title }, h("h3", null, title), h("ul", null, findings.map((f) => this.finding(f, mark, tone, scope === "blocks"))));
+    // The line at the top already says that these come first.
+    return h("section", { class: "setup-group", "aria-label": title }, scope !== "blocks" && h("h3", null, title), h("ul", null, findings.map((f) => this.finding(f, mark, tone, scope === "blocks"))));
   }
 
   /** One finding. A click shows what it means. One that stops the run is open from the start, because the user must act on it. */
@@ -705,7 +740,8 @@ FL.Launcher = class Launcher {
       h("summary", null, icon(mark, tone), h("span", null, f.title), icon("chevron", "twist")),
       h("div", { class: "finding-body" },
         h("p", { class: "finding-text" }, f.meaning || f.fix),
-        h("p", { class: "finding-text is-raw" }, h("code", null, f.code), " ", FL.arrows(f.raw)))));
+        h("details", { class: "finding-raw" }, h("summary", null, icon("chevron", "twist"), "Details"),
+          h("p", { class: "finding-text is-raw" }, h("code", null, f.code), " ", FL.arrows(f.raw))))));
   }
 
   memory(report, speed) {
@@ -776,6 +812,7 @@ FL.Launcher = class Launcher {
       ...(isSampled ? [el.samples, el.temperature, el.topP, el.seed].map((input) => input.value !== "") : []),
       el.sequential.checked, el.force.checked, el.trustRemoteCode.checked, el.base.value !== "",
     ].filter(Boolean).length;
+    for (const name of ["dtype", "gpu", "sequential"]) el[`${name}Mark`].hidden = !this.overrides.has(name);
     el.advancedTitle.textContent = changed ? `Advanced options (${changed} changed)` : "Advanced options";
     el.sampledFields.hidden = !isSampled;
     el.gpuField.hidden = this.gpus.length < 2 && el.gpu.value === "";

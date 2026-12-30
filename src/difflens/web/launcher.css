@@ -43,10 +43,11 @@
 .picker-field .picker-facts { height: 16px; overflow: hidden; }
 .picker-facts.is-bad > .truncate { color: var(--bad); }
 /* Only one part gives way. Two parts that shrink together get an ellipsis from a fraction of a pixel. */
-.picker-facts > .truncate:has(+ .place > :nth-child(2)) { flex: none; max-width: 65%; }
+.picker-facts > .truncate:has(+ .place > :nth-child(2)) { flex: none; max-width: 72%; }
 .place { display: flex; min-width: 0; margin-left: 0.35em; white-space: pre; }
 .place:first-child { margin-left: 0; }
 .place:not(:has(> :nth-child(2))) { flex: none; max-width: 50%; }
+.place-start { direction: rtl; } /* the ellipsis goes to the left, next to the parts that are far away */
 .place-end { flex: none; max-width: 100%; }
 .picker-arrow { color: var(--ink-3); }
 .picker-copy { opacity: 0; }
@@ -98,6 +99,8 @@
 .prompt-set-head h2 .tag { font-weight: 400; letter-spacing: 0; }
 .prompt-set-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s2); padding: 0 var(--s4) var(--s4); }
 .example code { overflow-wrap: anywhere; color: var(--ink-2); }
+.prompt-note { display: flex; gap: 6px; padding: 0 var(--s4) var(--s3); }
+.prompt-note .icon { width: 14px; height: 14px; margin-top: 1px; }
 .preview { border-top: 1px solid var(--line); }
 .preview > summary { padding: var(--s2) var(--s4); font-size: var(--fs-small); color: var(--ink-3); border-radius: 0 0 var(--r-panel) var(--r-panel); }
 .preview > summary:hover { color: var(--ink); }
@@ -124,6 +127,9 @@
 .field > .number-fields { margin-top: var(--s2); }
 .switches { display: grid; gap: var(--s3); }
 .option-note { display: block; }
+.option-mark { line-height: 16px; }
+.switch .option-mark { margin-left: 6px; }
+.advanced :is(.field, .switch) { scroll-margin-block: var(--s4) 80px; } /* clear of the bar in a narrow window */
 
 /* ---- setup check */
 
@@ -141,6 +147,10 @@
 .finding > summary .twist { opacity: 0; transition: transform var(--fast), opacity var(--fast); }
 .finding:is(:hover, [open], :focus-within) > summary .twist { opacity: 1; }
 .finding-body { display: grid; gap: var(--s1); padding: 0 0 var(--s2) var(--s5); }
+.finding-raw > summary { gap: var(--s1); width: fit-content; font-size: var(--fs-small); line-height: 16px; color: var(--ink-3); }
+.finding-raw > summary:hover { color: var(--ink); }
+.finding-raw > summary .icon { width: 12px; height: 12px; }
+.finding-raw > p { padding: var(--s1) 0 0 var(--s4); }
 .setup .finding-text { font-size: var(--fs-small); line-height: 16px; color: var(--ink-2); overflow-wrap: anywhere; }
 .setup .finding-text.is-raw { color: var(--ink-3); }
 .memory { display: grid; gap: 6px; }
@@ -158,6 +168,7 @@
 .file-table .is-changed td { font-weight: 600; color: var(--ink); }
 .file-fields { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--s2) var(--s3); font-size: var(--fs-small); line-height: 16px; color: var(--ink-2); }
 .setup-foot { display: grid; gap: var(--s2); padding: var(--s3) var(--s4) var(--s4); border-top: 1px solid var(--line); }
+.setup-foot .btn[aria-disabled="true"]:focus-visible { outline-color: var(--focus-soft); }
 .setup-foot .btn[aria-disabled="true"] { cursor: not-allowed; background: var(--bg-active); color: var(--ink-3); box-shadow: none; }
 .launch-note { font-size: var(--fs-small); line-height: 16px; color: var(--ink-2); overflow-wrap: anywhere; }
 .launch-note.is-bad { color: var(--bad); }

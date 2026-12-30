@@ -46,8 +46,8 @@ FL.models = (() => {
   }
 
   /**
-   * The place of a model in two parts. A narrow line cuts the first part, so the second part starts where the place
-   * differs from `others`, the places of models with the same name.
+   * The place of a model in two parts. A narrow line cuts the start of the first part. The second part starts where the
+   * place differs from `others`, the places of models with the same name.
    */
   function placeParts(text, others = []) {
     const parts = text.split("/");
@@ -62,7 +62,7 @@ FL.models = (() => {
     const [head, tail] = text ? placeParts(text, others) : ["", ""];
     return [
       list.length > 0 && FL.h("span", { class: "truncate" }, list.join(" · ")),
-      text && FL.h("span", { class: "place" }, list.length > 0 && "· ", head && FL.h("span", { class: "truncate" }, head), FL.h("span", { class: "place-end truncate" }, tail)),
+      text && FL.h("span", { class: "place" }, list.length > 0 && "· ", head && FL.h("span", { class: "place-start truncate" }, FL.h("bdi", { dir: "ltr" }, head)), FL.h("span", { class: "place-end truncate" }, tail)),
     ];
   }
 
@@ -79,11 +79,16 @@ FL.models = (() => {
   /** What stops a model from loading, or null. A cached model with missing files downloads them. */
   const problem = (model) => (model?.kind === "hf_hub" ? null : PROBLEMS[model?.state] || null);
 
-  /** The facts of a model record from /api/models, as short texts. Only what the files say. */
+  const params = (billions) => (billions ? `${billions < 1 ? `${Math.round(billions * 1000)}M` : `${FL.num(billions, 1)}B`} parameters` : null);
+
+  /**
+   * The facts that tell one model from another, as short texts. Adapters of one base have the same size and layers, so
+   * they get the base and the rank. The rest goes in the hover text.
+   */
   function facts(model) {
     return [
-      model.is_lora ? `Adapter${model.base ? ` on ${shortName(model.base)}` : ""}` : model.model_type,
-      size(model.size_bytes),
+      ...(model.is_lora ? [`Adapter${model.base ? ` on ${shortName(model.base)}` : ""}`, model.rank && `rank ${model.rank}`]
+        : [model.model_type, size(model.size_bytes) || params(model.params_b)]),
       model.kind === "hf_hub" && { not_downloaded: "Not downloaded", partial: "Partly downloaded", no_weights: "Weights not downloaded" }[model.state],
     ].filter(Boolean);
   }
@@ -97,7 +102,7 @@ FL.models = (() => {
     return { text: isOffline ? `Can’t reach ${host}` : `${host} gave an error`, detail };
   }
 
-  return { HF_URL, HUB_NAME, parsePath, hostOf, shortName, shortPath, place, placeParts, factLine, problem, facts, elsewhere, sshProblem };
+  return { HF_URL, HUB_NAME, parsePath, hostOf, shortName, shortPath, place, placeParts, factLine, size, params, problem, facts, elsewhere, sshProblem };
 })();
 
 FL.ModelPicker = class ModelPicker {
@@ -212,12 +217,12 @@ FL.ModelPicker = class ModelPicker {
   get value() { return this.ref; }
   set value(ref) { this.show(ref); }
 
-  /** Show a model. `line` is what goes under the name, and `isBad` marks a problem. */
-  show(ref, line = [], isBad = false) {
+  /** Show a model. `line` goes under the name, `more` is only in the hover text, and `isBad` marks a problem. */
+  show(ref, line = [], { isBad = false, more = [] } = {}) {
     const { input, factsLine } = this;
     this.ref = ref;
     const name = ref ? FL.models.shortName(ref) : "";
-    this.field.title = ref;
+    this.field.title = [ref, more.join(" · ")].filter(Boolean).join("\n");
     this.el.classList.toggle("is-filled", Boolean(ref));
     this.copyButton.hidden = !ref;
     if (this.clearButton) this.clearButton.hidden = !ref;
@@ -421,7 +426,7 @@ FL.ModelPicker = class ModelPicker {
     return [
       { name: "Choose folder…", icon: "folder", run: () => this.chooseFolder() },
       hosts.length > 0 && { name: hosts.length === 1 ? `Folders on ${hosts[0].host}` : "SSH machines", icon: "machine", run: () => (hosts.length === 1 ? this.go(`${hosts[0].host}:~/`) : this.showHosts()) },
-      this.ref && { name: where ? "Edit path" : "Edit name", icon: "note", run: () => { this.go(this.ref); this.isTyped = true; } },
+      where && { name: "Edit current path", icon: "note", run: () => { this.go(this.ref); this.isTyped = true; } },
     ].filter(Boolean).map((row) => ({ ...row, key: row.name, isAction: true }));
   }
 
@@ -497,10 +502,9 @@ FL.ModelPicker = class ModelPicker {
     };
   }
 
-  /** The row for a name that was typed in full. Returns null while it is not known if a single word is a folder. */
-  typedRow(text, where, isExact) {
-    const known = where ? { kind: "ssh" } : this.described.get(text);
-    if (!known) {
+  /** What this machine knows about the typed text, or undefined until the answer comes. The list then draws again. */
+  lookUp(text) {
+    if (!this.described.has(text)) {
       const { turn } = this;
       this.timer = setTimeout(async () => {
         const answer = await this.source.api(`/api/models/describe?ref=${encodeURIComponent(text)}`).catch(() => ({ kind: "error" }));
@@ -508,6 +512,12 @@ FL.ModelPicker = class ModelPicker {
         if (turn === this.turn) this.draw({ keep: true });
       }, 120);
     }
+    return this.described.get(text);
+  }
+
+  /** The row for a name that was typed in full. Returns null while it is not known if a single word is a folder. */
+  typedRow(text, where, isExact) {
+    const known = where ? { kind: "ssh" } : this.lookUp(text);
     const isFolder = known?.kind === "local";
     if (!isExact && (!isFolder || known.state === "missing")) return null;
     const { models } = FL;
@@ -577,6 +587,16 @@ FL.ModelPicker = class ModelPicker {
       };
     }
     if (rows.length) return { groups: [{ rows }] };
+    if (host === "local") {
+      const known = this.lookUp(path);
+      if (!known) return { groups: [] };
+      if (known.state === "file") {
+        const isModel = listing.folder && !["not_a_model", "unknown"].includes(listing.folder.state);
+        const parent = base.replace(/(.)\/$/, "$1");
+        const use = isModel && useRow(parent, models.facts(listing.folder), `Use ${models.shortPath(parent)}`);
+        return { message: `“${name}” is a file. Choose the folder of the model.`, isBad: !isModel, groups: [{ rows: use ? [use] : [] }] };
+      }
+    }
     return { message: `There is no folder “${name}” in ${here}`, isBad: true, groups: [] };
   }
 
