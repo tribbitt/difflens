@@ -193,10 +193,11 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .answer-end.is-bad { color: var(--bad); }
 @container answer (max-width: 300px) { .answer-end:not(.is-bad) span { display: none; } }
 .answer-body { flex: 1; min-height: 60px; padding: 12px 14px; overflow: auto; font: var(--fs-body)/20px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
-/* A light tint, so the text stays easy to read when many words are marked. */
+
 :is(.answer-body, .prompt-text) :is(del, ins) { padding: 1px 0; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
-:is(.answer-body, .prompt-text) del { background: color-mix(in srgb, var(--side-a-soft) 60%, transparent); }
-:is(.answer-body, .prompt-text) ins { background: color-mix(in srgb, var(--side-b-soft) 60%, transparent); }
+/* The tint alone is too faint to find a change, so an underline in the model's color marks it too. */
+:is(.answer-body, .prompt-text) del { background: var(--side-a-soft); text-decoration: underline 1.5px var(--side-a); text-underline-offset: 3px; }
+:is(.answer-body, .prompt-text) ins { background: var(--side-b-soft); text-decoration: underline 1.5px var(--side-b); text-underline-offset: 3px; }
 .newline { color: var(--ink-3); }
 /* Without a token section, a long answer may use the height. A short one stays short. */
 .answers-block.is-tall .answer { max-height: none; }

@@ -50,13 +50,14 @@
   /*
    * Divergence. --diverge is for lines, bars and meters, not for text. --heat-1 to --heat-4 are opaque token
    * fills, and level 0 has none. Text on a fill uses --on-heat, or --on-heat-4 on the last one, and has a
-   * contrast of 7:1 or more. For color-blind readers, each fill and --diverge stay apart from --side-b.
+   * contrast of 4.5:1 or more. A fill that is also a chart bar stands out from the panel by 3:1, and two
+   * neighboring steps differ by 1.5:1. For color-blind readers, each fill and --diverge stay apart from --side-b.
    */
   --diverge: light-dark(#c93d78, #dd6396);
   --diverge-soft: light-dark(rgba(201, 61, 120, 0.18), rgba(221, 99, 150, 0.18));
   --heat-1: light-dark(#fde1e9, #482231);
   --heat-2: light-dark(#fbbdd1, #6a2443);
-  --heat-3: light-dark(#f48eb2, #8c2055);
+  --heat-3: light-dark(#f48eb2, #b8386f); /* dark: 3.3:1 on the panels, 2:1 against --heat-2, 4.7:1 under --on-heat */
   --heat-4: light-dark(#932155, #e87da7);
   --on-heat: light-dark(#1b1d21, #eceef2);
   --on-heat-4: light-dark(#ffffff, #17101a);
