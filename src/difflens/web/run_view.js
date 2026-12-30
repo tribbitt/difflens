@@ -962,7 +962,10 @@ FL.RunView = class RunView {
         RunView.returnFocus(this.formReturn);
       } catch (err) {
         button.disabled = false;
-        form.querySelector(".form-error").textContent = err.message;
+        // The server's reason for a pattern that does not compile belongs at the pattern.
+        const isPattern = /This pattern does not work/.test(err.message);
+        form.querySelector(isPattern ? ".check-error" : ".form-error").textContent = err.message;
+        if (isPattern) form.querySelector("[name=check_value]").focus();
       }
     };
     return h("form", { class: "inline-form", onsubmit: submit },
@@ -991,20 +994,12 @@ FL.RunView = class RunView {
 
   /**
    * The check the pin form saves, as the text that api.py reads, or an error for the value field. A check that
-   * needs a value needs one that is not empty, and a pattern must compile. The browser checks the pattern; Python's
-   * named groups are written the Python way, so they are read as the browser's before the test.
+   * needs a value needs one that is not empty. The check runs in Python, so the server says if a pattern works.
    */
   static readCheck(kind, value) {
     if (!kind) return { check: null };
     if (!RunView.CHECKS[kind].hasValue) return { check: kind };
     if (!value.trim()) return { error: kind === "regex" ? "Write a pattern." : "Write the text to look for." };
-    if (kind === "regex") {
-      try {
-        new RegExp(value.replace(/\(\?P</g, "(?<").replace(/\(\?P=(\w+)\)/g, "\\k<$1>"));
-      } catch (err) {
-        return { error: `This pattern does not work: ${err.message.replace(/^Invalid regular expression: \/.*\/\w*: /, "")}` };
-      }
-    }
     return { check: `${kind}:${value}` };
   }
 

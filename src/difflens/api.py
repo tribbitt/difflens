@@ -385,6 +385,10 @@ class PinRequest(BaseModel):
 
 
 def _build_check_from_shorthand(check: str | None) -> list[CheckSpec]:
+    """Build the check of `pin --check` and the pin route. A pattern must compile, because the check runs in Python.
+
+    Raises ValueError with the reason when it does not. Unknown shorthand stays a `contains` check.
+    """
     c = (check or "").strip()
     if not c:
         return []
@@ -397,7 +401,12 @@ def _build_check_from_shorthand(check: str | None) -> list[CheckSpec]:
     if c.startswith("not_contains:"):
         return [CheckSpec(type="not_contains", value=c.split(":", 1)[1], name="not_contains")]
     if c.startswith("regex:"):
-        return [CheckSpec(type="regex", pattern=c.split(":", 1)[1], name="regex")]
+        pattern = c.split(":", 1)[1]
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"This pattern does not work: {exc}") from exc
+        return [CheckSpec(type="regex", pattern=pattern, name="regex")]
     return [CheckSpec(type="contains", value=c, name="contains")]
 
 
@@ -1188,11 +1197,11 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
     def api_pin_prompt(run_id: str, req: PinRequest) -> dict[str, Any]:
         bundle = _load_run_or_404(app.state.store, run_id)
         p = _find_prompt(bundle, req.prompt_id)
-        item = _prompt_item_from_result(
-            p,
-            tag_override=req.tag,
-            extra_checks=_build_check_from_shorthand(req.check),
-        )
+        try:
+            extra_checks = _build_check_from_shorthand(req.check)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_printable(str(exc))) from exc
+        item = _prompt_item_from_result(p, tag_override=req.tag, extra_checks=extra_checks)
         try:
             dest = pin_to_suite_file(req.suite_path, item)
         except (ValueError, OSError) as exc:

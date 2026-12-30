@@ -1223,6 +1223,29 @@ def test_cli_and_api_pin_and_from_run_preserve_original_prompt(
     assert api_row["messages"] == orig.messages
     assert len(api_row["checks"]) == 2
 
+    # Python decides if a pattern works, because the check runs in Python: a Python-only pattern is kept,
+    # and a broken one is refused with the reason and writes nothing.
+    headers = {"X-DiffLens-Token": "tok_pin_123456789012345678901234"}
+    regex_jsonl = tmp_path / "regex_pinned.jsonl"
+    r_ok = client.post("/api/runs/run_orig01/pin", headers=headers, json={"prompt_id": "g1", "suite_path": str(regex_jsonl), "check": r"regex:(?i)\Atokyo\Z"})
+    assert r_ok.status_code == 200, r_ok.text
+    assert json.loads(regex_jsonl.read_text(encoding="utf-8").splitlines()[0])["checks"][-1]["pattern"] == r"(?i)\Atokyo\Z"
+    bad_jsonl = tmp_path / "bad_pinned.jsonl"
+    r_bad = client.post("/api/runs/run_orig01/pin", headers=headers, json={"prompt_id": "g1", "suite_path": str(bad_jsonl), "check": "regex:["})
+    assert r_bad.status_code == 400
+    assert "This pattern does not work" in r_bad.json()["detail"]
+    assert not bad_jsonl.exists()
+    r_cli_bad = runner.invoke(cli_app, ["pin", "run_orig01", "g1", "--suite", str(bad_jsonl), "--check", "regex:[", "--json"])
+    assert r_cli_bad.exit_code != EXIT_OK
+    assert "This pattern does not work" in r_cli_bad.stdout
+    assert not bad_jsonl.exists()
+    # Unknown shorthand stays a contains check, because scripts may depend on it.
+    loose_jsonl = tmp_path / "loose_pinned.jsonl"
+    r_loose = runner.invoke(cli_app, ["pin", "run_orig01", "g1", "--suite", str(loose_jsonl), "--check", "contians:4", "--json"])
+    assert r_loose.exit_code == EXIT_OK, r_loose.stdout
+    loose = json.loads(loose_jsonl.read_text(encoding="utf-8").splitlines()[0])["checks"][-1]
+    assert (loose["type"], loose["value"]) == ("contains", "contians:4")
+
 
 def test_api_p2_8_error_codes_and_engine_cache_key_and_sse_zombie(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
