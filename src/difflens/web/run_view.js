@@ -48,6 +48,10 @@ FL.RunView = class RunView {
     document.addEventListener("keydown", (ev) => this.handleKey(ev), { signal });
     // The hover card does not move with the text under it.
     detail.addEventListener("scroll", FL.hideTip, { signal, passive: true });
+    // The page fades in when a run opens. Parts that open with it do not fade on their own, so there is one fade.
+    this.isSettling = true;
+    container.classList.add("is-settling");
+    requestAnimationFrame(() => requestAnimationFrame(() => { this.isSettling = false; container.classList.remove("is-settling"); }));
     if (run) this.update(run);
   }
 
@@ -157,6 +161,7 @@ FL.RunView = class RunView {
     const hasSummary = story.hasTakeaways || Boolean(remedies);
     // A run that failed or that gave invalid numbers starts open, because its headline is not enough to act on.
     const panel = this.state.panel === undefined ? (run.status === "failed" || story.level === "unreliable" ? "summary" : null) : this.state.panel;
+    this.openPanel = panel;
     // Only notes that stop a run or can change answers. Notes about loading or training are in the panel, without a count.
     const { counts: notes } = FL.explain.summarizePreflight(run.preflight);
     const warnings = run.preflight ? notes.blocks + notes.comparison : 0;
@@ -177,8 +182,8 @@ FL.RunView = class RunView {
           run.status === "queued" && this.isLiveHost && h("button", { type: "button", class: "btn", onclick: (ev) => { ev.currentTarget.disabled = true; this.cancelRun(); } }, "Cancel run"),
           canRerun && h("button", { type: "button", class: "story-tab", title: `Run ${plural(broke, "prompt")} again with the same settings`, onclick: () => this.host.onRerunRegressions(run.run_id) }, "Re-run regressions"),
           warnings > 0 && tab("setup", "Setup", warnings), tab("summary", hasSummary ? "Summary" : "Run details"))),
-      panel === "setup" && h("div", { class: "story-panel" }, this.setupNotes()),
-      panel === "summary" && h("div", { class: "story-panel" },
+      panel === "setup" && h("div", { class: `story-panel ${this.isPanelEntering ? "is-entering" : ""}` }, this.setupNotes()),
+      panel === "summary" && h("div", { class: `story-panel ${this.isPanelEntering ? "is-entering" : ""}` },
         story.takeaways.length > 0 && h("ul", { class: "takeaways" }, story.takeaways.map((item) => h("li", null, point(item)))),
         remedies,
         hasSummary ? h("details", { class: "fold", open: this.isRunDetailsOpen, ontoggle: (ev) => { this.isRunDetailsOpen = ev.target.open; } }, h("summary", null, icon("chevron", "twist"), "Run details"), this.runDetails()) : this.runDetails()));
@@ -186,14 +191,13 @@ FL.RunView = class RunView {
   }
 
   /** Open one part under the story strip, or none. A part that closes plays its way out first. `from` is the key of the tab that was used. */
-  async setPanel(panel, from = null) {
-    const open = this.els.story.querySelector(".story-panel");
+  setPanel(panel, from = null) {
     this.state.panel = panel;
-    if (open && !panel) {
-      await FL.leave(open);
-      if (this.state.panel !== panel) return; // opened again in the meantime
-    }
+    // It opens at its full size at once, and only its content fades in. It closes at once.
+    this.isPanelEntering = Boolean(panel);
+    if (panel) this.lastOpened = "panel";
     this.renderStory();
+    this.isPanelEntering = false;
     // A click in Safari does not focus a button, so name the tab and do not count on the focus being there.
     if (from) this.els.story.querySelector(`[data-panel="${from}"]`)?.focus({ preventScroll: true });
   }
@@ -464,7 +468,7 @@ FL.RunView = class RunView {
       this.editing = null;
       this.els.detail.scrollTop = 0;
       this.renderDetail();
-      RunView.fadeIn(this.els.detail);
+      RunView.fadeIn(this.els.detail, this);
       this.autoOpenXray();
       if (matchMedia("(max-width: 760px)").matches) this.els.detail.scrollIntoView();
     }
@@ -783,7 +787,7 @@ FL.RunView = class RunView {
     if (!list.length) {
       const top = explain.rankedTokens(this.prompt, this.run)[0];
       FL.fill(this.momentsBox, top && h("p", { class: "calm" }, "No big differences",
-        h("button", { type: "button", class: "btn calm-open", "data-pos": top.token.pos, onclick: () => this.openToken(top.ref) }, icon("layers"), `Inspect token ${top.token.pos + 1}`)));
+        h("button", { type: "button", class: "btn calm-open", "data-pos": top.token.pos, onclick: (ev) => this.openToken(top.ref, { anchor: ev.currentTarget }) }, icon("layers"), `Inspect token ${top.token.pos + 1}`)));
       this.markMoment();
       return;
     }
@@ -803,7 +807,7 @@ FL.RunView = class RunView {
         return h("button", {
           type: "button", class: `moment ${isFirst ? "is-first" : ""}`, "aria-label": `Token ${t.pos + 1}. ${what}. ${insights.plainText(entry.headline)} ${entry.level.klText}. ${action(entry)}.`,
           title: `Token ${t.pos + 1}: ${what.toLowerCase()}, ${entry.level.klText}. ${form} ${action(entry)}.`, "data-pos": t.pos,
-          "aria-current": String(this.isXrayOpen && t.pos === this.state.pos), onclick: () => this.openToken(entry.ref),
+          "aria-current": String(this.isXrayOpen && t.pos === this.state.pos), onclick: (ev) => this.openToken(entry.ref, { anchor: ev.currentTarget }),
         }, h("span", { class: "moment-rank" }, rank), h("span", { class: "moment-pair" }, pair), entry.isReady && h("span", { class: "moment-saved", role: "img", title: action(entry), "aria-label": action(entry) }, icon("layers")));
       })));
   }
@@ -1045,8 +1049,9 @@ FL.RunView = class RunView {
       if (box.top < 0 || box.bottom > innerHeight) el.scrollIntoView({ block: "center" });
       return;
     }
-    if (box.top >= view.top + 24 && box.bottom <= view.bottom - 24) return;
-    pane.scrollTop += box.height > view.height / 2 ? box.top - view.top - 24 : (box.top + box.bottom - view.top - view.bottom) / 2;
+    // Only as far as needed, so the rest of the pane moves as little as it can.
+    if (box.top < view.top + 24) pane.scrollTop -= view.top + 24 - box.top;
+    else if (box.bottom > view.bottom - 24) pane.scrollTop += Math.min(box.bottom - view.bottom + 24, box.top - view.top - 24);
   }
 
   /** Mark the token that the X-ray shows. A button that would open that same token again hides. */
@@ -1121,29 +1126,60 @@ FL.RunView = class RunView {
    * The panel takes width from the prompt, so its text wraps again. `anchor` stays where it was on the screen, so the
    * token that the user clicked does not move away under the pointer.
    */
-  setXrayOpen(isOpen, anchor = this.tokenEls?.get(this.state.pos)) {
+  setXrayOpen(isOpen, anchor = this.tokenEls?.get(this.state.pos), { anchorTop = null } = {}) {
     if (this.isXrayOpen === isOpen) return;
     const pane = this.els.detail;
+    const panel = this.els.xray;
     const view = anchor?.isConnected && pane.getBoundingClientRect();
     const top = view && anchor.getBoundingClientRect().top;
     const isInView = view && top >= view.top && top <= view.bottom;
+    // On the way out the panel leaves the layout at once, so the prompt takes its new width, and fades where it was,
+    // over the prompt and without taking clicks. A new open during that fade takes it back.
+    const box = !isOpen && !panel.hidden && !this.isSettling && panel.getBoundingClientRect();
+    const outer = box && panel.parentElement.getBoundingClientRect();
+    const turn = (this.xrayTurn = (this.xrayTurn || 0) + 1);
+    panel.classList.remove("is-leaving");
+    panel.removeAttribute("style");
     this.isXrayOpen = isOpen;
+    if (isOpen) this.lastOpened = "xray";
+    this.xray.skipFade = isOpen; // the panel has its own fade in, so its content does not fade again
     this.root.classList.toggle("has-xray", isOpen);
-    this.els.xray.hidden = !isOpen;
-    if (isInView) pane.scrollTop += anchor.getBoundingClientRect().top - top;
+    if (box) {
+      Object.assign(panel.style, { position: "absolute", "z-index": 20, top: `${box.top - outer.top}px`, left: `${box.left - outer.left}px`, width: `${box.width}px`, height: `${box.height}px` });
+      FL.leave(panel).then(() => {
+        if (this.xrayTurn !== turn) return;
+        panel.hidden = true;
+        panel.classList.remove("is-leaving");
+        panel.removeAttribute("style");
+      });
+    } else {
+      panel.hidden = !isOpen;
+    }
+    if (isInView) pane.scrollTop += anchor.getBoundingClientRect().top - (anchorTop ?? top);
     this.host.onXray?.(isOpen);
     if (!isOpen) this.markMoment();
   }
 
   /** Open the X-ray for a token, such as "g2.b.t0". Its odds show at once. Its layers load if they are not saved. */
-  openToken(ref) {
+  /**
+   * `anchor` is what the user clicked, such as a chip. It stays where it is while the panel opens, and the token text
+   * scrolls only as far as needed. Closing the panel puts it back, unless the user scrolled in between.
+   */
+  openToken(ref, { anchor = null } = {}) {
     const [, promptId, side, pos] = String(ref).match(/^(.+)\.([ab])\.t(\d+)$/) || [];
     const prompt = this.promptById(promptId);
     if (!prompt?.lockstep_tokens?.some((t) => t.pos === Number(pos)) || (prompt.lockstep_source === "a" ? "a" : "b") !== side) return;
-    if (!this.isXrayOpen) this.xrayReturn = RunView.focusTarget(document.activeElement, this.els.detail, ".stream");
+    const wasOpen = this.isXrayOpen;
+    if (!wasOpen) {
+      this.xrayReturn = RunView.focusTarget(document.activeElement, this.els.detail, ".stream");
+      RunView.canAutoOpen = true; // opened again by the user, so it may open by itself again
+    }
     if (promptId !== this.state.promptId) this.selectPrompt(promptId);
-    this.setXrayOpen(true, this.tokenEls?.get(Number(pos)));
+    const place = anchor?.isConnected ? anchor : this.tokenEls?.get(Number(pos));
+    if (!wasOpen) this.xrayPlace = place && { el: place, top: place.getBoundingClientRect().top };
+    this.setXrayOpen(true, place);
     this.setToken(Number(pos), { reveal: true });
+    if (this.xrayPlace && !wasOpen) this.xrayPlace.scrollTop = this.els.detail.scrollTop;
     this.host.onSelect?.(promptId, ref);
     if (!this.internalsOf(ref)) this.xray.load();
   }
@@ -1176,7 +1212,10 @@ FL.RunView = class RunView {
     this.xray.cancelRequest();
     this.xray.rebranch = null;
     const isLost = this.els.xray.contains(document.activeElement) || document.activeElement === document.body;
-    this.setXrayOpen(false);
+    const place = this.xrayPlace;
+    this.xrayPlace = null;
+    if (place?.el.isConnected && place.scrollTop === this.els.detail.scrollTop) this.setXrayOpen(false, place.el, { anchorTop: place.top });
+    else this.setXrayOpen(false);
     if (isLost) RunView.returnFocus(this.xrayReturn || RunView.focusTarget(null, this.els.detail, ".stream"));
     this.host.onSelect?.(this.state.promptId, null);
     return true;
@@ -1251,7 +1290,8 @@ FL.RunView = class RunView {
    * A short fade for content that changed in place, with the time of --enter, which is 0 for reduced motion. It starts
    * visible, so it never hides what the user asked for.
    */
-  static fadeIn(el) {
+  static fadeIn(el, view = null) {
+    if (view?.isSettling) return;
     // Read once: reading a style after the content changed would make the browser work it all out at once.
     if (!RunView.enter) {
       const [time, ...ease] = getComputedStyle(document.documentElement).getPropertyValue("--enter").trim().split(" ");
@@ -1293,7 +1333,13 @@ FL.RunView = class RunView {
     const isForm = FL.isTyping(ev.target);
     const isControl = ev.target.closest?.("button, summary, a, input");
     const act = {
-      Escape: (this.xray.rebranch || this.state.form || this.isXrayOpen) && (() => { if (this.xray.closeRebranch()) return; if (this.state.form) this.toggleForm(this.state.form); else this.closeXray(); }),
+      // The last thing that opened closes first: the Try token form, a form, then a story panel or the X-ray.
+      Escape: (this.xray.rebranch || this.state.form || this.openPanel || this.isXrayOpen) && (() => {
+        if (this.xray.closeRebranch()) return;
+        if (this.state.form) this.toggleForm(this.state.form);
+        else if (this.openPanel && (this.lastOpened === "panel" || !this.isXrayOpen)) this.setPanel(null, this.openPanel);
+        else this.closeXray();
+      }),
       j: () => this.stepPrompt(1), k: () => this.stepPrompt(-1),
       n: () => this.stepDisagreement(1), p: () => this.stepDisagreement(-1),
       ArrowLeft: this.tokens.length && (() => this.stepToken(-1)), ArrowRight: this.tokens.length && (() => this.stepToken(1)),

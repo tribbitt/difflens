@@ -89,7 +89,9 @@ FL.XrayPanel = class XrayPanel {
         h("div", { class: "spacer" }),
         h("button", { type: "button", class: "btn btn-quiet", title: "Copy Python code that repeats this measurement", onclick: () => this.copySnippet(ref) }, icon("copy"), "Copy Python")));
     if (scroll) this.el.querySelector(".xray-body").scrollTop = scroll; // a new panel starts at the top, and a write would lay out the page
-    if (!isSameToken) FL.RunView.fadeIn(this.el.querySelector(".xray-body"));
+    // Only a change of token in an open panel fades. A panel that opens has its own fade.
+    if (!isSameToken && !this.skipFade) FL.RunView.fadeIn(this.el.querySelector(".xray-body"), view);
+    this.skipFade = false;
   }
 
   section(title, { technical, help, control }, ...body) {

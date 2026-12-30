@@ -63,8 +63,8 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
   background: linear-gradient(transparent, var(--bg-panel) 70%) bottom / 100% 28px no-repeat local,
     linear-gradient(transparent, var(--line-strong)) bottom / 100% 16px no-repeat scroll;
 }
-.story-panel { --rise: -4px; transition: opacity var(--enter), translate var(--enter); }
-@starting-style { .story-panel { opacity: 0; translate: 0 var(--rise); } }
+.story-panel.is-entering > * { transition: opacity var(--enter); }
+@starting-style { .story-panel.is-entering > * { opacity: 0; } }
 .takeaways { display: grid; gap: 2px; }
 .takeaways li { display: grid; grid-template-columns: 12px minmax(0, 1fr); max-width: 1120px; }
 .takeaways li::before { content: ""; width: 4px; height: 4px; margin-top: 8px; background: var(--ink-3); border-radius: 50%; }
@@ -284,8 +284,10 @@ rt { padding: 0 2px 5px; white-space: nowrap; font: var(--fs-small)/1 var(--mono
 /* ---- X-ray panel */
 
 .xray { display: flex; flex-direction: column; background: var(--bg-panel); border-left: 1px solid var(--line); }
-.xray { transition: opacity var(--enter), translate var(--enter); }
+/* In: a fade and 8px. Out: run_view.js plays FL.leave, a fade only. While a run opens, the page fade is the only one. */
+.xray { --rise: 0px; transition: opacity var(--enter), translate var(--enter); }
 @starting-style { .xray { opacity: 0; translate: 8px 0; } }
+.is-settling .xray { transition: none; }
 .xray-head { display: flex; align-items: center; gap: var(--s2); flex: none; min-height: 46px; padding: var(--s2) var(--s2) var(--s2) var(--s4); background: var(--bg-panel); border-bottom: 1px solid var(--line); }
 .xray-head h2 { font-size: var(--fs-title); }
 .xray-back { display: none; min-width: 0; max-width: 45%; margin-left: calc(-1 * var(--s2)); padding: 0 var(--s2) 0 var(--s1); }
