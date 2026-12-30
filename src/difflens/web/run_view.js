@@ -215,7 +215,7 @@ FL.RunView = class RunView {
       counts.fixed > 0 && stat(counts.fixed, "fixed", "Failed in A, passed in B", "is-good", "fixed"),
       counts.both_failed > 0 && stat(counts.both_failed, "both failed", "Failed in A and in B", "", "both_failed"),
       counts.changed > 0 && stat(counts.changed, "changed", "The answers differ", "", "changed"),
-      median !== null && stat(...[[null, "No difference"], ["Tiny", "difference"], ["Noticeable", "difference"], ["Strong", "difference"], ["Completely", "different"]][level.step],
+      median !== null && stat(...[[null, "No difference"], ["Tiny", "difference"], ["Noticeable", "difference"], ["Strong", "difference"]][level.step],
         `Typical prompt: ${level.label.toLowerCase()}, median ${level.klText}`, level.step ? "" : "is-zero"));
   }
 
@@ -663,21 +663,20 @@ FL.RunView = class RunView {
 
     // One key for the chart and the text, next to the chart, because both use the same colors.
     const legend = h("div", { class: "legend" },
-      [[2, "is-moderate", "Noticeable"], [3, "is-large", "Strong"], [4, "is-extreme", "Different choice"]]
-        .filter(([step]) => levels.has(step)).map(([, cls, text]) => h("span", { class: "legend-item" }, h("i", { class: `swatch tok ${cls}` }), text)),
+      [[2, "is-moderate", "Noticeable"], [3, "is-large", "Strong"]]
+        .filter(([step]) => levels.has(step)).map(([, cls, text]) => h("span", { class: "legend-item", title: `${text} difference in the odds for the next token` }, h("i", { class: `swatch tok ${cls}` }), text)),
       levels.has(null) && h("span", { class: "legend-item" }, h("i", { class: "swatch tok is-unknown" }), "Not measured"),
-      steps > 0 && [
-        !isFlat && h("span", { class: "legend-item", title: "The models put different tokens first" }, h("i", { class: "swatch is-flip-tick" }), "Flip"),
-        h("span", { class: "legend-item" }, h("span", { class: "legend-rt" }, "Small text"), ` above: ${other}'s first choice`)]);
+      steps > 0 && h("span", { class: "legend-item", title: `The models put different tokens first. ${other}'s first choice shows in small type above the token.` },
+        h("i", { class: "swatch is-flip-tick" }), "Disagreement"));
     const scale = `Each bar is one token. In a narrow chart, one bar can stand for a few tokens next to each other and shows the largest. The height is the KL on a square-root scale, full at KL ${insights.KL_FULL}.`;
 
     const node = h("section", { class: `block tokens-block is-from-${this.side}` },
       this.sectionHead(["Token agreement ", h("span", { class: "agreement" }, explain.agreement(p).text, mean.kl !== null && h("span", { class: "muted", title: `${mean.label}. ${mean.detail}` }, ` · KL ${kl(mean.kl)}`))], "lockstep",
         reasoning && h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: skipThink, onchange: (ev) => this.setView({ skipThink: ev.target.checked }) }), "Skip reasoning"),
         steps > 0 && h("div", { class: "stepper" },
-          h("button", { type: "button", class: "btn btn-icon", title: "Jump to previous token where models disagreed (p)", "aria-label": "Previous flip", onclick: () => this.stepDisagreement(-1) }, icon("chevron", "is-left")),
-          this.stepLabel = h("span", { "aria-live": "polite", title: "A flip is a token where models disagreed" }),
-          h("button", { type: "button", class: "btn btn-icon", title: "Jump to next token where models disagreed (n)", "aria-label": "Next flip", onclick: () => this.stepDisagreement(1) }, icon("chevron")))),
+          h("button", { type: "button", class: "btn btn-icon", title: "Previous disagreement (p)", "aria-label": "Previous disagreement", onclick: () => this.stepDisagreement(-1) }, icon("chevron", "is-left")),
+          this.stepLabel = h("span", { "aria-live": "polite", title: "Tokens where the models put different tokens first" }),
+          h("button", { type: "button", class: "btn btn-icon", title: "Next disagreement (n)", "aria-label": "Next disagreement", onclick: () => this.stepDisagreement(1) }, icon("chevron")))),
       h("p", { class: "guide-note" }, explain.lockstepContext(p, this.run)),
       reasoning && charts.headline(reasoning),
       (this.trace || legend.childElementCount > 0) && h("div", { class: "trace" }, h("div", { class: "trace-head" }, this.trace && h("span", { class: "trace-title", title: scale }, "Difference by token"), legend), this.trace),
@@ -896,7 +895,7 @@ FL.RunView = class RunView {
     if (!this.stepLabel) return;
     const list = this.tokens.filter((t) => this.isDisagreement(t));
     const at = list.findIndex((t) => t.pos === this.state.pos);
-    this.stepLabel.textContent = at < 0 ? FL.plural(list.length, "flip") : `Flip ${at + 1} of ${list.length}`;
+    this.stepLabel.textContent = at < 0 ? FL.plural(list.length, "disagreement") : `Disagreement ${at + 1} of ${list.length}`;
   }
 
   stepToken(dir) {
@@ -919,7 +918,7 @@ FL.RunView = class RunView {
       const found = next(list[i], dir > 0 ? -1 : Infinity);
       if (found) { this.selectPrompt(list[i].prompt_id); this.setToken(found.pos, { reveal: true, card: !this.isXrayOpen }); return; }
     }
-    this.notify(dir > 0 ? "No more flips" : "No earlier flips");
+    this.notify(dir > 0 ? "No more disagreements" : "No earlier disagreements");
   }
 
   // ---------------------------------------------------------------- X-ray panel
@@ -1041,7 +1040,7 @@ FL.RunView = class RunView {
   static MARK_OVERLAP = 0.25;
 
   static KEYS = [
-    ["j / k", "Next or previous prompt"], ["n / p", "Next or previous flip, where models disagreed"], ["← / →", "Move by one token, or by one layer in a chart"],
+    ["j / k", "Next or previous prompt"], ["n / p", "Next or previous disagreement, where the models put different tokens first"], ["← / →", "Move by one token, or by one layer in a chart"],
     ["i", "Open or close the X-ray"], ["Enter", "X-ray the selected token"], ["e", "Try another token (in the X-ray)"],
     ["x", "Pin the prompt to a suite file"], ["a", "Annotate the prompt"], ["Esc", "Close the open form or panel"],
   ];

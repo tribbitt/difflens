@@ -216,16 +216,15 @@ FL.explain = (() => {
     { key: "identical", step: 0, label: "Practically identical", shortLabel: "Identical", tintClass: "", detail: "The predictions match so closely that the difference does not matter." },
     { key: "tiny", step: 1, label: "Tiny nudge", shortLabel: "Tiny", tintClass: "", detail: "The odds moved a little. The top choice almost never changes at this size." },
     { key: "noticeable", step: 2, label: "Noticeable shift", shortLabel: "Noticeable", tintClass: "is-moderate", detail: "The odds clearly moved. The top choice sometimes changes." },
-    { key: "strong", step: 3, label: "Strong disagreement", shortLabel: "Strong", tintClass: "is-large", detail: "The models give very different odds for the next token." },
-    { key: "different", step: 4, label: "Completely different choice", shortLabel: "Different", tintClass: "is-extreme", detail: "Model A had a clear favorite, and Model B put another token first." },
+    { key: "strong", step: 3, label: "Strong difference", shortLabel: "Strong", tintClass: "is-large", detail: "The models give very different odds for the next token." },
   ];
   const UNMEASURED = { key: "unmeasured", step: null, label: "Not measured", shortLabel: "Not measured", tintClass: "is-unknown", detail: "This comparison has no per-token scores.", kl: null, klText: "–" };
   const INVALID = { key: "invalid", step: null, label: "Invalid numbers", shortLabel: "Invalid", tintClass: "is-unknown", detail: "A model gave NaN or Inf here, so its odds are not real.", kl: null, klText: "–" };
 
   /**
-   * A KL value in words. This is the only KL scale in the app. `step` is 0 to 4 (use it for `data-level`), or
-   * null when there is no usable number. Pass `token` to describe one token: a high KL alone does not mean
-   * that the choice changed, so the top step needs a confident flip. Do not pass it for a mean.
+   * A KL value in words. This is the only KL scale in the app. `step` is 0 to 3, or null when there is no usable
+   * number. The level is only about the odds. Whether the models put different tokens first is a separate fact
+   * (a disagreement, `is_rank1_flip`). Pass `token` to describe one token, so the detail can say both.
    */
   function explainDivergenceLevel(value, { token = null, noiseFloor = 0 } = {}) {
     if ((value === null || value === undefined) && !token) return { ...UNMEASURED };
@@ -234,9 +233,10 @@ FL.explain = (() => {
     if (value <= Math.max(noiseFloor || 0, KL_FLOOR)) level = LEVELS[0];
     else if (value < KL_TINY) level = LEVELS[1];
     else if (value < KL_STRONG) level = LEVELS[2];
-    else if (token?.is_confident_flip) level = LEVELS[4];
-    const sameTop = token && !token.is_rank1_flip && level.step === 3;
-    return { ...level, ...(sameTop && { detail: "Both models put the same token first, but with very different confidence." }), kl: value, klText: `KL ${klNumber(value)}` };
+    const detail = token && level.step === 3 && (token.is_rank1_flip
+      ? "The models give very different odds, and put different tokens first."
+      : "Both models put the same token first, but with very different confidence.");
+    return { ...level, ...(detail && { detail }), kl: value, klText: `KL ${klNumber(value)}` };
   }
 
   /** The level of a whole prompt, from its mean KL. */
@@ -636,11 +636,11 @@ FL.explain = (() => {
   /** Text of the "?" cards. `technical` is the name that experts and the CLI use. */
   const GLOSSARY = {
     token: { title: "Token", text: "The unit a model reads and writes: a word, a piece of a word, or a symbol.", technical: "Token" },
-    lockstep: { title: "Token agreement", text: "Both models read the same text. This counts how often they would pick the same next token. KL is the average difference in their odds. 0 is the same.", technical: "Teacher forcing, mean KL(A‖B)" },
+    lockstep: { title: "Token agreement", text: "Both models read the same text. The count is how often they put the same token first. Where they did not, that is a disagreement, and the other model's first choice shows in small type above the token. The color and KL show how far apart their odds are. 0 is the same.", technical: "Teacher forcing, mean KL(A‖B)" },
     answers: { title: "Answers", text: "What each model wrote on its own. One early difference can lead to a very different answer, so small changes can look large here.", technical: "Free-run generation" },
     kl: { title: "Difference level", text: "How different the two models' odds for the next token are. 0 is the same. It can be high when both still choose the same token, if one is much less sure.", technical: "KL divergence, KL(A‖B)" },
     floor: { title: "Practically identical", text: "DiffLens treats a KL of 0.001 or less as no difference.", technical: "Noise floor" },
-    disagreement: { title: "Disagreement", text: "The models put different tokens first. It counts as strong when model A had a clear favorite.", technical: "Rank-1 flip, confident flip" },
+    disagreement: { title: "Disagreement", text: "The models put different tokens first. In the text, the other model's first choice shows in small type above the token.", technical: "Rank-1 flip" },
     xray: { title: "X-ray", text: "What happens inside both models at one token. It shows where a difference is visible. It does not prove what caused it.", technical: "Internals, observational evidence" },
     layers: { title: "Layer by layer", text: "What the model would choose if it stopped after each layer. Early layers are a rough guide, because the model is not finished there.", technical: "Logit lens, delta logit lens" },
     split: { title: "Split", text: "The first layer from which the two models lean toward different tokens, and stay that way until the last layer.", technical: "Sign change in the logit lens gap" },

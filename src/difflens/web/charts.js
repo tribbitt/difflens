@@ -78,7 +78,7 @@ FL.charts = (() => {
   }
 
   /** Class of a bar or a token fill for each step of the KL scale. The first two steps have none. */
-  const LEVEL_CLASS = ["is-small", "is-small", "is-moderate", "is-large", "is-extreme"];
+  const LEVEL_CLASS = ["is-small", "is-small", "is-moderate", "is-large"];
 
   /**
    * Difference at each token of a prompt, on the fixed KL scale. A long text is put in bins, and each bin shows its
