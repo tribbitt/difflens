@@ -1,0 +1,612 @@
+"""Pillar 2a: Zero-GPU results diffing from saved JSONL evals and rollout outputs."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Any, Literal
+
+from difflens.checks import (
+    compute_check_delta,
+    compute_triage_score,
+    detect_loop,
+    evaluate_checks,
+    load_suite,
+    segment_completion,
+    summarize_coverage_and_verdict,
+)
+from difflens.schemas import (
+    CheckOutcome,
+    ModelRef,
+    PromptDiffResult,
+    PromptItem,
+    RunBundle,
+    RunProgress,
+    SamplingConfig,
+    ThresholdConfig,
+)
+from difflens.specs import compute_run_fingerprint
+
+StopReason = Literal["eos", "max_tokens", "loop", "unknown"]
+
+_ID_KEYS = ("id", "prompt_id", "task_id", "doc_id", "index")
+_PROMPT_KEYS = ("prompt", "input", "question")
+_OUTPUT_KEYS = ("output", "response", "completion", "prediction", "text", "generation")
+_SAMPLE_LIST_KEYS = ("samples", "generations")
+_PASS_KEYS = ("passed", "correct", "is_correct", "exact_match", "score")
+_STOP_KEYS = ("stop_reason", "finish_reason")
+_TOKEN_RE = re.compile(r"\w+|[^\w\s]", re.UNICODE)
+
+
+def _first_present(row: dict[str, Any], keys: tuple[str, ...]) -> tuple[bool, Any]:
+    for k in keys:
+        if k in row and row[k] is not None:
+            return True, row[k]
+    return False, None
+
+
+def _normalize_stop_reason(raw: Any) -> StopReason:
+    if raw is None:
+        return "unknown"
+    s = str(raw).strip().lower()
+    if s in {"eos", "stop", "end_turn", "stop_sequence", "eot", "completed"}:
+        return "eos"
+    if s in {"max_tokens", "length", "max_length", "truncated", "token_limit"}:
+        return "max_tokens"
+    if s in {"loop", "repetition", "repeat_loop"}:
+        return "loop"
+    return "unknown"
+
+
+def _normalize_passed(val: Any) -> bool | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return float(val) >= 0.5
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"true", "1", "yes", "pass", "passed"}:
+            return True
+        if low in {"false", "0", "no", "fail", "failed"}:
+            return False
+        try:
+            return float(low) >= 0.5
+        except ValueError:
+            return None
+    return None
+
+
+def _format_messages(messages: Any) -> str:
+    if not isinstance(messages, list):
+        return ""
+    parts: list[str] = []
+    for m in messages:
+        if isinstance(m, dict):
+            parts.append(f"{m.get('role', 'user')}: {m.get('content', '')}")
+        else:
+            parts.append(str(m))
+    return "\n".join(parts)
+
+
+def _normalize_sample_entry(entry: Any) -> dict[str, Any]:
+    if isinstance(entry, str):
+        return {"output": entry, "passed": None, "stop_reason": "unknown"}
+    if isinstance(entry, dict):
+        has_out, out_val = _first_present(entry, _OUTPUT_KEYS)
+        has_pass, pass_val = _first_present(entry, _PASS_KEYS)
+        has_stop, stop_val = _first_present(entry, _STOP_KEYS)
+        return {
+            "output": str(out_val) if has_out else "",
+            "passed": _normalize_passed(pass_val) if has_pass else None,
+            "stop_reason": _normalize_stop_reason(stop_val) if has_stop else "unknown",
+        }
+    return {"output": str(entry), "passed": None, "stop_reason": "unknown"}
+
+
+def load_results_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Load and normalize an eval/rollout JSONL file with flexible key mapping."""
+    p = Path(path)
+    rows: list[dict[str, Any]] = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        raw = json.loads(line)
+        if not isinstance(raw, dict):
+            continue
+
+        has_id, id_val = _first_present(raw, _ID_KEYS)
+        pid = str(id_val) if has_id else None
+
+        has_prompt, prompt_val = _first_present(raw, _PROMPT_KEYS)
+        messages = raw.get("messages") if isinstance(raw.get("messages"), list) else None
+        prompt_explicit = str(prompt_val) if has_prompt else None
+        if has_prompt:
+            prompt_text = str(prompt_val)
+        elif messages is not None:
+            prompt_text = _format_messages(messages)
+        else:
+            prompt_text = ""
+
+        has_out, out_val = _first_present(raw, _OUTPUT_KEYS)
+        samples_raw: list[Any] | None = None
+        for sk in _SAMPLE_LIST_KEYS:
+            if isinstance(raw.get(sk), list):
+                samples_raw = raw[sk]
+                break
+
+        samples: list[dict[str, Any]] = (
+            [_normalize_sample_entry(s) for s in samples_raw] if samples_raw is not None else []
+        )
+
+        if has_out:
+            output_text = str(out_val)
+        elif samples:
+            output_text = samples[0]["output"]
+        else:
+            output_text = ""
+
+        has_pass, pass_val = _first_present(raw, _PASS_KEYS)
+        passed = _normalize_passed(pass_val) if has_pass else None
+
+        has_stop, stop_val = _first_present(raw, _STOP_KEYS)
+        stop_reason: StopReason = _normalize_stop_reason(stop_val) if has_stop else "unknown"
+        if stop_reason == "unknown" and samples and samples[0]["stop_reason"] != "unknown":
+            stop_reason = samples[0]["stop_reason"]
+
+        raw_tag = raw.get("tag")
+        tag = raw_tag if raw_tag in {"target", "guard", "neutral"} else None
+        category = str(raw["category"]) if raw.get("category") is not None else None
+
+        token_count: int | None = None
+        for tk in ("token_count", "completion_tokens", "output_tokens"):
+            if isinstance(raw.get(tk), int):
+                token_count = int(raw[tk])
+                break
+
+        k_explicit: int | None = None
+        for kk in ("k_samples", "k", "n_samples"):
+            if isinstance(raw.get(kk), int) and raw[kk] > 0:
+                k_explicit = int(raw[kk])
+                break
+
+        pass_count_explicit: int | None = None
+        if isinstance(raw.get("pass_count"), int):
+            pass_count_explicit = int(raw["pass_count"])
+
+        rows.append(
+            {
+                "id": pid,
+                "prompt": prompt_text,
+                "prompt_explicit": prompt_explicit,
+                "messages": messages,
+                "output": output_text,
+                "samples": samples,
+                "passed": passed,
+                "stop_reason": stop_reason,
+                "tag": tag,
+                "category": category,
+                "token_count": token_count,
+                "k_explicit": k_explicit,
+                "pass_count_explicit": pass_count_explicit,
+                "raw": raw,
+            }
+        )
+    return rows
+
+
+def _approx_token_count(text: str) -> int:
+    if not text:
+        return 0
+    return len(_TOKEN_RE.findall(text))
+
+
+def _lexical_calibrated_divergence(text_a: str, text_b: str) -> float:
+    """Lexical divergence proxy (Jaccard + sequence edit distance) mapped to [0, 10]."""
+    toks_a = _TOKEN_RE.findall(text_a.lower())
+    toks_b = _TOKEN_RE.findall(text_b.lower())
+    if not toks_a and not toks_b:
+        return 0.0
+    if not toks_a or not toks_b:
+        return 10.0
+
+    set_a, set_b = set(toks_a), set(toks_b)
+    jaccard_dist = 1.0 - (len(set_a & set_b) / max(1, len(set_a | set_b)))
+    seq_dist = 1.0 - SequenceMatcher(None, toks_a, toks_b).ratio()
+    combined = 0.5 * jaccard_dist + 0.5 * seq_dist
+    return round(min(10.0, max(0.0, combined * 10.0)), 3)
+
+
+def _evaluate_side(
+    row: dict[str, Any],
+    suite_item: PromptItem | None,
+) -> tuple[str, StopReason, list[CheckOutcome], bool | None, int, int | None]:
+    """Evaluate text, stop reason, checks, and optional k-sample pass counts for one side."""
+    text: str = row["output"]
+    stop_reason: StopReason = row["stop_reason"]
+    if detect_loop(text):
+        stop_reason = "loop"
+
+    suite_checks = suite_item.checks if suite_item else []
+    check_outcomes, suite_passed = evaluate_checks(suite_checks, text, stop_reason)
+
+    explicit_passed: bool | None = row["passed"]
+    if explicit_passed is not None:
+        check_outcomes = [
+            CheckOutcome(name="jsonl_passed", passed=explicit_passed, detail="from results JSONL"),
+            *check_outcomes,
+        ]
+
+    samples: list[dict[str, Any]] = row["samples"]
+    k_samples = max(len(samples), row["k_explicit"] or 1)
+    pass_count: int | None = None
+
+    if samples and len(samples) >= 2:
+        sample_passes: list[bool] = []
+        any_sample_eval = False
+        for s in samples:
+            s_text = s["output"]
+            s_stop: StopReason = s["stop_reason"]
+            if detect_loop(s_text):
+                s_stop = "loop"
+            _, s_suite_ok = evaluate_checks(suite_checks, s_text, s_stop)
+            s_explicit_ok: bool | None = s["passed"]
+            if s_explicit_ok is not None and s_suite_ok is not None:
+                sample_passes.append(s_explicit_ok and s_suite_ok)
+                any_sample_eval = True
+            elif s_explicit_ok is not None:
+                sample_passes.append(s_explicit_ok)
+                any_sample_eval = True
+            elif s_suite_ok is not None:
+                sample_passes.append(s_suite_ok)
+                any_sample_eval = True
+        if any_sample_eval:
+            pass_count = sum(1 for ok in sample_passes if ok)
+    elif row["pass_count_explicit"] is not None:
+        pass_count = row["pass_count_explicit"]
+
+    if explicit_passed is not None and suite_passed is not None:
+        passed: bool | None = explicit_passed and suite_passed
+    elif explicit_passed is not None:
+        passed = explicit_passed
+    elif suite_passed is not None:
+        passed = suite_passed
+    elif pass_count is not None:
+        passed = (pass_count * 2) >= k_samples
+    else:
+        passed = None
+
+    # If k>=2 samples were scored and row had no top-level passed flag, let pass_count drive passed
+    if samples and len(samples) >= 2 and pass_count is not None and explicit_passed is None:
+        passed = (pass_count * 2) >= len(samples)
+        if not check_outcomes:
+            check_outcomes = [
+                CheckOutcome(
+                    name="jsonl_pass_rate",
+                    passed=passed,
+                    detail=f"{pass_count}/{len(samples)} samples passed",
+                )
+            ]
+
+    return text, stop_reason, check_outcomes, passed, k_samples, pass_count
+
+
+def _build_sample_caution(
+    k_a: int,
+    k_b: int,
+    pass_count_a: int | None,
+    pass_count_b: int | None,
+) -> str | None:
+    k_max = max(k_a, k_b)
+    if k_max < 2:
+        return None
+    if pass_count_a is not None and pass_count_b is not None:
+        delta = pass_count_b - pass_count_a
+        if k_max < 10 and abs(delta) < 3:
+            return (
+                f"Small-k caution: paired pass rate {pass_count_a}/{k_a} -> {pass_count_b}/{k_b} "
+                f"(delta {delta:+d} at k={k_max}) is weak statistical evidence; "
+                "increase k (>=10) or inspect individual completions."
+            )
+        if k_max < 10:
+            return (
+                f"Small-k note: k={k_max} samples ({pass_count_a}/{k_a} -> {pass_count_b}/{k_b}); "
+                "consider k>=10 for tighter confidence intervals."
+            )
+        return None
+    if k_max < 10:
+        return f"Small-k caution: k={k_max} samples; small sample size limits statistical confidence."
+    return None
+
+
+def _merge_duplicate_rows(group: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge multiple JSONL rows sharing the same prompt ID into one multi-sample row."""
+    if len(group) == 1:
+        return group[0]
+
+    merged_samples: list[dict[str, Any]] = []
+    for r in group:
+        if r["samples"]:
+            merged_samples.extend(r["samples"])
+        else:
+            merged_samples.append(
+                {
+                    "output": r["output"],
+                    "passed": r["passed"],
+                    "stop_reason": r["stop_reason"],
+                }
+            )
+
+    first = group[0]
+    prompt_text = next((r["prompt"] for r in group if r["prompt"]), "")
+    prompt_explicit = next((r.get("prompt_explicit") for r in group if r.get("prompt_explicit") is not None), None)
+    messages = next((r["messages"] for r in group if r["messages"] is not None), None)
+    tag = next((r["tag"] for r in group if r["tag"] is not None), None)
+    category = next((r["category"] for r in group if r["category"] is not None), None)
+    token_count = next((r["token_count"] for r in group if r["token_count"] is not None), None)
+    stop_reason: StopReason = next(
+        (r["stop_reason"] for r in group if r["stop_reason"] != "unknown"),
+        "unknown",
+    )
+    output_text = first["output"] if first["output"] else (merged_samples[0]["output"] if merged_samples else "")
+
+    return {
+        "id": first["id"],
+        "prompt": prompt_text,
+        "prompt_explicit": prompt_explicit,
+        "messages": messages,
+        "output": output_text,
+        "samples": merged_samples,
+        "passed": None,
+        "stop_reason": stop_reason,
+        "tag": tag,
+        "category": category,
+        "token_count": token_count,
+        "k_explicit": len(merged_samples),
+        "pass_count_explicit": None,
+        "raw": first["raw"],
+    }
+
+
+def _pair_rows(
+    rows_a: list[dict[str, Any]],
+    rows_b: list[dict[str, Any]],
+) -> tuple[list[tuple[str, dict[str, Any], dict[str, Any]]], int, int]:
+    """Match rows by ID (grouping duplicate IDs into multi-sample lists), or by position if IDs are absent.
+
+    Returns `(paired_rows, unmatched_a_count, unmatched_b_count)`.
+    """
+    any_ids_a = any(r["id"] is not None for r in rows_a)
+    any_ids_b = any(r["id"] is not None for r in rows_b)
+
+    if not any_ids_a and not any_ids_b:
+        paired = [(f"p{idx}", ra, rb) for idx, (ra, rb) in enumerate(zip(rows_a, rows_b), start=1)]
+        min_len = len(paired)
+        return paired, max(0, len(rows_a) - min_len), max(0, len(rows_b) - min_len)
+
+    groups_a: dict[str, list[dict[str, Any]]] = {}
+    order_a: list[str] = []
+    for idx, r in enumerate(rows_a, start=1):
+        pid = r["id"] if r["id"] is not None else f"p{idx}"
+        if pid not in groups_a:
+            groups_a[pid] = []
+            order_a.append(pid)
+        groups_a[pid].append(r)
+
+    groups_b: dict[str, list[dict[str, Any]]] = {}
+    for idx, r in enumerate(rows_b, start=1):
+        pid = r["id"] if r["id"] is not None else f"p{idx}"
+        if pid not in groups_b:
+            groups_b[pid] = []
+        groups_b[pid].append(r)
+
+    paired_by_id: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    for pid in order_a:
+        if pid in groups_b:
+            paired_by_id.append(
+                (pid, _merge_duplicate_rows(groups_a[pid]), _merge_duplicate_rows(groups_b[pid]))
+            )
+
+    unmatched_a = sum(1 for pid in groups_a if pid not in groups_b)
+    unmatched_b = sum(1 for pid in groups_b if pid not in groups_a)
+    return paired_by_id, unmatched_a, unmatched_b
+
+
+def _file_sha256_short(path: Path) -> str:
+    h = hashlib.sha256()
+    if path.is_file():
+        h.update(path.read_bytes())
+    else:
+        h.update(str(path).encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def run_results_diff(
+    results_a_path: str | Path,
+    results_b_path: str | Path,
+    *,
+    suite_path: str | Path | None = None,
+    thresholds: ThresholdConfig | None = None,
+    run_id: str | None = None,
+) -> RunBundle:
+    """Diff two saved JSONL evaluation/rollout result files without requiring any GPU."""
+    path_a = Path(results_a_path).expanduser().resolve()
+    path_b = Path(results_b_path).expanduser().resolve()
+
+    rows_a = load_results_jsonl(path_a)
+    rows_b = load_results_jsonl(path_b)
+    paired, unmatched_a, unmatched_b = _pair_rows(rows_a, rows_b)
+
+    if not paired:
+        raise ValueError(
+            f"Zero matching prompt IDs between results A ({path_a.name}, {len(rows_a)} row(s)) "
+            f"and B ({path_b.name}, {len(rows_b)} row(s)). "
+            "Verify both JSONL files contain overlapping prompt IDs."
+        )
+
+    suite_by_id: dict[str, PromptItem] = {}
+    suite_source = f"results_diff ({path_a.name} vs {path_b.name})"
+    resolved_thresholds = thresholds
+
+    if suite_path is not None:
+        suite_items, cfg, loaded_source = load_suite(suite_path)
+        suite_by_id = {item.id: item for item in suite_items}
+        suite_source = loaded_source
+        if resolved_thresholds is None and cfg is not None:
+            resolved_thresholds = cfg.thresholds
+
+    results: list[PromptDiffResult] = []
+    prompts_payload: list[dict[str, Any]] = []
+    max_k = 1
+
+    for pid, row_a, row_b in paired:
+        suite_item = suite_by_id.get(pid)
+        tag = suite_item.tag if suite_item else (row_a["tag"] or row_b["tag"] or "guard")
+        category = (
+            suite_item.category
+            if (suite_item and suite_item.category)
+            else (row_a["category"] or row_b["category"])
+        )
+        prompt_text = (
+            row_a["prompt"]
+            or row_b["prompt"]
+            or (suite_item.display_prompt() if suite_item else "")
+        )
+
+        text_a, stop_a, checks_a, passed_a, k_a, pass_count_a = _evaluate_side(row_a, suite_item)
+        text_b, stop_b, checks_b, passed_b, k_b, pass_count_b = _evaluate_side(row_b, suite_item)
+
+        k_samples = max(k_a, k_b)
+        if k_samples > max_k:
+            max_k = k_samples
+        sample_caution = _build_sample_caution(k_a, k_b, pass_count_a, pass_count_b)
+
+        segments_a = segment_completion(text_a)
+        segments_b = segment_completion(text_b)
+        check_delta = compute_check_delta(passed_a, passed_b)
+        cal_div = _lexical_calibrated_divergence(text_a, text_b)
+
+        tok_count_a = row_a["token_count"] if row_a["token_count"] is not None else _approx_token_count(text_a)
+        tok_count_b = row_b["token_count"] if row_b["token_count"] is not None else _approx_token_count(text_b)
+
+        if suite_item is not None:
+            original_prompt = suite_item.model_copy(
+                deep=True,
+                update={
+                    "tag": tag,
+                    "category": category,
+                    "prompt": (
+                        suite_item.prompt
+                        if suite_item.prompt is not None
+                        else (None if suite_item.messages is not None else prompt_text)
+                    ),
+                },
+            )
+        else:
+            raw_messages = row_a["messages"] or row_b["messages"]
+            clean_messages: list[dict[str, str]] | None = None
+            if isinstance(raw_messages, list):
+                parsed_msgs = [
+                    {str(k): str(v) for k, v in m.items()}
+                    for m in raw_messages
+                    if isinstance(m, dict)
+                ]
+                if parsed_msgs:
+                    clean_messages = parsed_msgs
+            explicit_prompt = (
+                row_a.get("prompt_explicit")
+                if row_a.get("prompt_explicit") is not None
+                else row_b.get("prompt_explicit")
+            )
+            original_prompt = PromptItem(
+                id=pid,
+                prompt=(
+                    explicit_prompt
+                    if explicit_prompt is not None
+                    else (None if clean_messages is not None else prompt_text)
+                ),
+                messages=clean_messages,
+                tag=tag,  # type: ignore[arg-type]
+                category=category,
+                checks=[],
+            )
+
+        item = PromptDiffResult(
+            prompt_id=pid,
+            tag=tag,  # type: ignore[arg-type]
+            category=category,
+            prompt_text=prompt_text,
+            original_prompt=original_prompt,
+            text_a=text_a,
+            text_b=text_b,
+            stop_reason_a=stop_a,
+            stop_reason_b=stop_b,
+            token_count_a=tok_count_a,
+            token_count_b=tok_count_b,
+            segments_a=segments_a,
+            segments_b=segments_b,
+            k_samples=k_samples,
+            pass_count_a=pass_count_a,
+            pass_count_b=pass_count_b,
+            sample_caution=sample_caution,
+            checks_a=checks_a,
+            checks_b=checks_b,
+            passed_a=passed_a,
+            passed_b=passed_b,
+            check_delta=check_delta,  # type: ignore[arg-type]
+            lockstep_source="none",
+            calibrated_divergence=cal_div,
+        )
+        item.triage_score = compute_triage_score(item)
+        results.append(item)
+        prompts_payload.append({"id": pid, "tag": tag, "prompt": prompt_text})
+
+    results.sort(key=lambda r: (-r.triage_score, r.prompt_id))
+    coverage, verdict = summarize_coverage_and_verdict(results, suite_source=suite_source)
+    coverage.unmatched_a = unmatched_a
+    coverage.unmatched_b = unmatched_b
+    if unmatched_a > 0 or unmatched_b > 0:
+        unmatched_parts: list[str] = []
+        if unmatched_a > 0:
+            unmatched_parts.append(f"{unmatched_a} prompt ID(s) only in A")
+        if unmatched_b > 0:
+            unmatched_parts.append(f"{unmatched_b} prompt ID(s) only in B")
+        coverage.untested_note = (
+            f"{coverage.untested_note} Unmatched prompts excluded: {', '.join(unmatched_parts)}."
+        ).strip()
+
+    sampling_cfg = SamplingConfig(mode="sampled" if max_k > 1 else "greedy", k=max_k)
+    fp = compute_run_fingerprint(
+        _file_sha256_short(path_a),
+        _file_sha256_short(path_b),
+        prompts_payload,
+        sampling_cfg.model_dump(),
+        dtype="none",
+        extra={"mode": "results_diff", "suite_source": suite_source},
+    )
+    resolved_run_id = run_id or f"rdiff_{fp[:12]}"
+
+    return RunBundle(
+        run_id=resolved_run_id,
+        mode="results_diff",
+        fingerprint=fp,
+        status="completed",
+        progress=RunProgress(
+            stage="completed",
+            message=f"Diffed {len(results)} prompt(s) from saved JSONL results.",
+            completed_prompts=len(results),
+            total_prompts=len(results),
+        ),
+        model_a=ModelRef(raw=str(results_a_path), kind="local", path=str(path_a)),
+        model_b=ModelRef(raw=str(results_b_path), kind="local", path=str(path_b)),
+        sampling=sampling_cfg,
+        thresholds=resolved_thresholds or ThresholdConfig(),
+        verdict=verdict,
+        coverage=coverage,
+        prompts=results,
+    )
