@@ -1,7 +1,7 @@
 "use strict";
 
 /*
- * Select, menu, popover and help button. Shared by the live app and the offline report. Load it after core.js.
+ * Select, popover and help button. Shared by the live app and the offline report. Load it after core.js.
  *
  * Each floating part uses the browser's popover layer, so it shows above dialogs, and a click outside closes it.
  */
@@ -9,22 +9,22 @@
   const { h, icon, fill } = FL;
   let count = 0;
 
-  /** Place a floating part next to its button, or another `anchor`, inside the window. */
-  function place(panel, anchor) {
-    const at = anchor.getBoundingClientRect();
+  /** Place a floating part next to its button, inside the window. */
+  function place(panel, button) {
+    const at = button.getBoundingClientRect();
     const box = panel.getBoundingClientRect();
     const isBelow = at.bottom + 4 + box.height <= innerHeight - 8;
     panel.style.left = `${Math.max(8, Math.min(at.left, innerWidth - box.width - 8))}px`;
-    // Above the anchor, the part holds on to its bottom edge, so it grows up when its content comes in late.
+    // Above the button, the part holds on to its bottom edge, so it grows up when its content comes in late.
     panel.style.top = isBelow ? `${at.bottom + 4}px` : "auto";
     panel.style.bottom = isBelow ? "auto" : `${Math.max(8, Math.min(innerHeight - at.top + 4, innerHeight - box.height - 8))}px`;
   }
 
   /**
    * Tie a floating part to its button. The caller adds both to the page. `beforeOpen` runs before the part shows, and
-   * `onOpen` after it has its place. The part goes next to `anchor`. Returns `panel`.
+   * `onOpen` after it has its place. Returns `panel`.
    */
-  function popover(button, panel, { beforeOpen, onOpen, anchor = button } = {}) {
+  function popover(button, panel, { beforeOpen, onOpen } = {}) {
     let whileOpen = null;
     const close = () => { if (panel.matches(":popover-open")) panel.hidePopover(); };
 
@@ -44,7 +44,7 @@
       button.setAttribute("aria-expanded", String(isOpen));
       whileOpen?.abort();
       if (!isOpen) return;
-      place(panel, anchor);
+      place(panel, button);
       panel.style.visibility = "";
       onOpen?.();
       // The part does not move with its button, so close it when the button can move.
@@ -67,12 +67,11 @@
   }
 
   /**
-   * The list under a select or a menu button. The list has the focus while it is open, and `aria-activedescendant`
-   * names the marked row. A row is `{ text, note, state }`, where `state` holds the ARIA attributes of the row.
-   * Returns the list and `refresh`, which draws the rows again if the list is open.
+   * The list under a select. The list has the focus while it is open, and `aria-activedescendant` names the marked row.
+   * A row is `{ text, note, isChosen }`. Returns the list and `refresh`, which draws the rows again if the list is open.
    */
-  function rowList(button, { label, role, rowRole, getRows, onPick, anchor = button }) {
-    const list = h("ul", { class: "menu", role, tabindex: -1, "aria-label": label });
+  function rowList(button, { label, getRows, onPick }) {
+    const list = h("ul", { class: "menu", role: "listbox", tabindex: -1, "aria-label": label });
     let rows = [];
     let at = 0;
     let typed = "";
@@ -93,20 +92,19 @@
     }
     function draw() {
       rows = getRows();
-      fill(list, rows.map(({ text, note, state }, i) =>
-        h("li", { id: `${list.id}-${i}`, role: rowRole, ...state, onclick: () => pick(i), onpointermove: () => { if (at !== i) mark(i); } },
+      fill(list, rows.map(({ text, note, isChosen }, i) =>
+        h("li", { id: `${list.id}-${i}`, role: "option", "aria-selected": String(isChosen), onclick: () => pick(i), onpointermove: () => { if (at !== i) mark(i); } },
           icon("check"), h("span", null, text), note !== undefined && note !== null && h("span", { class: "menu-note" }, note))));
     }
 
-    const markChosen = () => mark(rows.findIndex(({ state }) => Object.values(state).includes("true")));
+    const markChosen = () => mark(rows.findIndex(({ isChosen }) => isChosen));
     const refresh = () => { if (list.matches(":popover-open")) { draw(); markChosen(); } };
 
     popover(button, list, {
-      anchor,
       beforeOpen: draw,
       onOpen() {
-        list.style.minWidth = `${anchor.offsetWidth}px`;
-        place(list, anchor);
+        list.style.minWidth = `${button.offsetWidth}px`;
+        place(list, button);
         list.focus();
         markChosen();
       },
@@ -148,8 +146,8 @@
     let current;
 
     const { list, refresh } = rowList(button, {
-      label, role: "listbox", rowRole: "option",
-      getRows: () => items.map(([v, itemText, note]) => ({ text: itemText, note, state: { "aria-selected": String(v === current) } })),
+      label,
+      getRows: () => items.map(([v, itemText, note]) => ({ text: itemText, note, isChosen: v === current })),
       onPick(index) {
         const next = items[index][0];
         if (next === current) return;
@@ -178,27 +176,6 @@
   }
 
   /**
-   * Menu under any button. `items` is a list, or a function that returns one each time the menu opens, of
-   * `{ text, note, checked, onPick }`. A row with `checked` true or false shows a check mark when it is on.
-   * The menu goes under `anchor` and is as wide, which is the button if you leave it out. Returns the button and the menu
-   * in one element. Add that element to the page, not the button.
-   */
-  function menu(button, { label, items, anchor }) {
-    let current = [];
-    button.setAttribute("aria-haspopup", "menu");
-    const { list } = rowList(button, {
-      label, role: "menu", rowRole: "menuitem", anchor,
-      getRows() {
-        current = typeof items === "function" ? items() : items;
-        return current.map(({ text, note, checked }) =>
-          ({ text, note, state: checked === undefined ? {} : { role: "menuitemcheckbox", "aria-checked": String(checked) } }));
-      },
-      onPick: (index) => current[index].onPick?.(),
-    });
-    return h("div", { class: "select" }, button, list);
-  }
-
-  /**
    * A "?" button that opens a card with the text of `FL.explain.GLOSSARY[key]`. `opts` can replace the `title`,
    * `text` and `technical` name, for help that is not in the glossary.
    */
@@ -219,7 +196,7 @@
     return h("span", { class: "help-wrap", onclick: (ev) => ev.stopPropagation() }, button, card);
   }
 
-  FL.controls = { select, menu, segmented: FL.segmented, popover };
+  FL.controls = { select, segmented: FL.segmented, popover };
   FL.select = select;
   FL.helpButton = helpButton;
 })();
