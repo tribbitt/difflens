@@ -330,12 +330,15 @@ FL.charts = (() => {
   function leanChart(view, { scope }) {
     const { points } = view;
     const [nameA, nameB] = tokenLabels(view.tokenA, view.tokenB, 14);
-    // A share between these two tokens only, not the odds of the token among all others.
-    const above = `↑ more ${nameB} than ${nameA}`;
+    // A share between these two tokens only, not the odds of the token among all others. The ends are named at the
+    // top and the bottom; the gutter has the middle. The range has 6px to spare at each end, so a line at 100% does
+    // not lie on the edge of the plot.
+    const above = `↑ 100% ${nameB}`;
+    const inset = 6 / (208 - 24 - 48);
     return layerPlot({
-      layers: points.map((p) => p.layer), height: 208, domain: [0, 1], scope, above,
-      below: `↓ more ${nameA} than ${nameB}`,
-      ticks: [{ value: 1, label: "all" }, { value: 0.5, label: "even", isBase: true }, { value: 0, label: "all" }],
+      layers: points.map((p) => p.layer), height: 208, domain: [-inset, 1 + inset], scope, above,
+      below: `↓ 100% ${nameA}`,
+      ticks: [{ value: 0.5, label: "50/50", isBase: true }],
       label: `Share of each model between two tokens, by layer. ${plainText(view.headline)}`,
       draw: (plot) => {
         const { x, y, width, pad, signal } = plot;

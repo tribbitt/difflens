@@ -211,10 +211,13 @@ FL.XrayPanel = class XrayPanel {
     ];
   }
 
+  /** Without a split, the sentence says what there is to know, so the chart waits behind it. */
   lensSection(view, scope) {
     const { charts } = FL;
+    const chart = () => this.lensChart(view, scope);
     return this.section("Layer by layer", { technical: "Logit lens", help: "layers" },
-      view.comparable && charts.headline(view.headline), this.chartOrReason("lens", view, view.points.length, () => this.lensChart(view, scope)));
+      view.comparable && charts.headline(view.headline),
+      view.comparable && view.kind !== "split" ? this.fold("lens-chart", "fold", "Show by layer", chart()) : this.chartOrReason("lens", view, view.points.length, chart));
   }
 
   /** Delta logit lens: the gap between the two lines of the layer chart, in logits. In Details. */
