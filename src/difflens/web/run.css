@@ -224,7 +224,7 @@ ruby { ruby-align: center; }
 /* One box, so a token and the note above it never break over two lines. */
 .alt { display: inline-block; max-width: 100%; }
 /* Two notes side by side would read as one phrase. */
-.tok.has-alt + .tok.has-alt { margin-left: 0.5ch; }
+.tok.has-alt + .tok.has-alt { margin-left: 3px; }
 /* In the color of the model that did not write the text. */
 rt { padding: 0 2px 5px; white-space: nowrap; font: var(--fs-small)/1 var(--mono); color: var(--side-a); user-select: none; -webkit-user-select: none; }
 .tokens-block.is-from-a rt { color: var(--side-b); }

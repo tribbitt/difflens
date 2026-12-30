@@ -321,7 +321,7 @@ FL.explain = (() => {
     const [total, lost] = [measured.length, tokens.length - measured.length];
     const same = count(measured, (t) => !t.is_rank1_flip);
     if (!total) return { same, total, lost, text: "Not measured" };
-    return { same, total, lost, text: `${same} of ${total}${lost ? ` · ${lost} not measured` : ""}` };
+    return { same, total, lost, text: `${same} of ${total} agree${lost ? ` · ${lost} not measured` : ""}` };
   }
 
   /**

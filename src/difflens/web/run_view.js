@@ -752,7 +752,7 @@ FL.RunView = class RunView {
     /** What a click does. An icon marks the tokens whose layers are saved. */
     const action = (entry) => (entry.isReady ? "Layer details saved — click to inspect" : this.canCompute ? "Load layers" : "Show the odds");
     FL.fill(this.momentsBox,
-      h("h4", null, "Biggest differences"), h("span", { class: "hint xray-hint" }, "Click any token to X-ray it"),
+      h("h4", null, list[0].isFirst ? "First disagreement and biggest differences" : "Biggest differences"), h("span", { class: "hint xray-hint" }, "Click any token to X-ray it"),
       h("div", { class: "moment-list" }, list.map((entry) => {
         const { token: t, change, isFirst } = entry;
         // The first disagreement leads, marked as such. The others are in order of KL.
