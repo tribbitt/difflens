@@ -229,6 +229,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .form-actions { display: flex; flex-basis: 100%; gap: var(--s2); }
 .field-hint { display: block; max-width: 100%; }
 .pin-keeps { flex-basis: 100%; }
+.list-cap { padding: var(--s2); }
 
 /* ---- tokens */
 

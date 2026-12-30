@@ -22,7 +22,7 @@ FL.RunView = class RunView {
     this.root = container;
     this.host = host;
     this.run = null;
-    this.state = { filter: "all", sort: "impact", skipThink: false, promptId: null, pos: null, form: null, panel: undefined }; // `panel` is undefined until the user picks one
+    this.state = { filter: "all", sort: "impact", skipThink: false, promptId: null, onlyKey: null, pos: null, form: null, panel: undefined }; // `panel` is undefined until the user picks one
     this.openBlocks = new Set(); // keys of the open <think> blocks
     this.markChoices = new Map(); // prompt ID to the user's choice for "Highlight changes"
     this.rows = new Map(); // prompt ID to `{ key, el }` of its row in the list
@@ -83,7 +83,7 @@ FL.RunView = class RunView {
     } else {
       this.xray.cancelRequest();
       this.setXrayOpen(false);
-      Object.assign(this.state, { filter: "all", sort: "impact", skipThink: false, promptId: null, pos: null, form: null, panel: undefined });
+      Object.assign(this.state, { filter: "all", sort: "impact", skipThink: false, promptId: null, onlyKey: null, pos: null, form: null, panel: undefined });
       this.openBlocks.clear();
       this.markChoices.clear();
       this.rows.clear();
@@ -112,12 +112,14 @@ FL.RunView = class RunView {
   }
 
   currentDetailKey() {
+    if (this.state.onlyKey) return `${this.run.run_id}|only|${this.state.onlyKey}`;
     const p = this.prompt;
     return p ? [this.run.run_id, p.prompt_id, p.triage_score, (p.lockstep_tokens || []).length, Object.keys(p.internals || {}).length].join("|") : `${this.run.run_id}|${this.run.status}`;
   }
 
   promptById(id) { return this.run?.prompts.find((p) => p.prompt_id === id) || null; }
-  get prompt() { return this.promptById(this.state.promptId); }
+  /** The open prompt, or null while a row of one eval file is open. */
+  get prompt() { return this.state.onlyKey ? null : this.promptById(this.state.promptId); }
   get tokens() { return this.prompt?.lockstep_tokens || []; }
   /** The model that wrote the compared text. */
   get side() { return this.prompt?.lockstep_source === "a" ? "a" : "b"; }
@@ -285,8 +287,10 @@ FL.RunView = class RunView {
       counts.fixed > 0 && stat(counts.fixed, "fixed", "Failed in A, passed in B", "is-good", "fixed"),
       counts.both_failed > 0 && stat(counts.both_failed, "both failed", "Failed in A and in B", "", "both_failed"),
       counts.changed > 0 && stat(counts.changed, "changed", "The answers differ", "", "changed"),
-      // Eval files: rows whose ID is in one file only. They have no result, so they are not in the list.
-      ["a", "b"].map((key) => this.run.coverage?.[`unmatched_${key}`] > 0 && stat(this.run.coverage[`unmatched_${key}`], `only in ${key.toUpperCase()}`, `Rows that only file ${key.toUpperCase()} has, so they could not be compared`, "is-warn")),
+      // Eval files: rows whose ID is in one file only. They have no result, so they have their own filter. Old runs
+      // have no list of them, and then the count is only text.
+      ["a", "b"].map((key) => this.run.coverage?.[`unmatched_${key}`] > 0 && stat(this.run.coverage[`unmatched_${key}`], `only in ${key.toUpperCase()}`,
+        `Rows that only file ${key.toUpperCase()} has, so they could not be compared`, "is-warn", this.onlyRows(key).length ? `only_${key}` : null)),
       median !== null && stat(...(level.key === "identical" ? [null, "No difference"] : [[null, "Near-zero difference"], ["Tiny", "difference"], ["Noticeable", "difference"], ["Strong", "difference"]][level.step]),
         `Typical prompt: ${level.label.toLowerCase()}, median ${level.klText}`, level.step ? "" : "is-zero")));
   }
@@ -405,10 +409,78 @@ FL.RunView = class RunView {
     this.renderPrompts();
     if ("skipThink" in patch) this.renderDetail();
     for (const el of this.els.story.querySelectorAll("[data-filter]")) el.setAttribute("aria-pressed", String(el.dataset.filter === this.state.filter));
-    if ("filter" in patch && this.prompt && !this.matches(this.prompt)) {
+    if (!("filter" in patch)) return;
+    if (this.onlySide) {
+      const [first] = this.onlyRows(this.onlySide);
+      if (first) this.selectOnly(first);
+    } else if (this.state.onlyKey) {
+      // Back from the rows of one file: the prompt that was open before, if the filter shows it, else the first.
+      this.state.onlyKey = null;
+      const before = this.promptById(this.state.promptId);
+      const target = before && this.matches(before) ? before : this.visiblePrompts()[0];
+      if (target) this.selectPrompt(target.prompt_id, { isForced: true });
+    } else if (this.prompt && !this.matches(this.prompt)) {
       const [first] = this.visiblePrompts();
       if (first) this.selectPrompt(first.prompt_id);
     }
+  }
+
+  // ---- rows of one eval file only
+
+  /** The side whose rows the list shows, "a" or "b", or null for the compared prompts. */
+  get onlySide() { return /^only_[ab]$/.test(this.state.filter) ? this.state.filter.slice(-1) : null; }
+
+  /** The rows that only file `side` has, as the run keeps them: at most 200, each cut. */
+  onlyRows(side) { return (this.run?.coverage?.unmatched || []).filter((row) => row.side === side); }
+
+  get onlyRow() {
+    const key = this.state.onlyKey;
+    return key ? (this.run?.coverage?.unmatched || []).find((row) => `${row.side}:${row.prompt_id}` === key) || null : null;
+  }
+
+  /** "200 of 340 shown" under a list that the run keeps only in part. */
+  onlyCap(side) {
+    const [shown, total] = [this.onlyRows(side).length, this.run.coverage?.[`unmatched_${side}`] || 0];
+    return total > shown && FL.h("p", { class: "hint list-cap" }, `${shown} of ${total} shown`);
+  }
+
+  onlyRowButton(row) {
+    const { h } = FL;
+    const key = `${row.side}:${row.prompt_id}`;
+    return h("button", {
+      type: "button", class: "prompt-row", "data-only": key, "aria-current": String(this.state.onlyKey === key), title: `${row.prompt_id}: ${row.prompt}`, onclick: () => this.selectOnly(row),
+    }, h("span", { class: "prompt-title" }, FL.explain.promptTitle({ prompt_text: row.prompt, prompt_id: row.prompt_id }, 90)),
+      h("span", { class: "prompt-facts" }, h("span", { class: "badge is-warn" }, `Only in ${row.side.toUpperCase()}`)));
+  }
+
+  /** Open a row of one file. It has no result, so the X-ray closes. */
+  selectOnly(row) {
+    const key = `${row.side}:${row.prompt_id}`;
+    for (const el of this.listEls.list.querySelectorAll("[data-only]")) el.setAttribute("aria-current", String(el.dataset.only === key));
+    if (this.state.onlyKey === key) return;
+    this.state.onlyKey = key;
+    this.state.form = null;
+    this.setXrayOpen(false);
+    this.els.detail.scrollTop = 0;
+    this.renderDetail();
+    RunView.fadeIn(this.els.detail, this);
+  }
+
+  /** A row of one file: its prompt and its one answer. There are no checks and no token scores to show. */
+  renderOnly(row) {
+    const { h, icon, explain } = FL;
+    const side = row.side.toUpperCase();
+    const names = explain.names(this.run);
+    FL.fill(this.els.detail,
+      h("div", { class: "detail-head" }, h("h2", { class: "detail-title", title: row.prompt }, explain.promptTitle({ prompt_text: row.prompt, prompt_id: row.prompt_id }, 160))),
+      h("p", { class: "detail-tags tag" }, `${row.prompt_id} · only in file ${side}`),
+      h("div", { class: "summary is-warn" }, h("p", { class: "summary-text" }, h("span", { class: "summary-mark", role: "img", "aria-label": `Only in ${side}` }, icon("alert")),
+        `Only file ${side} has this row, so it was not compared.`)),
+      h("details", { class: "asked" }, h("summary", null, icon("chevron", "twist"), "Full prompt"), h("pre", { class: "text-block prompt-text" }, row.prompt)),
+      h("section", { class: "block answers-block is-tall" }, this.sectionHead("Answer", null),
+        h("div", { class: "answers is-one" }, h("article", { class: "answer", "aria-label": `Answer of file ${side}` },
+          h("div", { class: "answer-head" }, FL.charts.side(row.side), h("b", { class: "truncate", title: this.run[`model_${row.side}`]?.raw }, names[row.side])),
+          h("div", { class: "answer-body" }, row.answer || h("span", { class: "muted" }, "Empty answer"))))));
   }
 
   /** Show only one kind of prompt and open its first one. The same count again shows all prompts. */
@@ -428,7 +500,8 @@ FL.RunView = class RunView {
       if (p.check_delta === "pass->fail" && key !== "broke") counts.broke++;
     }
     const filters = [["all", "All prompts", prompts.length], ...[["broke", "Regressed"], ["changed", "Changed"], ["both_failed", "Both failed"], ["fixed", "Fixed"], ["same", "Same"], ["unreliable", "Invalid numbers"]]
-      .map(([key, text]) => [key, text, counts[key] || 0]).filter(([key, , n]) => n > 0 || key === filter)];
+      .map(([key, text]) => [key, text, counts[key] || 0]).filter(([key, , n]) => n > 0 || key === filter),
+      ...["a", "b"].filter((key) => this.onlyRows(key).length).map((key) => [`only_${key}`, `Only in ${key.toUpperCase()}`, this.run.coverage[`unmatched_${key}`]])];
     if (!this.listEls) {
       const els = this.listEls = {
         filter: controls.select({ label: "Show", cls: "is-quiet", options: filters, value: filter, onChange: (value) => this.setView({ filter: value }) }),
@@ -446,13 +519,15 @@ FL.RunView = class RunView {
     const scroll = list.scrollTop;
     const focused = list.contains(document.activeElement) && document.activeElement; // moving a row drops its focus
     const empty = this.isRunning ? "Prompts show here when they finish." : prompts.length ? "No prompt matches this filter." : "No results.";
-    if (rows.length) list.replaceChildren(...rows.map((p) => this.promptRow(p)));
+    const onlySide = this.onlySide;
+    if (onlySide) list.replaceChildren(...this.onlyRows(onlySide).map((row) => this.onlyRowButton(row)), this.onlyCap(onlySide) || "");
+    else if (rows.length) list.replaceChildren(...rows.map((p) => this.promptRow(p)));
     else FL.fill(list, h("p", { class: "empty" }, empty));
     list.scrollTop = scroll;
     if (focused?.isConnected) focused.focus({ preventScroll: true });
     // The count in the bar over the prompt follows the filter and the order.
     const nav = this.els.detail.querySelector(".prompt-nav");
-    const next = this.prompt && this.promptNav(this.prompt);
+    const next = this.prompt && !this.onlyRow && this.promptNav(this.prompt);
     if (nav) nav.replaceWith(next || "");
     else if (next) this.els.detail.prepend(next);
   }
@@ -483,12 +558,14 @@ FL.RunView = class RunView {
   }
 
   /** Scroll and size reads come before the new prompt is drawn, so the browser lays out the page once, and not again for each read. */
-  selectPrompt(id) {
+  selectPrompt(id, { isForced = false } = {}) {
     if (!this.promptById(id)) return;
     const row = this.rows.get(id)?.el;
     if (row?.isConnected) this.reveal(row, this.listEls.list);
-    if (id !== this.state.promptId) {
-      if (!this.matches(this.promptById(id))) this.setView({ filter: "all" });
+    const wasOnly = Boolean(this.state.onlyKey);
+    this.state.onlyKey = null;
+    if (id !== this.state.promptId || isForced || wasOnly) {
+      if (this.onlySide || !this.matches(this.promptById(id))) this.setView({ filter: "all" });
       this.xray.cancelRequest();
       FL.hideTip();
       this.rows.get(this.state.promptId)?.el.setAttribute("aria-current", "false");
@@ -508,6 +585,13 @@ FL.RunView = class RunView {
   }
 
   stepPrompt(dir) {
+    if (this.onlySide) {
+      const rows = this.onlyRows(this.onlySide);
+      const at = rows.findIndex((row) => `${row.side}:${row.prompt_id}` === this.state.onlyKey);
+      const next = rows[at < 0 ? 0 : at + dir];
+      if (next) this.selectOnly(next);
+      return;
+    }
     const list = this.visiblePrompts();
     const at = list.findIndex((p) => p.prompt_id === this.state.promptId);
     const next = list[at < 0 ? 0 : at + dir];
@@ -524,6 +608,8 @@ FL.RunView = class RunView {
     this.tokenEls = new Map();
     this.tokenByPos = new Map((p?.lockstep_tokens || []).map((t) => [t.pos, t]));
     this.trace = this.stream = this.momentsBox = this.stepLabel = this.hoveredPos = null;
+    const only = this.onlyRow;
+    if (only) { this.renderOnly(only); return; }
     if (!p) {
       FL.fill(box, h("p", { class: "empty" }, this.isRunning ? "The first result opens here." : this.run.prompts.length ? "Choose a prompt." : "Nothing to compare."));
       return;

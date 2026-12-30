@@ -569,7 +569,8 @@ FL.explain = (() => {
   function failureReason(run) {
     const { error_code: code, message = "", details = {} } = run.error || {};
     const text = `${details.raw_error || ""}\n${message}`;
-    const side = failedSide(run, text);
+    // The engine says which model failed when it knows. Finding the name in the text is for older runs.
+    const side = ["a", "b"].includes(details.side) ? details.side : failedSide(run, text);
     const who = side ? `Model ${side.toUpperCase()}` : "a model";
     if (MODEL_FAILURES[code]) return upper(MODEL_FAILURES[code](who));
     if (FAILURES[code]) return FAILURES[code];

@@ -108,3 +108,21 @@ test("each check of the pin form is the check that the server saves", () => {
   assert.equal(FL.RunView.readCheck("", "").check, null);
   for (const kind of ["contains", "not_contains", "regex"]) assert.ok(FL.RunView.readCheck(kind, "  ").error, `${kind} refuses an empty value`);
 });
+
+test("a row of one eval file is read with the fields that the server writes", () => {
+  const view = { run: { coverage: { unmatched: facts.unmatched } } };
+  for (const side of ["a", "b"]) {
+    const [row] = FL.RunView.prototype.onlyRows.call(view, side);
+    assert.equal(row?.side, side);
+    assert.equal(row.prompt_id, `q${side}`);
+    assert.equal(row.answer, "Blue");
+  }
+  assert.deepEqual(plain(FL.RunView.prototype.onlyRows.call({ run: { coverage: {} } }, "a")), [], "an old run has no rows");
+});
+
+test("a failed load names the side that the engine gives, and reads the text only without it", () => {
+  const run = (details) => ({ model_a: { raw: "org/model" }, model_b: { raw: "org/model-instruct" }, error: { error_code: "MODEL_NOT_FOUND", details } });
+  assert.equal(FL.explain.failureReason(run({ side: "a", raw_error: "org/model-instruct is missing" })), "Model A was not found");
+  assert.equal(FL.explain.failureReason(run({ raw_error: "org/model-instruct is missing" })), "Model B was not found");
+  assert.equal(FL.explain.failureReason(run({ raw_error: "no name here" })), "A model was not found");
+});
