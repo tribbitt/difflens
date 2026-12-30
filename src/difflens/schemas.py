@@ -452,6 +452,10 @@ class RunProgress(BaseModel):
     eta_sec: float | None = None
     vram_used_gb: float | None = None
     vram_total_gb: float | None = None
+    side: Literal["a", "b"] | None = None
+    pass_index: int | None = None
+    pass_count: int | None = None
+    pass_completed: int | None = None
 
 
 class UnmatchedPrompt(BaseModel):

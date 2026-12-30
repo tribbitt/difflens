@@ -2033,16 +2033,21 @@ class DiffEngine:
 
     def _seq_phase_b_generate_and_score(
         self,
+        prompts: list[PromptItem],
         rendered_list: list[tuple[str, list[int], str, list[int]]],
         sampling: SamplingConfig,
         logits_b_store: _SequentialLogitsStore,
+        on_progress: ProgressCallback | None,
         prompt_errors: dict[int, str],
     ) -> tuple[list[_PromptSideGen | None], list[int]]:
         h = self.handle
+        total = len(prompts)
         gens_b: list[_PromptSideGen | None] = []
         oovs_b: list[int] = []
+        pass1_durations: list[float] = []
         with h.use_model("b") as model_b:
             for idx, (_, _, _, ids_b) in enumerate(rendered_list):
+                t_prompt0 = time.monotonic()
                 gens_b.append(None)
                 oovs_b.append(0)
                 # Every prompt gets an entry in the store, because entries are found by position
@@ -2056,6 +2061,26 @@ class DiffEngine:
                             )
                         gens_b[idx] = gen_b
                 logits_b_store.append(logits_b)
+                pass1_durations.append(time.monotonic() - t_prompt0)
+                pass_done = idx + 1
+                eta = _estimate_eta_sec(pass1_durations, total * 2)
+                vram_used, vram_total = get_vram_stats(h.device)
+                self._emit_progress(
+                    on_progress,
+                    RunProgress(
+                        stage="running",
+                        message=f"Model B: {pass_done}/{total} (pass 1/2, {prompts[idx].id})",
+                        completed_prompts=0,
+                        total_prompts=total,
+                        eta_sec=eta,
+                        vram_used_gb=vram_used,
+                        vram_total_gb=vram_total,
+                        side="b",
+                        pass_index=1,
+                        pass_count=2,
+                        pass_completed=pass_done,
+                    ),
+                )
         return gens_b, oovs_b
 
     def _seq_phase_a_generate_score_and_internals(
@@ -2133,7 +2158,17 @@ class DiffEngine:
                     pr = _failed_prompt_result(item, prompt_errors[idx])
                 prompt_results.append(pr)
                 prompt_durations.append(time.monotonic() - t_prompt0)
-                self._emit_prompt_done(on_progress, pr, len(prompt_results), total, prompt_durations)
+                self._emit_prompt_done(
+                    on_progress,
+                    pr,
+                    len(prompt_results),
+                    total,
+                    prompt_durations,
+                    side="a",
+                    pass_index=2,
+                    pass_count=2,
+                    pass_completed=idx + 1,
+                )
 
             if not deferred_a:
                 prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
@@ -2146,6 +2181,7 @@ class DiffEngine:
                             message=f"Capturing X-ray internals (Model A) for {len(candidates)} token(s)...",
                             completed_prompts=total,
                             total_prompts=total,
+                            side="a",
                         ),
                     )
                     acc_a = ModelAccessor(model_a)
@@ -2216,7 +2252,17 @@ class DiffEngine:
                     pr = _failed_prompt_result(entry.item, prompt_errors[entry.idx])
                 prompt_results.append(pr)
                 prompt_durations.append(time.monotonic() - t_prompt0)
-                self._emit_prompt_done(on_progress, pr, len(prompt_results), total, prompt_durations)
+                self._emit_prompt_done(
+                    on_progress,
+                    pr,
+                    len(prompt_results),
+                    total,
+                    prompt_durations,
+                    side="b",
+                    pass_index=2,
+                    pass_count=2,
+                    pass_completed=len(prompt_results),
+                )
 
     def _seq_phase_b_internals(
         self,
@@ -2271,6 +2317,11 @@ class DiffEngine:
         completed: int,
         total: int,
         prompt_durations: list[float],
+        *,
+        side: Literal["a", "b"] | None = None,
+        pass_index: int | None = None,
+        pass_count: int | None = None,
+        pass_completed: int | None = None,
     ) -> None:
         eta = _estimate_eta_sec(prompt_durations, total)
         vram_used, vram_total = get_vram_stats(self.handle.device)
@@ -2285,6 +2336,10 @@ class DiffEngine:
                 eta_sec=eta,
                 vram_used_gb=vram_used,
                 vram_total_gb=vram_total,
+                side=side,
+                pass_index=pass_index,
+                pass_count=pass_count,
+                pass_completed=pass_completed,
             ),
             pr,
         )
@@ -2422,15 +2477,19 @@ class DiffEngine:
                     on_progress,
                     RunProgress(
                         stage="running",
-                        message="Sequential pass 1/2: generating & lockstep scoring Model B...",
+                        message=f"Model B: 0/{total} (pass 1/2)",
                         completed_prompts=0,
                         total_prompts=total,
                         vram_used_gb=vram_used,
                         vram_total_gb=vram_total,
+                        side="b",
+                        pass_index=1,
+                        pass_count=2,
+                        pass_completed=0,
                     ),
                 )
                 gens_b, oovs_b = self._seq_phase_b_generate_and_score(
-                    rendered_list, sampling, logits_b_store, prompt_errors
+                    prompts, rendered_list, sampling, logits_b_store, on_progress, prompt_errors
                 )
 
                 # Phase 2 (Model A): unload B (weakref now dead!), load A -> noise floor + generate A + score A + A internals
@@ -2438,11 +2497,15 @@ class DiffEngine:
                     on_progress,
                     RunProgress(
                         stage="running",
-                        message="Sequential pass 2/2: generating & lockstep scoring Model A...",
+                        message=f"Model A: 0/{total} (pass 2/2)",
                         completed_prompts=0,
                         total_prompts=total,
                         vram_used_gb=vram_used,
                         vram_total_gb=vram_total,
+                        side="a",
+                        pass_index=2,
+                        pass_count=2,
+                        pass_completed=0,
                     ),
                 )
                 noise_floor_kl, prompt_results, side_a_cache, deferred_a = self._seq_phase_a_generate_score_and_internals(
@@ -2502,6 +2565,7 @@ class DiffEngine:
                             message=f"Capturing X-ray internals (Model B) for {len(side_a_cache)} token(s)...",
                             completed_prompts=total,
                             total_prompts=total,
+                            side="b",
                         ),
                     )
                     self._seq_phase_b_internals(side_a_cache)

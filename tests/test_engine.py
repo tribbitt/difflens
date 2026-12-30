@@ -1965,3 +1965,48 @@ def test_estimate_eta_sec_omits_early_noise_and_ignores_warmup_outlier() -> None
         actual_rem = sum(durs_24[k:])
         assert etas[k - 1] is not None
         assert 0.6 * actual_rem <= etas[k - 1] <= 1.5 * actual_rem, f"k={k}: eta={etas[k - 1]} vs {actual_rem}"
+
+
+def test_sequential_emits_per_prompt_pass_progress_and_keeps_completed_prompts(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    """Sequential mode reports per-prompt side/pass_index/pass_count/pass_completed in both passes."""
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
+    prompts = [PromptItem(id=f"p{i}", prompt=f"hello world {i}", tag="guard") for i in range(4)]
+
+    events: list[RunProgress] = []
+    engine = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=True)
+    try:
+        engine.run_diff(
+            prompts,
+            sampling=SamplingConfig(max_new_tokens=3),
+            top_n_internals=0,
+            on_progress=lambda prog, pr: events.append(prog),
+        )
+    finally:
+        engine.unload()
+
+    pass1 = [e for e in events if e.stage == "running" and e.pass_index == 1]
+    pass2 = [e for e in events if e.stage == "running" and e.pass_index == 2]
+
+    assert [(e.side, e.pass_count, e.pass_completed, e.completed_prompts) for e in pass1] == [
+        ("b", 2, 0, 0),
+        ("b", 2, 1, 0),
+        ("b", 2, 2, 0),
+        ("b", 2, 3, 0),
+        ("b", 2, 4, 0),
+    ]
+    # Pass 1 gives an ETA once enough prompts have finished (3 for total*2=8 >= 5)
+    assert pass1[1].eta_sec is None
+    assert pass1[2].eta_sec is None
+    assert pass1[3].eta_sec is not None and pass1[3].eta_sec >= 0.0
+    assert pass1[4].eta_sec is not None and pass1[4].eta_sec >= 0.0
+
+    assert [(e.side, e.pass_count, e.pass_completed, e.completed_prompts) for e in pass2] == [
+        ("a", 2, 0, 0),
+        ("a", 2, 1, 1),
+        ("a", 2, 2, 2),
+        ("a", 2, 3, 3),
+        ("a", 2, 4, 4),
+    ]
