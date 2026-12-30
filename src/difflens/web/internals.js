@@ -117,7 +117,7 @@ FL.XrayPanel = class XrayPanel {
       disabled: isRunning, onclick: () => this.startRebranch(null, { isCustom: true }),
     }, icon("branch"));
     return this.section("Top choices", {},
-      view.formatNote && h("p", { class: "hint format-hint" }, view.formatNote),
+      view.formatNote && h("p", { class: "hint format-hint" }, FL.explain.lockstepFormatNote(view.prompt, view.run, { isShort: true })),
       charts.headline(odds.headline), charts.choicesTable(odds, { action, restAction: other }));
   }
 
