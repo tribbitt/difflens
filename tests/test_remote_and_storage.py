@@ -2043,3 +2043,101 @@ def test_annotation_stable_ids_legacy_load_update_delete_and_api_routes(tmp_path
     assert (
         client.delete("/api/runs/run_missing/annotations/ann_missing", headers=hdrs).status_code == 404
     )
+
+
+def test_legacy_run_json_is_never_mutated_by_read_export_annotate_pin_or_xray(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Old run.json stays byte-identical after show, export, X-ray view, annotate, and pin; uncached X-ray adds only the new token."""
+    import hashlib
+    from fastapi.testclient import TestClient
+    from typer.testing import CliRunner
+    from difflens.api import create_app
+    from difflens.checks import INFLECTION_RULE_VERSION
+    import difflens.cli as cli_mod
+    from difflens.schemas import LayerLensPoint, TokenInternals
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("DIFFLENS_HOME", str(home))
+    store = RunStore(home=home)
+
+    # Write a legacy run.json directly on disk (old split rule, no inflection_rule_version)
+    bundle = _make_sample_bundle(run_id="run_legacy_ro", fingerprint="fp_legacy_ro")
+    bundle.prompts[0].internals["p1.b.t0"] = TokenInternals(
+        token_ref="p1.b.t0",
+        prompt_id="p1",
+        side="b",
+        token_pos=0,
+        token_a_id=1,
+        token_a_text="Write",
+        token_b_id=2,
+        token_b_text="Here",
+        delta_logit_lens=[
+            LayerLensPoint(layer=0, logit_a_token_a=0.0, logit_a_token_b=3.0, logit_b_token_a=0.0, logit_b_token_b=9.0, delta_logit_diff=6.0),
+            LayerLensPoint(layer=1, logit_a_token_a=0.0, logit_a_token_b=-2.8, logit_b_token_a=0.0, logit_b_token_b=9.3, delta_logit_diff=12.1),
+        ],
+        inflection_layer=0,
+        largest_step_layer=None,
+        inflection_summary="Diverges at L0 (+6.00 logit)",
+    )
+    rdir = store.run_dir("run_legacy_ro")
+    rdir.mkdir(parents=True, exist_ok=True)
+    rfile = store.run_file("run_legacy_ro")
+    raw_legacy = bundle.model_dump(mode="json")
+    raw_legacy["prompts"][0]["internals"]["p1.b.t0"].pop("inflection_rule_version", None)
+    rfile.write_text(json.dumps(raw_legacy, separators=(",", ":")), encoding="utf-8")
+    initial_sha = hashlib.sha256(rfile.read_bytes()).hexdigest()
+
+    # In-memory load upgrades to rule v2 (split=1)
+    loaded = store.load_run("run_legacy_ro")
+    assert loaded.prompts[0].internals["p1.b.t0"].inflection_layer == 1
+    assert loaded.prompts[0].internals["p1.b.t0"].inflection_rule_version == INFLECTION_RULE_VERSION
+
+    # Run show, status, export --html, export --bundle, annotate, pin, and API cached X-ray view
+    runner = CliRunner()
+    app = create_app(store=store, auth_token="tok")
+    client = TestClient(app)
+    hdrs = {"X-DiffLens-Token": "tok"}
+
+    for cmd in (
+        ["show", "run_legacy_ro", "--json"],
+        ["show", "run_legacy_ro", "p1.b.t0", "--lens", "--json"],
+        ["status", "run_legacy_ro", "--json"],
+        ["export", "run_legacy_ro", "--html", str(tmp_path / "out.html"), "--json"],
+        ["export", "run_legacy_ro", "--bundle", str(tmp_path / "out.difflens"), "--json"],
+        ["annotate", "run_legacy_ro", "p1", "--note", "checked", "--json"],
+        ["pin", "run_legacy_ro", "p1", "--suite", str(tmp_path / "suite.jsonl"), "--json"],
+    ):
+        res = runner.invoke(cli_mod.app, cmd)
+        assert res.exit_code == 0, f"{cmd}: {res.output}"
+        assert hashlib.sha256(rfile.read_bytes()).hexdigest() == initial_sha, f"run.json changed after {cmd}"
+
+    r_xray = client.get("/api/runs/run_legacy_ro/tokens/p1.b.t0/internals", headers=hdrs)
+    assert r_xray.status_code == 200
+    assert r_xray.json()["inflection_layer"] == 1
+    assert hashlib.sha256(rfile.read_bytes()).hexdigest() == initial_sha
+
+    # Saving a newly computed uncached X-ray token adds ONLY the new token, leaving legacy p1.b.t0 untouched on disk
+    new_ti = TokenInternals(
+        token_ref="p1.b.t1",
+        prompt_id="p1",
+        side="b",
+        token_pos=1,
+        token_a_id=3,
+        token_a_text="a",
+        token_b_id=4,
+        token_b_text="b",
+        inflection_layer=1,
+        largest_step_layer=1,
+        inflection_summary="Splits at L1 (gap +5.00 logit)",
+        inflection_rule_version=INFLECTION_RULE_VERSION,
+    )
+    store.save_token_internals("run_legacy_ro", "p1", "p1.b.t1", new_ti)
+    on_disk = json.loads(rfile.read_text(encoding="utf-8"))
+    old_on_disk = on_disk["prompts"][0]["internals"]["p1.b.t0"]
+    new_on_disk = on_disk["prompts"][0]["internals"]["p1.b.t1"]
+    assert old_on_disk["inflection_layer"] == 0
+    assert old_on_disk["inflection_summary"] == "Diverges at L0 (+6.00 logit)"
+    assert old_on_disk.get("inflection_rule_version") is None
+    assert new_on_disk["inflection_rule_version"] == INFLECTION_RULE_VERSION
+    assert new_on_disk["inflection_layer"] == 1

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 import uuid
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 def utcnow_iso() -> str:
@@ -320,6 +320,7 @@ class TokenInternals(BaseModel):
     largest_step_layer: int | None = None  # Layer with the largest one-layer change of the logit gap
     inflection_summary: str = ""
     inflection_rule_version: int | None = None
+    _legacy_inflection: dict[str, Any] | None = PrivateAttr(default=None)
     residual_shift: list[LayerResidualPoint] = Field(default_factory=list)
     block_dla: list[LayerDLAPoint] = Field(default_factory=list)
     dla_available: bool = True

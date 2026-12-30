@@ -192,6 +192,16 @@ def normalize_bundle_inflection(bundle: RunBundle) -> RunBundle:
             )
             if not is_legacy_inflection(ti, layer_count_mismatch=mismatch):
                 continue
+            if ti._legacy_inflection is None:
+                ti._legacy_inflection = {
+                    "num_layers_a": ti.num_layers_a,
+                    "num_layers_b": ti.num_layers_b,
+                    "layer_count_mismatch": ti.layer_count_mismatch,
+                    "inflection_layer": ti.inflection_layer,
+                    "largest_step_layer": ti.largest_step_layer,
+                    "inflection_summary": ti.inflection_summary,
+                    "inflection_rule_version": ti.inflection_rule_version,
+                }
             if ti.num_layers_a is None and eff_a is not None:
                 ti.num_layers_a = eff_a
             if ti.num_layers_b is None and eff_b is not None:
@@ -206,6 +216,21 @@ def normalize_bundle_inflection(bundle: RunBundle) -> RunBundle:
             ti.inflection_summary = summary
             ti.inflection_rule_version = INFLECTION_RULE_VERSION
     return bundle
+
+
+def bundle_dump_preserving_legacy(bundle: RunBundle) -> dict[str, Any]:
+    """Dump a RunBundle for persistence without writing back in-memory legacy inflection upgrades."""
+    data = bundle.model_dump(mode="json")
+    raw_prompts = data.get("prompts")
+    if isinstance(raw_prompts, list):
+        for prompt, p_dict in zip(bundle.prompts, raw_prompts):
+            raw_internals = p_dict.get("internals") if isinstance(p_dict, dict) else None
+            if not isinstance(raw_internals, dict):
+                continue
+            for tref, ti in prompt.internals.items():
+                if ti._legacy_inflection is not None and tref in raw_internals and isinstance(raw_internals[tref], dict):
+                    raw_internals[tref].update(ti._legacy_inflection)
+    return data
 
 
 def detect_loop(

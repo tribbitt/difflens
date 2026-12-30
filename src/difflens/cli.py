@@ -2073,10 +2073,7 @@ def cmd_export(
         if html is not None:
             html = html.expanduser()
             export_run_html(bundle, output_path=html)
-            resolved = str(html.resolve())
-            bundle.html_report_path = resolved
-            store.save_run(bundle)
-            result["html_path"] = resolved
+            result["html_path"] = str(html.resolve())
 
         if bundle_out is not None:
             exported = store.export_bundle(run_id, bundle_out)

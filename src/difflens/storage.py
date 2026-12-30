@@ -23,6 +23,7 @@ from difflens.schemas import (
     PromptDiffResult,
     RunBundle,
     RunProgress,
+    TokenInternals,
     utcnow_iso,
 )
 
@@ -375,8 +376,10 @@ class RunStore:
                             merged.append(a)
                             seen.add(key)
                     bundle.annotations = merged
+            from difflens.checks import bundle_dump_preserving_legacy
+
             _atomic_write_json(afile, [a.model_dump(mode="json") for a in bundle.annotations])
-            _atomic_write_json(rfile, bundle.model_dump(mode="json"), compact=True)
+            _atomic_write_json(rfile, bundle_dump_preserving_legacy(bundle), compact=True)
             self._write_status_unlocked(bundle, rfile)
             self._clear_live_unlocked(bundle.run_id)
 
@@ -688,8 +691,10 @@ class RunStore:
                 if not replaced:
                     bundle.prompts.append(prompt_result)
 
+            from difflens.checks import bundle_dump_preserving_legacy
+
             rfile = self.run_file(run_id)
-            _atomic_write_json(rfile, bundle.model_dump(mode="json"), compact=True)
+            _atomic_write_json(rfile, bundle_dump_preserving_legacy(bundle), compact=True)
             self._write_status_unlocked(bundle, rfile)
             self._clear_live_unlocked(run_id)
         self._index_upsert(bundle)
@@ -727,6 +732,44 @@ class RunStore:
         live["progress"] = progress.model_dump(mode="json")
         live["updated_at"] = utcnow_iso()
         _atomic_write_json(self.live_file(run_id), live, compact=True)
+
+    def save_token_internals(
+        self,
+        run_id: str,
+        prompt_id: str,
+        token_ref: str,
+        internals: TokenInternals,
+    ) -> None:
+        """Persist a single newly computed TokenInternals entry without modifying existing legacy entries."""
+        _validate_run_id(run_id)
+        rfile = self.run_file(run_id)
+        with self._run_lock(run_id):
+            raw, _ = self._read_run_json(run_id)
+            prompts = raw.get("prompts")
+            target = None
+            if isinstance(prompts, list):
+                for p in prompts:
+                    if isinstance(p, dict) and p.get("prompt_id") == prompt_id:
+                        target = p
+                        break
+            if target is None:
+                raise KeyError(f"Prompt '{prompt_id}' not found in run '{run_id}'")
+            internals_map = target.get("internals")
+            if not isinstance(internals_map, dict):
+                internals_map = {}
+                target["internals"] = internals_map
+            internals_map[token_ref] = internals.model_dump(mode="json")
+            _atomic_write_json(rfile, raw, compact=True)
+            sfile = self.status_file(run_id)
+            if sfile.is_file():
+                try:
+                    status_data = json.loads(sfile.read_text(encoding="utf-8"))
+                    if isinstance(status_data, dict):
+                        st = rfile.stat()
+                        status_data["run_version"] = [st.st_ino, st.st_mtime_ns]
+                        _atomic_write_json(sfile, status_data, compact=True)
+                except Exception:
+                    pass
 
     def _load_annotations_for_write_unlocked(self, run_id: str) -> list[Annotation]:
         if not self.run_file(run_id).is_file():

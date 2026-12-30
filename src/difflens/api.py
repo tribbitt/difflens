@@ -1079,12 +1079,9 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
             missing_detail="Live worker needed to compute internals for this uncached token",
         )
 
-        # Re-read the latest run from disk before saving so annotations added concurrently
-        # while the live engine computed internals are never overwritten.
-        fresh_bundle = app.state.store.load_run(run_id)
-        fresh_prompt = _find_prompt(fresh_bundle, prompt_id)
-        fresh_prompt.internals[token_ref] = internals
-        app.state.store.save_run(fresh_bundle)
+        # Patch only the new token's internals directly into run.json so neither concurrent
+        # annotations nor any pre-existing legacy internals entries are modified on disk.
+        app.state.store.save_token_internals(run_id, prompt_id, token_ref, internals)
         return internals.model_dump()
 
     @app.post("/api/runs/{run_id}/tokens/{token_ref:path}/rebranch", dependencies=[Depends(verify_token)])
