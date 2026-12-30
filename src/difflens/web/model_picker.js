@@ -26,12 +26,10 @@ FL.models = (() => {
   /** The machine that has the files of a model, or null for a Hugging Face name, which works on any machine. */
   const hostOf = (ref) => parsePath(ref)?.host ?? null;
 
-  /** The last part of the name. A folder such as `checkpoint-500` also has its parent. */
+  /** The name of a model without its machine, because the picker shows the machine with the place. */
   function shortName(ref) {
-    const name = FL.modelName(ref);
-    const where = parsePath(ref);
-    if (where && where.host !== "local") return name.replace(/^[^:]*:/, "");
-    return where && !/models--[^/]+\/snapshots\//.test(ref) ? name : name.split("/").pop().replace(/@([0-9a-f]{7})[0-9a-f]{33}$/, "@$1");
+    const isRemote = ![null, "local"].includes(hostOf(ref));
+    return isRemote ? FL.modelName(ref).replace(/^[^:]*:/, "") : FL.modelName(ref);
   }
 
   const shortPath = (path) => path.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
@@ -570,10 +568,9 @@ FL.ModelPicker = class ModelPicker {
     }
     if (host === "local") ModelPicker.lastFolder = folder;
 
-    const useRow = (ref, facts, title) => ({ key: "typed", name: title, icon: "plus", title: ref, facts, run: () => this.pick(ref) });
     if (listing.error) {
       const ref = this.typedRef();
-      return { message: host === "local" ? listing.error : models.sshProblem(host, listing.error), isBad: true, groups: [{ rows: ref ? [useRow(ref, ["The folder could not be read"], `Use ${ref}`)] : [] }] };
+      return { message: host === "local" ? listing.error : models.sshProblem(host, listing.error), isBad: true, groups: [{ rows: ref ? [this.useRow(ref, ["The folder could not be read"], `Use ${ref}`)] : [] }] };
     }
     if (listing.exists === false) {
       const near = listing.nearest.replace(/\/?$/, "/");
@@ -586,47 +583,55 @@ FL.ModelPicker = class ModelPicker {
     const starts = shown.filter((e) => e.name.toLowerCase().startsWith(typed));
     const matches = starts.length ? starts : shown.filter((e) => e.name.toLowerCase().includes(typed));
     matches.sort((a, b) => (b.name === name) - (a.name === name) || b.is_checkpoint - a.is_checkpoint || a.name.localeCompare(b.name, undefined, { numeric: true }));
-    const rows = matches.map((entry) => {
-      const ref = base + entry.name;
-      const into = () => this.go(`${ref}/`);
-      return {
-        key: ref, name: entry.name, icon: entry.is_checkpoint ? "layers" : "folder", title: ref,
-        facts: entry.is_checkpoint ? [...models.facts({ ...entry, kind: "local" }), models.problem(entry), !entry.state && !entry.is_lora && "Model"].filter(Boolean) : [],
-        when: entry.saved_at ? `saved ${FL.timeAgo(entry.saved_at)}` : "", isChosen: ref === this.ref, takenBy: this.source.takenBy(ref, this),
-        run: entry.is_checkpoint ? () => this.pick(ref) : into, into: entry.is_checkpoint ? into : null, complete: name && entry.name !== name ? into : null,
-      };
-    });
+    const rows = matches.map((entry) => this.folderRow(entry, base, name));
+    if (!name) return this.openFolder({ listing, prefix, folder, rows });
+    return rows.length ? { groups: [{ rows }] } : this.noFolder({ listing, host, path, base, name, here });
+  }
 
-    const extra = [];
-    if (!name) {
-      const self = base.replace(/(.)\/$/, "$1");
-      // Another machine does not describe the open folder, but the list of its parent does, if it was open before.
-      const up = ModelPicker.split(folder.slice(0, -1));
-      const entry = this.folders.get(prefix + up.folder)?.entries?.find((e) => e.name === up.name);
-      const facts = listing.folder || (entry?.is_checkpoint ? { ...entry, kind: "ssh" } : null);
-      const isModel = Boolean(facts && facts.state !== "not_a_model" && (facts.is_lora || facts.model_type || entry?.is_checkpoint));
-      const isRoot = /^(?:|~|\/|\.\.?)\/?$/.test(folder);
-      const canUse = !isRoot && facts?.state !== "not_a_model";
-      const use = canUse && useRow(self, facts && isModel ? [facts.is_lora ? null : "This is a model", ...models.facts(facts), models.problem(facts)].filter(Boolean) : [], "Use this folder");
-      if (use && isModel) extra.push(use);
-      if (folder !== "/") extra.push({ key: "up", name: "Parent folder", icon: "up", run: () => this.go(prefix + ModelPicker.parentOf(folder)) });
-      return {
-        message: rows.length || isRoot || isModel ? null : listing.exists ? "No folders inside" : "No folders inside, or the path does not exist",
-        groups: [{ rows: [...extra, ...rows, use && !isModel && use].filter(Boolean) }], first: isModel || !rows.length ? 0 : extra.length,
-      };
-    }
-    if (rows.length) return { groups: [{ rows }] };
-    if (host === "local") {
-      const known = this.lookUp(path);
-      if (!known) return { groups: [] };
-      if (known.state === "file") {
-        const isModel = listing.folder && !["not_a_model", "unknown"].includes(listing.folder.state);
-        const parent = base.replace(/(.)\/$/, "$1");
-        const use = isModel && useRow(parent, models.facts(listing.folder), `Use ${models.shortPath(parent)}`);
-        return { message: `“${name}” is a file. Choose the folder of the model.`, isBad: !isModel, groups: [{ rows: use ? [use] : [] }] };
-      }
-    }
-    return { message: `There is no folder “${name}” in ${here}`, isBad: true, groups: [] };
+  useRow(ref, facts, title) { return { key: "typed", name: title, icon: "plus", title: ref, facts, run: () => this.pick(ref) }; }
+
+  /** One folder in the list. A model is a choice, and its arrow goes into it. Another folder opens. */
+  folderRow(entry, base, typed) {
+    const { models } = FL;
+    const ref = base + entry.name;
+    const into = () => this.go(`${ref}/`);
+    const row = { key: ref, name: entry.name, title: ref, isChosen: ref === this.ref, takenBy: this.source.takenBy(ref, this), complete: typed && entry.name !== typed ? into : null };
+    if (!entry.is_checkpoint) return { ...row, icon: "folder", facts: [], run: into };
+    return {
+      ...row, icon: "layers", when: entry.saved_at ? `saved ${FL.timeAgo(entry.saved_at)}` : "", run: () => this.pick(ref), into,
+      facts: [...models.facts({ ...entry, kind: "local" }), models.problem(entry), !entry.state && !entry.is_lora && "Model"].filter(Boolean),
+    };
+  }
+
+  /** The list for a path that ends with a slash: the folder itself if it can be a model, the way up, and what is inside. */
+  openFolder({ listing, prefix, folder, rows }) {
+    const { models } = FL;
+    const self = (prefix + folder).replace(/(.)\/$/, "$1");
+    // Another machine does not describe the open folder, but the list of its parent does, if it was open before.
+    const up = ModelPicker.split(folder.slice(0, -1));
+    const entry = this.folders.get(prefix + up.folder)?.entries?.find((e) => e.name === up.name);
+    const facts = listing.folder || (entry?.is_checkpoint ? { ...entry, kind: "ssh" } : null);
+    const isModel = Boolean(facts && facts.state !== "not_a_model" && (facts.is_lora || facts.model_type || entry?.is_checkpoint));
+    const isRoot = /^(?:|~|\/|\.\.?)\/?$/.test(folder);
+    const use = !isRoot && facts?.state !== "not_a_model"
+      && this.useRow(self, isModel ? [facts.is_lora ? null : "This is a model", ...models.facts(facts), models.problem(facts)].filter(Boolean) : [], "Use this folder");
+    const parent = folder !== "/" && { key: "up", name: "Parent folder", icon: "up", run: () => this.go(prefix + ModelPicker.parentOf(folder)) };
+    const top = [isModel && use, parent].filter(Boolean);
+    return {
+      message: rows.length || isRoot || isModel ? null : listing.exists ? "No folders inside" : "No folders inside, or the path does not exist",
+      groups: [{ rows: [...top, ...rows, !isModel && use].filter(Boolean) }], first: isModel || !rows.length ? 0 : top.length,
+    };
+  }
+
+  /** The answer for a name that no folder has. It can be a file, and only this machine can say so. */
+  noFolder({ listing, host, path, base, name, here }) {
+    const known = host === "local" ? this.lookUp(path) : { state: "missing" };
+    if (!known) return { groups: [] };
+    if (known.state !== "file") return { message: `There is no folder “${name}” in ${here}`, isBad: true, groups: [] };
+    const isModel = listing.folder && !["not_a_model", "unknown"].includes(listing.folder.state);
+    const parent = base.replace(/(.)\/$/, "$1");
+    const rows = isModel ? [this.useRow(parent, FL.models.facts(listing.folder), `Use ${FL.models.shortPath(parent)}`)] : [];
+    return { message: `“${name}” is a file. Choose the folder of the model.`, isBad: !isModel, groups: [{ rows }] };
   }
 
   static parentOf(folder) {

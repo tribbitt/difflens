@@ -147,7 +147,18 @@ FL.Launcher = class Launcher {
         el.advanced),
       el.setup);
 
-    // Eval files
+    this.buildResults({ path, box, side, pair, head });
+    FL.fill(this.root, el.checkpoints, el.results);
+    this.bind();
+    this.renderSuite();
+    this.changed();
+    this.renderResults();
+  }
+
+  /** The form for eval files. It uses the same parts as the form for models. */
+  buildResults({ path, box, side, pair, head }) {
+    const { h } = FL;
+    const { el } = this;
     const evalFile = (name, letter, role) => {
       const title = `Eval file ${letter.toUpperCase()}`;
       return side(letter, title, role, box(path(name, title, `/path/to/results_${letter}.jsonl`, "is-large"), this.fileButton(name, `Choose eval file ${letter.toUpperCase()}`, ["JSON Lines (*.jsonl;*.json)"])), el[`${name}Error`] = h("p", { class: "launch-note is-bad", role: "alert" }));
@@ -176,12 +187,6 @@ FL.Launcher = class Launcher {
           h("pre", { class: "text-block" }, '{"id": "q1", "prompt": "…",\n "output": "…", "passed": true}'),
           h("p", { class: "hint" }, "Eval files have no X-ray.")),
         h("div", { class: "setup-foot" }, el.resultsNote, el.launchResults)));
-
-    FL.fill(this.root, el.checkpoints, el.results);
-    this.bind();
-    this.renderSuite();
-    this.changed();
-    this.renderResults();
   }
 
   bind() {
