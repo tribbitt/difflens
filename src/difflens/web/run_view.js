@@ -134,6 +134,14 @@ FL.RunView = class RunView {
   /** When the chat formats differ, what the token scores read, in one sentence. Null otherwise. */
   get formatNote() { return this.prompt && FL.explain.lockstepFormatNote(this.prompt, this.run); }
 
+  /**
+   * Whether the server has this run's two models in memory, as far as this page knows: after a Load layers or a Try
+   * of the same pair. The server keeps one pair, so another pair, or Unload, takes it out.
+   */
+  get isWarm() { return RunView.warmPair === this.pairKey; }
+  set isWarm(value) { RunView.warmPair = value ? this.pairKey : null; }
+  get pairKey() { return this.run && [this.run.model_a?.raw, this.run.model_b?.raw, this.run.model_a?.base_model, this.run.model_b?.base_model].join("\n"); }
+
   /** What A and B are: two models, or two eval files. */
   get sideWord() { return this.run?.mode === "results_diff" ? "File" : "Model"; }
 
@@ -257,7 +265,7 @@ FL.RunView = class RunView {
     const edit = (text, settings, isMain) => h("button", { type: "button", class: `btn ${isMain ? "btn-primary" : ""}`, onclick: () => this.host.onEditRun(run.run_id, "same", settings) }, text);
     return [error, h("div", { class: "fixes" },
       actions.map((a, i) => edit(a.text, a.settings, i === 0)),
-      canUnload && h("button", { type: "button", class: "btn", title: "Free the GPU memory that DiffLens holds", onclick: (ev) => this.host.unload(ev.currentTarget) }, "Unload models"),
+      canUnload && h("button", { type: "button", class: "btn", title: "Free the GPU memory that DiffLens holds", onclick: (ev) => { RunView.warmPair = null; this.host.unload(ev.currentTarget); } }, "Unload models"),
       kind === "again" ? edit("Run again…", undefined, true) : edit("Change models", undefined, !actions.length))];
   }
 
@@ -1415,6 +1423,9 @@ FL.RunView = class RunView {
 
   /** Widths of the run pane that hold the prompt list, the prompt and the X-ray, or the prompt and the X-ray. As in run.css. */
   static PANES = { three: 1060, two: 800 };
+
+  /** The model pair that the server has in memory, as far as this page knows. See `isWarm`. */
+  static warmPair = null;
 
   /** Until the user closes the X-ray panel. Each run has its own view, so this is shared and lasts until the window closes. */
   static canAutoOpen = true;

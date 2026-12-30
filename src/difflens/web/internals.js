@@ -50,6 +50,7 @@ FL.XrayPanel = class XrayPanel {
     this.render();
     try {
       view.addInternals(ref, await view.callToken(ref, "internals", { signal: request.signal }));
+      view.isWarm = true;
     } catch (err) {
       if (request !== this.request) return;
       this.loadError = err.message;
@@ -124,19 +125,24 @@ FL.XrayPanel = class XrayPanel {
       charts.headline(odds.headline), charts.choicesTable(odds, { action, restAction: other }));
   }
 
+  /** Only when the models still have to load: once they are in memory, a request takes seconds. */
+  slowHint() {
+    return !this.view.isWarm && FL.h("p", { class: "hint" }, "The first time can take a minute.");
+  }
+
   missingLayers(ref) {
     const { h, icon } = FL;
     const { canCompute } = this.view;
     if (this.request) {
       return h("div", { class: "xray-state", role: "status" }, h("div", { class: "meter is-waiting" }, h("i")),
-        h("p", null, "Loading layers"), h("p", { class: "hint" }, "The first time can take a minute."));
+        h("p", null, "Loading layers"), this.slowHint());
     }
     const error = this.loadError || this.view.prompt.internals_errors?.[ref];
     return h("div", { class: "xray-state" },
       error && h("p", { class: "notice is-bad" }, icon("alert"), error),
       !canCompute ? h("p", null, "Layers were not saved for this token.") : [
         h("button", { type: "button", class: "btn btn-primary", onclick: () => this.load() }, icon("layers"), error ? "Try again" : "Load layers"),
-        h("p", { class: "hint" }, "The first time can take a minute."),
+        this.slowHint(),
       ],
       this.savedTokens(ref));
   }
@@ -378,6 +384,7 @@ FL.XrayPanel = class XrayPanel {
     this.render();
     try {
       job.result = await this.view.callToken(job.ref, "rebranch", { method: "POST", body: { forced_token_id: job.forcedId, max_new_tokens: job.max } });
+      this.view.isWarm = true;
     } catch (err) {
       job.error = err.message;
     }
@@ -413,7 +420,7 @@ FL.XrayPanel = class XrayPanel {
         job.isCustom && h("label", { class: "field" }, h("span", { class: "field-label" }, "Token ID"), h("input", { class: "input", name: "token", type: "number", min: 0, required: true, value: job.forcedId, disabled: isRunning })),
         h("label", { class: "field" }, h("span", { class: "field-label" }, "Max tokens"), h("input", { class: "input", name: "max", type: "number", min: 1, max: 4096, required: true, value: job.max, disabled: isRunning })),
         h("button", { type: "submit", class: "btn btn-primary", disabled: isRunning }, isRunning ? "Running" : "Run")),
-      isRunning && [h("div", { class: "meter is-waiting" }, h("i")), h("p", { class: "hint" }, "The first time can take a minute.")],
+      isRunning && [h("div", { class: "meter is-waiting" }, h("i")), this.slowHint()],
       job.error && h("p", { class: "notice is-bad" }, icon("alert"), job.error),
       job.result && [branch("a"), branch("b")]);
   }

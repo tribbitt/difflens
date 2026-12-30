@@ -126,3 +126,10 @@ test("a failed load names the side that the engine gives, and reads the text onl
   assert.equal(FL.explain.failureReason(run({ raw_error: "org/model-instruct is missing" })), "Model B was not found");
   assert.equal(FL.explain.failureReason(run({ raw_error: "no name here" })), "A model was not found");
 });
+
+test("live progress of one model at a time is said in plain words", () => {
+  const say = FL.explain.progressMessage;
+  assert.equal(say("Sequential pass 1/2: generating & lockstep scoring Model B..."), "Step 1 of 2: Model B writes its answers and scores them");
+  assert.equal(say("Sequential pass 2/2: generating & lockstep scoring Model A..."), "Step 2 of 2: Model A writes its answers and reads B's");
+  assert.equal(say("Something new from the engine"), "Something new from the engine");
+});

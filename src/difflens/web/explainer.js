@@ -623,9 +623,9 @@ FL.explain = (() => {
       [/check regressions? across|->/, () => ""], // the engine's verdict at the end. The headline says it once the run is done.
       [/^Precomputing X-ray internals for top (\d+) diverged token\(s\)/, (m) => `Saving layers for ${plural(Number(m[1]), "token")}`],
       [/^Capturing X-ray internals \(Model ([AB])\) for (\d+) token\(s\)/, (m) => `Saving Model ${m[1]}'s layers for ${plural(Number(m[2]), "token")}`],
-      [/^Sequential pass 1\/3/, () => "Model A writes its answers, step 1 of 3"],
-      [/^Sequential pass 2\/3/, () => "Model B writes and both score it, step 2 of 3"],
-      [/^Sequential pass 3\/3/, () => "Model A scores Model B's text, step 3 of 3"],
+      // One model at a time: B writes and scores its answers first, then A writes its own and reads B's.
+      [/^Sequential pass (\d+)\/(\d+)\b.*Model B/, (m) => `Step ${m[1]} of ${m[2]}: Model B writes its answers and scores them`],
+      [/^Sequential pass (\d+)\/(\d+)\b.*Model A/, (m) => `Step ${m[1]} of ${m[2]}: Model A writes its answers and reads B's`],
       [/^Launching remote worker on '([^']+)'/, (m) => `Starting on ${m[1]}`],
       [/^(Loading models|Running preflight checks|Queued detached diff job|Diff completed)/, () => ""],
     ];
