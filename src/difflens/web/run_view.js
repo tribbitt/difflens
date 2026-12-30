@@ -948,6 +948,11 @@ FL.RunView = class RunView {
           }
           const saved = await this.call("/pin", { method: "POST", body: { prompt_id: p.prompt_id, suite_path: data.suite_path.trim() || "difflens.yaml", tag: data.tag, check } });
           this.notify(`Pinned ${saved.prompt_id} to ${saved.suite_path}`, "good");
+        } else if (!data.label) {
+          form.querySelector(".form-error").textContent = "Choose what this change is.";
+          form.querySelector(".select-button").focus();
+          button.disabled = false;
+          return;
         } else if (this.editing) {
           const { id } = this.editing;
           const saved = await this.call(`/annotations/${encodeURIComponent(id)}`, { method: "PUT", body: { label: data.label, note: data.note.trim() } });
@@ -981,16 +986,19 @@ FL.RunView = class RunView {
           h("input", { class: "input", name: "check_value", spellcheck: "false", autocomplete: "off", oninput: (ev) => { ev.target.form.querySelector(".check-error").textContent = ""; } }),
           h("span", { class: "check-error is-bad", role: "alert" })),
       ] : [
-        choice("What this change is", "label", this.editing?.label || "expected_change", [["expected_change", "Expected change"], ["regression", "Regression"], ["noise", "Noise"], ["investigate", "Needs a look"], ["other", "Other"]]),
+        // The type that fits the outcome, else none: a note must not say "Expected change" about a regression by itself.
+        choice("What this change is", "label", this.editing?.label || { broke: "regression", unreliable: "investigate" }[FL.explain.promptStatus(p).key] || "",
+          [["", "Choose a type"], ["expected_change", "Expected change"], ["regression", "Regression"], ["noise", "Noise"], ["investigate", "Needs a look"], ["other", "Other"]]),
         // A small text area, so line breaks stay. ⌘ or Ctrl with Return saves.
         field("Note", h("textarea", {
           class: "input note-input", name: "note", rows: 2, placeholder: "Why this changed", value: this.editing?.note,
           onkeydown: (ev) => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); ev.target.form.requestSubmit(); } },
         }), "is-wide"),
       ],
-      h("button", { type: "submit", class: "btn btn-primary" }, isPin ? "Pin prompt" : "Save note"),
-      h("button", { type: "button", class: "btn", onclick: () => this.toggleForm(this.state.form) }, "Cancel"),
-      h("p", { class: "form-error is-bad", role: "alert" }));
+      h("p", { class: "form-error is-bad", role: "alert" }),
+      h("div", { class: "form-actions" },
+        h("button", { type: "submit", class: "btn btn-primary" }, isPin ? "Pin prompt" : "Save note"),
+        h("button", { type: "button", class: "btn", onclick: () => this.toggleForm(this.state.form) }, "Cancel")));
   }
 
   /**

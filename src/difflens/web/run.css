@@ -206,7 +206,8 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .check { display: inline-flex; align-items: center; gap: var(--s1); min-height: 20px; }
 .check .icon { width: 14px; height: 14px; }
 
-.inline-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s3); padding: var(--s3); background: var(--bg-panel); border: 1px solid var(--line); border-radius: var(--r-panel); }
+/* Fields line up at the top, so a taller field does not lift its label. The buttons have a row of their own. */
+.inline-form { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--s3); padding: var(--s3); background: var(--bg-panel); border: 1px solid var(--line); border-radius: var(--r-panel); }
 .inline-form .field { min-width: 156px; }
 .inline-form .is-wide { flex: 1 1 200px; }
 .form-error { flex-basis: 100%; }
@@ -219,7 +220,8 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .note-actions { display: inline-flex; margin-left: auto; }
 .note-actions .btn-icon { width: 24px; height: 24px; }
 .note-actions .icon { width: 14px; height: 14px; }
-.note-input { height: auto; min-height: var(--h-control); padding: 5px var(--s2); line-height: 18px; resize: vertical; }
+.note-input { height: auto; min-height: var(--h-control); padding: 5px var(--s2); font: var(--fs-body)/18px var(--sans); resize: vertical; }
+.form-actions { display: flex; flex-basis: 100%; gap: var(--s2); }
 
 /* ---- tokens */
 
