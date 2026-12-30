@@ -636,6 +636,8 @@ FL.explain = (() => {
     const different = prompts.filter((p) => !sameText(p));
     const quiet = prompts.every((p) => (promptKl(p) || 0) <= Math.max(run.noise_floor_kl || 0, KL_FLOOR));
 
+    // A headline about changed answers first says if any check got worse, because that is what people look for.
+    const passed = (text) => (checked.length ? `No regressions · ${text.charAt(0).toLowerCase()}${text.slice(1)}` : text);
     let level;
     let tone;
     let headline;
@@ -648,9 +650,9 @@ FL.explain = (() => {
     } else if (counts.fixed) {
       [level, tone, headline] = ["behavior_changed", "good", `${n.b} fixed ${plural(counts.fixed, "prompt")}, with no regressions`];
     } else if (different.some((p) => overlap(p) < SMALL_EDIT)) {
-      [level, tone, headline] = ["behavior_changed", "change", answersDiffer(different.length, total)];
+      [level, tone, headline] = ["behavior_changed", "change", passed(answersDiffer(different.length, total))];
     } else if (different.length) {
-      [level, tone, headline] = ["minor_shift", "neutral", `Most words match, on ${share(different.length, total)}`];
+      [level, tone, headline] = ["minor_shift", "neutral", passed(`Most words match, on ${share(different.length, total)}`)];
     } else if (!quiet) {
       [level, tone, headline] = ["minor_shift", "neutral", "Same answers, odds shifted"];
     } else {

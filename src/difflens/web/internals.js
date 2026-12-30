@@ -36,6 +36,7 @@ FL.XrayPanel = class XrayPanel {
     if (!this.rebranch) return false;
     this.rebranch = null;
     this.render();
+    FL.RunView.returnFocus(this.rebranchReturn);
     return true;
   }
 
@@ -110,11 +111,11 @@ FL.XrayPanel = class XrayPanel {
     const isRunning = this.rebranch?.status === "running";
     const action = view.canCompute && ((row) => h("button", {
       type: "button", class: "btn btn-icon", title: "Write this token, and let both models go on from it", "aria-label": `Try ${FL.explain.tokenName(row.text)}`,
-      disabled: isRunning, onclick: () => this.tryToken(row.id),
+      disabled: isRunning, "data-try": row.id, onclick: (ev) => this.tryToken(row.id, ev.currentTarget),
     }, icon("branch")));
     const other = view.canCompute && h("button", {
       type: "button", class: "btn btn-icon", title: "Other token… Write a token by its ID, and let both models go on from it (E)", "aria-label": "Other token",
-      disabled: isRunning, onclick: () => this.startRebranch(null, { isCustom: true }),
+      disabled: isRunning, "data-try": "other", onclick: (ev) => this.startRebranch(null, { isCustom: true, opener: ev.currentTarget }),
     }, icon("branch"));
     return this.section("Top choices", {},
       view.formatNote && h("p", { class: "hint format-hint" }, FL.explain.lockstepFormatNote(view.prompt, view.run, { isShort: true })),
@@ -332,9 +333,11 @@ FL.XrayPanel = class XrayPanel {
   // ---------------------------------------------------------------- edit and re-branch
 
   /** Open the form for one token, for the most likely token that was not written, or for a token ID to type. */
-  startRebranch(tokenId, { isCustom = false } = {}) {
+  startRebranch(tokenId, { isCustom = false, opener = null } = {}) {
     const { view } = this;
     if (!view.canCompute || !view.token) return;
+    // The panel draws again, so find a button of its rows by its `data-try`.
+    if (!this.rebranch) this.rebranchReturn = FL.RunView.focusTarget(opener || document.activeElement, this.el, opener?.dataset.try ? `[data-try="${opener.dataset.try}"]` : null);
     const ref = view.refOf(view.token);
     const { rows } = FL.insights.choices(view.token, view.internalsOf(ref), view.run);
     const forcedId = tokenId ?? (rows.find((r) => !r.isWritten) || rows[0])?.id ?? view.token.token_id;
@@ -346,8 +349,8 @@ FL.XrayPanel = class XrayPanel {
   }
 
   /** Run one of the listed tokens at once. The form stays open, to change the token or the length. */
-  tryToken(tokenId) {
-    this.startRebranch(tokenId);
+  tryToken(tokenId, opener) {
+    this.startRebranch(tokenId, { opener });
     if (this.rebranch) this.runRebranch();
   }
 

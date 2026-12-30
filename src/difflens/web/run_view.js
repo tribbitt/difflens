@@ -26,6 +26,7 @@ FL.RunView = class RunView {
     this.openBlocks = new Set(); // keys of the open <think> blocks
     this.markChoices = new Map(); // prompt ID to the user's choice for "Highlight changes"
     this.rows = new Map(); // prompt ID to `{ key, el }` of its row in the list
+    this.disagreements = new WeakMap(); // prompt to `{ skipThink, list }`, for the stepper
     this.isRunDetailsOpen = false;
     this.isPromptOpen = false;
     this.isXrayOpen = false;
@@ -159,7 +160,7 @@ FL.RunView = class RunView {
     // Only notes that stop a run or can change answers. Notes about loading or training are in the panel, without a count.
     const { counts: notes } = FL.explain.summarizePreflight(run.preflight);
     const warnings = run.preflight ? notes.blocks + notes.comparison : 0;
-    const tab = (key, text, count) => h("button", { type: "button", class: "story-tab", "data-panel": key, "aria-expanded": String(panel === key), onclick: () => this.setPanel(panel === key ? null : key) },
+    const tab = (key, text, count) => h("button", { type: "button", class: "story-tab", "data-panel": key, "aria-expanded": String(panel === key), onclick: () => this.setPanel(panel === key ? null : key, key) },
       text, count > 0 && h("span", { class: "badge is-warn" }, count), icon("chevron", "caret"));
     const broke = run.prompts.filter((p) => p.check_delta === "pass->fail").length;
     const canRerun = this.isLiveHost && run.mode === "gpu_diff" && !this.isRunning && broke > 0 && this.host.onRerunRegressions;
@@ -184,8 +185,8 @@ FL.RunView = class RunView {
     if (focusKey) this.els.story.querySelector(focusKey)?.focus({ preventScroll: true });
   }
 
-  /** Open one part under the story strip, or none. A part that closes plays its way out first. */
-  async setPanel(panel) {
+  /** Open one part under the story strip, or none. A part that closes plays its way out first. `from` is the key of the tab that was used. */
+  async setPanel(panel, from = null) {
     const open = this.els.story.querySelector(".story-panel");
     this.state.panel = panel;
     if (open && !panel) {
@@ -193,6 +194,8 @@ FL.RunView = class RunView {
       if (this.state.panel !== panel) return; // opened again in the meantime
     }
     this.renderStory();
+    // A click in Safari does not focus a button, so name the tab and do not count on the focus being there.
+    if (from) this.els.story.querySelector(`[data-panel="${from}"]`)?.focus({ preventScroll: true });
   }
 
   /**
@@ -358,18 +361,24 @@ FL.RunView = class RunView {
     return (this.run?.prompts || []).filter((p) => this.matches(p)).sort((a, b) => order(a, b) || byId(a, b));
   }
 
+  /**
+   * Change the filter, the order or "Skip reasoning". A filter that hides the open prompt opens the first one that
+   * it shows. A filter that shows none keeps the open prompt, and the list says that nothing matches.
+   */
   setView(patch) {
     Object.assign(this.state, patch);
     this.renderPrompts();
     if ("skipThink" in patch) this.renderDetail();
     for (const el of this.els.story.querySelectorAll("[data-filter]")) el.setAttribute("aria-pressed", String(el.dataset.filter === this.state.filter));
+    if ("filter" in patch && this.prompt && !this.matches(this.prompt)) {
+      const [first] = this.visiblePrompts();
+      if (first) this.selectPrompt(first.prompt_id);
+    }
   }
 
   /** Show only one kind of prompt and open its first one. The same count again shows all prompts. */
   toggleFilter(filter) {
     this.setView({ filter: this.state.filter === filter ? "all" : filter });
-    const [first] = this.visiblePrompts();
-    if (first && !(this.prompt && this.matches(this.prompt))) this.selectPrompt(first.prompt_id);
   }
 
   /** The controls and the list stay, so a pick in a menu keeps the focus, and a row that did not change is not drawn again. */
@@ -401,7 +410,7 @@ FL.RunView = class RunView {
     const rows = this.visiblePrompts();
     const scroll = list.scrollTop;
     const focused = list.contains(document.activeElement) && document.activeElement; // moving a row drops its focus
-    const empty = this.isRunning ? "Prompts show here when they finish." : prompts.length ? "No matches." : "No results.";
+    const empty = this.isRunning ? "Prompts show here when they finish." : prompts.length ? "No prompt matches this filter." : "No results.";
     if (rows.length) list.replaceChildren(...rows.map((p) => this.promptRow(p)));
     else FL.fill(list, h("p", { class: "empty" }, empty));
     list.scrollTop = scroll;
@@ -479,7 +488,7 @@ FL.RunView = class RunView {
     }
     const tag = { guard: "Must keep working", target: "Should improve" }[p.tag];
     const button = (kind, name, text, key) => h("button", {
-      type: "button", class: "btn btn-quiet", title: `${text} (${key})`, "aria-expanded": String(this.state.form === kind), onclick: () => this.toggleForm(kind),
+      type: "button", class: "btn btn-quiet", title: `${text} (${key})`, "data-form": kind, "aria-expanded": String(this.state.form === kind), onclick: (ev) => this.toggleForm(kind, ev.currentTarget),
     }, icon(name), h("span", null, text));
     const summary = explain.summarizePrompt(p, this.run);
     const format = explain.formatNote(p, this.run);
@@ -705,13 +714,16 @@ FL.RunView = class RunView {
         h("i", { class: "swatch is-flip-tick" }), "Disagreement"));
     const scale = `Each bar is one token. In a narrow chart, one bar can stand for a few tokens next to each other and shows the largest. The height is the KL on a square-root scale, full at KL ${insights.KL_FULL}.`;
 
+    this.stepButtons = [[-1, "Previous", "p", icon("chevron", "is-left")], [1, "Next", "n", icon("chevron")]].map(([dir, word, key, mark]) => h("button", {
+      type: "button", class: "btn btn-icon", title: `${word} disagreement (${key})`, "aria-label": `${word} disagreement`, onclick: () => this.stepDisagreement(dir),
+    }, mark));
     const node = h("section", { class: `block tokens-block is-from-${this.side}` },
       this.sectionHead(["Token agreement ", h("span", { class: "agreement" }, explain.agreement(p).text, mean.kl !== null && h("span", { class: "muted", title: `${mean.label}. ${mean.detail}` }, ` · KL ${kl(mean.kl)}`))], "lockstep",
         reasoning && h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: skipThink, onchange: (ev) => this.setView({ skipThink: ev.target.checked }) }), "Skip reasoning"),
         steps > 0 && h("div", { class: "stepper" },
-          h("button", { type: "button", class: "btn btn-icon", title: "Previous disagreement (p)", "aria-label": "Previous disagreement", onclick: () => this.stepDisagreement(-1) }, icon("chevron", "is-left")),
+          this.stepButtons[0],
           this.stepLabel = h("span", { "aria-live": "polite", title: "Tokens where the models put different tokens first" }),
-          h("button", { type: "button", class: "btn btn-icon", title: "Next disagreement (n)", "aria-label": "Next disagreement", onclick: () => this.stepDisagreement(1) }, icon("chevron")))),
+          this.stepButtons[1])),
       this.formatNote && h("p", { class: "format-note" }, icon("info"), h("span", null, this.formatNote)),
       reasoning && charts.headline(reasoning),
       (this.trace || legend.childElementCount > 0) && h("div", { class: "trace" }, h("div", { class: "trace-head" }, this.trace && h("span", { class: "trace-title", title: scale }, "Difference by token"), legend), this.trace),
@@ -746,7 +758,9 @@ FL.RunView = class RunView {
     const list = insights.moments(this.prompt, this.run, 5, this.state);
     if (!list.length) {
       const top = explain.rankedTokens(this.prompt, this.run)[0];
-      FL.fill(this.momentsBox, top && h("p", { class: "calm" }, "No big differences", h("button", { type: "button", class: "btn", onclick: () => this.openToken(top.ref) }, icon("layers"), `Inspect token ${top.token.pos + 1}`)));
+      FL.fill(this.momentsBox, top && h("p", { class: "calm" }, "No big differences",
+        h("button", { type: "button", class: "btn calm-open", "data-pos": top.token.pos, onclick: () => this.openToken(top.ref) }, icon("layers"), `Inspect token ${top.token.pos + 1}`)));
+      this.markMoment();
       return;
     }
     /** What a click does. An icon marks the tokens whose layers are saved. */
@@ -837,10 +851,16 @@ FL.RunView = class RunView {
 
   // ---------------------------------------------------------------- pin and annotate
 
-  toggleForm(kind) {
-    this.state.form = this.state.form === kind ? null : kind;
+  /** Open or close a form. `opener` is its button; a shortcut leaves it out, and the focus then goes back to where it was. */
+  toggleForm(kind, opener = null) {
+    const isOpening = this.state.form !== kind;
+    // The detail draws again, so find the button, or the token text, by a selector.
+    const from = opener || document.activeElement;
+    if (isOpening) this.formReturn = RunView.focusTarget(from, this.els.detail, opener ? `[data-form="${kind}"]` : from?.classList?.contains("stream") ? ".stream" : null);
+    this.state.form = isOpening ? kind : null;
     this.renderDetail();
-    this.els.detail.querySelector(".inline-form input:not([type=hidden])")?.focus();
+    if (isOpening) this.els.detail.querySelector(".inline-form input:not([type=hidden])")?.focus();
+    else RunView.returnFocus(this.formReturn);
   }
 
   renderForm() {
@@ -867,6 +887,7 @@ FL.RunView = class RunView {
         }
         this.state.form = null;
         this.renderDetail();
+        RunView.returnFocus(this.formReturn);
       } catch (err) {
         button.disabled = false;
         form.querySelector(".form-error").textContent = err.message;
@@ -935,15 +956,48 @@ FL.RunView = class RunView {
     pane.scrollTop += box.height > view.height / 2 ? box.top - view.top - 24 : (box.top + box.bottom - view.top - view.bottom) / 2;
   }
 
+  /** Mark the token that the X-ray shows. A button that would open that same token again hides. */
   markMoment() {
-    for (const el of this.momentsBox?.querySelectorAll(".moment") || []) el.setAttribute("aria-current", String(this.isXrayOpen && Number(el.dataset.pos) === this.state.pos));
+    const isShown = (el) => this.isXrayOpen && Number(el.dataset.pos) === this.state.pos;
+    for (const el of this.momentsBox?.querySelectorAll(".moment") || []) el.setAttribute("aria-current", String(isShown(el)));
+    for (const el of this.momentsBox?.querySelectorAll(".calm-open") || []) el.hidden = isShown(el);
   }
 
+  /** The label between the arrows, and the arrows themselves, off where there is no next or previous disagreement. */
   showStep() {
     if (!this.stepLabel) return;
-    const list = this.tokens.filter((t) => this.isDisagreement(t));
+    const list = this.disagreementsOf(this.prompt);
     const at = list.findIndex((t) => t.pos === this.state.pos);
     this.stepLabel.textContent = at < 0 ? FL.plural(list.length, "disagreement") : `Disagreement ${at + 1} of ${list.length}`;
+    const [prev, next] = this.stepButtons;
+    prev.disabled = !this.nextDisagreement(-1);
+    next.disabled = !this.nextDisagreement(1);
+  }
+
+  /** The disagreements of a prompt, kept per prompt object and per "Skip reasoning". */
+  disagreementsOf(p) {
+    if (!p) return [];
+    const known = this.disagreements.get(p);
+    if (known?.skipThink === this.state.skipThink) return known.list;
+    const list = (p.lockstep_tokens || []).filter((t) => this.isDisagreement(t));
+    this.disagreements.set(p, { skipThink: this.state.skipThink, list });
+    return list;
+  }
+
+  /** The next or previous disagreement as `{ promptId, pos }`, here or in the next prompts of the list, or null. */
+  nextDisagreement(dir) {
+    const next = (p, from) => {
+      const list = this.disagreementsOf(p);
+      return dir > 0 ? list.find((t) => t.pos > from) : list.findLast((t) => t.pos < from);
+    };
+    const here = this.prompt && next(this.prompt, this.state.pos ?? (dir > 0 ? -1 : Infinity));
+    if (here) return { promptId: this.state.promptId, pos: here.pos };
+    const list = this.visiblePrompts();
+    for (let i = list.findIndex((p) => p.prompt_id === this.state.promptId) + dir; i >= 0 && i < list.length; i += dir) {
+      const found = next(list[i], dir > 0 ? -1 : Infinity);
+      if (found) return { promptId: list[i].prompt_id, pos: found.pos };
+    }
+    return null;
   }
 
   stepToken(dir) {
@@ -955,18 +1009,17 @@ FL.RunView = class RunView {
 
   /** Go to the next or previous disagreement, and on to other prompts past the ends. */
   stepDisagreement(dir) {
-    const next = (p, from) => {
-      const list = (p.lockstep_tokens || []).filter((t) => this.isDisagreement(t));
-      return dir > 0 ? list.find((t) => t.pos > from) : list.reverse().find((t) => t.pos < from);
-    };
-    const here = this.prompt && next(this.prompt, this.state.pos ?? (dir > 0 ? -1 : Infinity));
-    if (here) { this.setToken(here.pos, { reveal: true, card: !this.isXrayOpen }); return; }
-    const list = this.visiblePrompts();
-    for (let i = list.findIndex((p) => p.prompt_id === this.state.promptId) + dir; i >= 0 && i < list.length; i += dir) {
-      const found = next(list[i], dir > 0 ? -1 : Infinity);
-      if (found) { this.selectPrompt(list[i].prompt_id); this.setToken(found.pos, { reveal: true, card: !this.isXrayOpen }); return; }
+    const found = this.nextDisagreement(dir);
+    if (!found) { this.notify(dir > 0 ? "No more disagreements" : "No earlier disagreements"); return; }
+    const isOnArrow = this.stepButtons?.includes(document.activeElement);
+    if (found.promptId !== this.state.promptId) this.selectPrompt(found.promptId);
+    this.setToken(found.pos, { reveal: true, card: !this.isXrayOpen });
+    // The arrow can be drawn again, or turn off at the end. Keep the focus on an arrow that works.
+    if (isOnArrow) {
+      const [prev, next] = this.stepButtons;
+      const same = dir > 0 ? next : prev;
+      (same.disabled ? (dir > 0 ? prev : next) : same).focus({ preventScroll: true });
     }
-    this.notify(dir > 0 ? "No more disagreements" : "No earlier disagreements");
   }
 
   // ---------------------------------------------------------------- X-ray panel
@@ -994,6 +1047,7 @@ FL.RunView = class RunView {
     const [, promptId, side, pos] = String(ref).match(/^(.+)\.([ab])\.t(\d+)$/) || [];
     const prompt = this.promptById(promptId);
     if (!prompt?.lockstep_tokens?.some((t) => t.pos === Number(pos)) || (prompt.lockstep_source === "a" ? "a" : "b") !== side) return;
+    if (!this.isXrayOpen) this.xrayReturn = RunView.focusTarget(document.activeElement, this.els.detail, ".stream");
     if (promptId !== this.state.promptId) this.selectPrompt(promptId);
     this.setXrayOpen(true, this.tokenEls?.get(Number(pos)));
     this.setToken(Number(pos), { reveal: true });
@@ -1028,9 +1082,9 @@ FL.RunView = class RunView {
     RunView.canAutoOpen = false;
     this.xray.cancelRequest();
     this.xray.rebranch = null;
-    const hadFocus = this.els.xray.contains(document.activeElement);
+    const isLost = this.els.xray.contains(document.activeElement) || document.activeElement === document.body;
     this.setXrayOpen(false);
-    if (hadFocus) this.stream?.focus({ preventScroll: true });
+    if (isLost) RunView.returnFocus(this.xrayReturn || RunView.focusTarget(null, this.els.detail, ".stream"));
     this.host.onSelect?.(this.state.promptId, null);
     return true;
   }
@@ -1065,6 +1119,20 @@ FL.RunView = class RunView {
 
   /** Until the user closes the X-ray panel. Each run has its own view, so this is shared and lasts until the window closes. */
   static canAutoOpen = true;
+
+  /**
+   * Where the focus goes back to when a form or a panel closes: `el` while it is on the page, else what `selector`
+   * finds in `root`, because a new draw can replace `el`. The page itself is no target.
+   */
+  static focusTarget(el, root, selector = null) {
+    return { el: el && el !== document.body ? el : null, root, selector };
+  }
+
+  static returnFocus(target) {
+    const { el, root, selector } = target || {};
+    const next = el?.isConnected ? el : selector && root?.querySelector(selector);
+    next?.focus({ preventScroll: true });
+  }
 
   /** At most `max` characters. A long token above the text would push the words under it apart. The hover card has all of it. */
   static clip(text, max = 10) {
