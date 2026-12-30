@@ -106,8 +106,12 @@ def _inspect_folder(folder: Path) -> dict[str, Any]:
             # An unmerged training checkpoint has no config. The setup check says what to do with it.
             has_weights = _inspect_weights(folder)["state"] in {"ready", "partial", "unknown"}
             return {**facts, "state": "unknown" if has_weights else "not_a_model"}
-    except OSError:
+    except OSError as exc:
+        if exc.errno in {errno.ENAMETOOLONG, errno.ELOOP}:
+            return {**facts, "state": "missing"}
         return facts
+    except ValueError:
+        return {**facts, "state": "missing"}
     if is_lora:
         config = _read_json(folder / "adapter_config.json") or {}
         base = config.get("base_model_name_or_path")
