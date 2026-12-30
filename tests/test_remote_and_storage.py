@@ -2344,3 +2344,55 @@ def test_import_bundle_merges_annotations_by_id_with_local_winning(tmp_path: Pat
     assert by_id["ann_local0000002"].note == "local only"
     assert by_id["ann_import000003"].note == "imported teammate note"
     assert len(store.load_run("run_imp_merge").annotations) == 3
+
+
+def test_delete_run_holds_run_lock_and_late_xray_save_is_noop(tmp_path: Path) -> None:
+    """delete_run serializes with save_token_internals via _run_lock, and a late save writes nothing back."""
+    from difflens.schemas import TokenInternals
+
+    store = RunStore(home=tmp_path / "store")
+    bundle = _make_sample_bundle(run_id="run_del_xray", fingerprint="fp_del_xray")
+    store.save_run(bundle)
+
+    ti = TokenInternals(
+        token_ref="p1.b.t0",
+        prompt_id="p1",
+        side="b",
+        token_pos=0,
+        token_a_id=1,
+        token_a_text="a",
+        token_b_id=2,
+        token_b_text="b",
+    )
+
+    # 1. Hold _run_lock to prove delete_run waits for it before removing the run
+    entered = threading.Event()
+    release = threading.Event()
+    deleted_done = threading.Event()
+
+    def _holder() -> None:
+        with store._run_lock("run_del_xray"):
+            entered.set()
+            release.wait(timeout=5)
+
+    def _deleter() -> None:
+        entered.wait(timeout=5)
+        assert store.delete_run("run_del_xray") is True
+        deleted_done.set()
+
+    t1 = threading.Thread(target=_holder)
+    t2 = threading.Thread(target=_deleter)
+    t1.start()
+    t2.start()
+    assert entered.wait(timeout=5)
+    assert not deleted_done.wait(timeout=0.1)  # delete_run is blocked by _run_lock
+    release.set()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+    assert deleted_done.is_set()
+    assert not store.run_dir("run_del_xray").exists()
+
+    # 2. A late save_token_internals after delete_run is a clean no-op and recreates zero files
+    assert store.save_token_internals("run_del_xray", "p1", "p1.b.t0", ti) is False
+    assert not store.run_dir("run_del_xray").exists()
+    assert "run_del_xray" not in store._read_index()["runs"]

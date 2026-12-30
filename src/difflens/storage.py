@@ -198,7 +198,10 @@ class RunStore:
     @contextmanager
     def _run_lock(self, run_id: str) -> Iterator[None]:
         _validate_run_id(run_id)
-        with self._file_lock(self.run_dir(run_id) / ".lock"):
+        # Keep lock files outside runs/<run_id> so delete_run can hold _run_lock while
+        # removing run_dir without unlinking the lock inode or letting late writers recreate it.
+        # Global lock order across RunStore: always acquire _run_lock BEFORE _index_lock.
+        with self._file_lock(self.home / ".locks" / f"{run_id}.lock"):
             yield
 
     @contextmanager
@@ -678,6 +681,8 @@ class RunStore:
         if not self.run_file(run_id).is_file():
             raise FileNotFoundError(f"Run '{run_id}' not found in {self.runs_dir}")
         with self._run_lock(run_id):
+            if not self.run_file(run_id).is_file():
+                return
             base, _ = self._read_run_json(run_id)
             if not base.get("prompts"):
                 self._write_live_unlocked(run_id, base, progress, prompt_result)
@@ -748,11 +753,16 @@ class RunStore:
         prompt_id: str,
         token_ref: str,
         internals: TokenInternals,
-    ) -> None:
-        """Persist a single newly computed TokenInternals entry without modifying existing legacy entries."""
+    ) -> bool:
+        """Persist a single newly computed TokenInternals entry without modifying existing legacy entries.
+
+        Returns False (no-op) if the run was deleted before the save acquired the run lock.
+        """
         _validate_run_id(run_id)
         rfile = self.run_file(run_id)
         with self._run_lock(run_id):
+            if not rfile.is_file():
+                return False
             raw, old_version = self._read_run_json(run_id)
             prompts = raw.get("prompts")
             target = None
@@ -782,6 +792,7 @@ class RunStore:
                         _atomic_write_json(sfile, status_data, compact=True)
                 except Exception:
                     pass
+            return True
 
     def _load_annotations_for_write_unlocked(self, run_id: str) -> list[Annotation]:
         if not self.run_file(run_id).is_file():
@@ -893,29 +904,30 @@ class RunStore:
         return bundle
 
     def delete_run(self, run_id: str) -> bool:
-        """Delete a stored run (including status/live sidecars) and update index.json under the index lock."""
+        """Delete a stored run under both _run_lock and _index_lock (always _run_lock first)."""
         rdir = self.run_dir(run_id)
-        with self._index_lock():
-            existed = rdir.exists()
-            if existed:
-                shutil.rmtree(rdir)
+        with self._run_lock(run_id):
+            with self._index_lock():
+                existed = rdir.exists()
+                if existed:
+                    shutil.rmtree(rdir)
 
-            index = self._read_index()
-            removed_from_index = index["runs"].pop(run_id, None) is not None
+                index = self._read_index()
+                removed_from_index = index["runs"].pop(run_id, None) is not None
 
-            # Clean up any fingerprint pointers referencing this run_id
-            stale_fps = [fp for fp, rid in index["fingerprints"].items() if rid == run_id]
-            for fp in stale_fps:
-                del index["fingerprints"][fp]
-                # Repoint to another remaining run with the same fingerprint if available
-                for other_id, meta in index["runs"].items():
-                    if isinstance(meta, dict) and meta.get("fingerprint") == fp:
-                        index["fingerprints"][fp] = other_id
-                        break
+                # Clean up any fingerprint pointers referencing this run_id
+                stale_fps = [fp for fp, rid in index["fingerprints"].items() if rid == run_id]
+                for fp in stale_fps:
+                    del index["fingerprints"][fp]
+                    # Repoint to another remaining run with the same fingerprint if available
+                    for other_id, meta in index["runs"].items():
+                        if isinstance(meta, dict) and meta.get("fingerprint") == fp:
+                            index["fingerprints"][fp] = other_id
+                            break
 
-            if existed or removed_from_index or stale_fps:
-                self._write_index(index)
-            return existed or removed_from_index
+                if existed or removed_from_index or stale_fps:
+                    self._write_index(index)
+                return existed or removed_from_index
 
 
 DEFAULT_PREFS: dict[str, Any] = {
