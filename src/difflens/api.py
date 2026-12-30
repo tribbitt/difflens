@@ -1,0 +1,1151 @@
+"""FastAPI REST & SSE server for DiffLens."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import os
+import re
+import secrets
+import threading
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from difflens import __version__
+from difflens.checks import load_suite, pin_prompt_to_suite
+from difflens.export_html import export_run_html
+from difflens.schemas import (
+    Annotation,
+    CheckSpec,
+    PromptDiffResult,
+    PromptItem,
+    RemedyOption,
+    RunBundle,
+    SamplingConfig,
+    StructuredError,
+    ThresholdConfig,
+)
+from difflens.smoke_pack import get_smoke_pack
+
+TOKEN_REF_RE = re.compile(r"^(.+)\.(a|b)\.t(\d+)$")
+COOKIE_NAME = "difflens_token"
+WEB_DIR = Path(__file__).resolve().parent / "web"
+WEB_INDEX_PATH = WEB_DIR / "index.html"
+WEB_ASSET_TYPES = {".css": "text/css", ".js": "text/javascript"}
+
+
+def parse_token_ref(token_ref: str) -> tuple[str, Literal["a", "b"], int]:
+    """Parse a token reference like `p3.b.t42` into `(prompt_id, side, token_pos)`."""
+    m = TOKEN_REF_RE.match(token_ref.strip())
+    if not m:
+        raise ValueError(f"Invalid token_ref '{token_ref}'. Expected format '<prompt_id>.<a|b>.t<pos>' (e.g. 'g1.b.t4').")
+    prompt_id = m.group(1)
+    side: Literal["a", "b"] = m.group(2)  # type: ignore[assignment]
+    pos = int(m.group(3))
+    return prompt_id, side, pos
+
+
+def _find_prompt(bundle: RunBundle, prompt_id: str) -> PromptDiffResult:
+    for p in bundle.prompts:
+        if p.prompt_id == prompt_id:
+            return p
+    raise HTTPException(status_code=404, detail=f"Prompt '{prompt_id}' not found in run '{bundle.run_id}'")
+
+
+def _load_run_or_404(store: Any, run_id: str) -> RunBundle:
+    try:
+        bundle = store.load_run(run_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if bundle is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+    return bundle
+
+
+def _tokens_match(candidate: str | None, expected: str) -> bool:
+    """Constant-time token comparison safe for arbitrary non-ASCII Unicode strings."""
+    if not candidate:
+        return False
+    try:
+        return secrets.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+    except Exception:
+        return False
+
+
+def _resolve_bundle_engine_params(bundle: RunBundle) -> tuple[str, int | None, bool, bool]:
+    meta = bundle.metadata or {}
+    ep = bundle.preflight.execution_plan if bundle.preflight else None
+    dtype = str(meta.get("dtype") or (ep.dtype if ep else "bf16"))
+    gpu_idx = (
+        meta.get("gpu_index")
+        if meta.get("gpu_index") is not None
+        else (ep.gpu_index if ep else None)
+    )
+    sequential = bool(
+        meta.get("sequential")
+        if "sequential" in meta
+        else (ep.strategy == "sequential" if ep else False)
+    )
+    trust_remote_code = bool(meta.get("trust_remote_code", False))
+    return dtype, gpu_idx, sequential, trust_remote_code
+
+
+def _current_ref_fingerprint(ref: Any) -> str:
+    if getattr(ref, "kind", None) == "local":
+        from difflens.specs import fingerprint_local_checkpoint
+
+        return fingerprint_local_checkpoint(Path(ref.path), base_model=getattr(ref, "base_model", None))
+    return f"{getattr(ref, 'kind', '')}:{getattr(ref, 'host', '')}:{getattr(ref, 'path', '')}:{getattr(ref, 'revision', '')}"
+
+
+def _engine_cache_key(bundle: RunBundle) -> tuple[Any, ...]:
+    """Full model + live content fingerprint + runtime identity key for caching the active DiffEngine."""
+    dtype, gpu_idx, sequential, trust_remote_code = _resolve_bundle_engine_params(bundle)
+    return (
+        bundle.model_a.path,
+        bundle.model_a.base_model,
+        bundle.model_a.revision,
+        _current_ref_fingerprint(bundle.model_a),
+        bundle.model_b.path,
+        bundle.model_b.base_model,
+        bundle.model_b.revision,
+        _current_ref_fingerprint(bundle.model_b),
+        dtype,
+        gpu_idx,
+        sequential,
+        trust_remote_code,
+    )
+
+
+def _prompt_item_from_result(
+    p: PromptDiffResult,
+    *,
+    tag_override: Literal["target", "guard", "neutral"] | None = None,
+    extra_checks: list[CheckSpec] | None = None,
+) -> PromptItem:
+    """Rebuild a PromptItem preserving original_prompt fields (checks, messages, category, metadata)."""
+    additions = list(extra_checks or [])
+    if p.original_prompt is not None:
+        item = p.original_prompt.model_copy(deep=True)
+        item.id = p.prompt_id
+        if tag_override is not None:
+            item.tag = tag_override
+        if additions:
+            existing = list(item.checks)
+            for chk in additions:
+                if chk not in existing:
+                    existing.append(chk)
+            item.checks = existing
+        return item
+
+    return PromptItem(
+        id=p.prompt_id,
+        prompt=p.prompt_text,
+        tag=tag_override or p.tag,
+        category=p.category,
+        checks=additions,
+    )
+
+
+def _resolve_gpu_lease_key(gpu_index: int | None) -> str:
+    try:
+        from difflens.remote import leases as leases_mod
+
+        fn = getattr(leases_mod, "resolve_gpu_lease_key", None)
+        if callable(fn):
+            return str(fn(gpu_index))
+    except Exception:
+        pass
+    return f"gpu:{gpu_index}" if gpu_index is not None else "gpu:local"
+
+
+def _validate_token_pos(
+    prompt_result: PromptDiffResult,
+    side: Literal["a", "b"],
+    pos: int,
+    *,
+    allow_end: bool = False,
+) -> None:
+    if pos < 0:
+        raise HTTPException(status_code=400, detail=f"token_pos={pos} must be non-negative")
+    comp_ids = (
+        prompt_result.completion_token_ids_b
+        if side == "b" and prompt_result.completion_token_ids_b
+        else prompt_result.completion_token_ids_a
+    )
+    if comp_ids:
+        upper = len(comp_ids) if allow_end else len(comp_ids) - 1
+        if pos > upper:
+            raise HTTPException(
+                status_code=400,
+                detail=f"token_pos={pos} out of range for completion length {len(comp_ids)}",
+            )
+    elif prompt_result.lockstep_tokens:
+        max_pos = max(t.pos for t in prompt_result.lockstep_tokens)
+        upper = max_pos + 1 if allow_end else max_pos
+        if pos > upper:
+            raise HTTPException(
+                status_code=400,
+                detail=f"token_pos={pos} out of range (max {upper})",
+            )
+    elif pos > 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"token_pos={pos} out of range for empty completion",
+        )
+
+
+def _check_forced_token_bounds(
+    forced_token_id: int,
+    bundle: RunBundle,
+    engine: Any | None = None,
+) -> None:
+    if forced_token_id < 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"forced_token_id={forced_token_id} must be non-negative",
+        )
+    vocab_limits: list[int] = []
+    if bundle.preflight is not None:
+        if bundle.preflight.model_a.vocab_size:
+            vocab_limits.append(int(bundle.preflight.model_a.vocab_size))
+        if bundle.preflight.model_b.vocab_size:
+            vocab_limits.append(int(bundle.preflight.model_b.vocab_size))
+    handle = getattr(engine, "_handle", None) if engine is not None else None
+    if handle is not None:
+        for tok_attr in ("tokenizer_a", "tokenizer_b"):
+            tok = getattr(handle, tok_attr, None)
+            if tok is not None:
+                vsz = getattr(tok, "vocab_size", None)
+                try:
+                    tlen = len(tok)
+                    if isinstance(tlen, int) and tlen > 0:
+                        vsz = max(int(vsz or 0), tlen)
+                except Exception:
+                    pass
+                if isinstance(vsz, int) and vsz > 0:
+                    vocab_limits.append(vsz)
+    if vocab_limits and forced_token_id >= min(vocab_limits):
+        raise HTTPException(
+            status_code=400,
+            detail=f"forced_token_id={forced_token_id} out of range for vocab size {min(vocab_limits)}",
+        )
+
+
+def _summarize_run(item: Any) -> dict[str, Any]:
+    if isinstance(item, RunBundle):
+        from difflens.storage import RunStore
+
+        return RunStore._bundle_summary(item)
+    if isinstance(item, dict):
+        return item
+    return dict(item)
+
+
+def _discover_recent_models(store: Any) -> list[dict[str, Any]]:
+    """Return deduplicated recent models from stored runs and the local Hugging Face cache."""
+    models: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    def _model_name(ref: str) -> str:
+        s = str(ref or "").strip().rstrip("/")
+        if not s:
+            return ""
+        parts = s.split("/")
+        return parts[-1] if parts else s
+
+    def _inspect_dir(path: Path) -> tuple[str | None, bool, str | None, bool]:
+        """Return (model_type, is_lora, base, valid_causal_or_lora) reading only small config JSONs."""
+        adapter_cfg = path / "adapter_config.json"
+        if adapter_cfg.is_file():
+            try:
+                cfg = json.loads(adapter_cfg.read_text(encoding="utf-8"))
+                if isinstance(cfg, dict):
+                    base = cfg.get("base_model_name_or_path")
+                    return (
+                        str(cfg.get("peft_type") or "lora").lower(),
+                        True,
+                        str(base) if base else None,
+                        True,
+                    )
+            except Exception:
+                return (None, False, None, False)
+        config_json = path / "config.json"
+        if config_json.is_file():
+            try:
+                cfg = json.loads(config_json.read_text(encoding="utf-8"))
+                if isinstance(cfg, dict):
+                    archs = cfg.get("architectures") or []
+                    is_lm = any(
+                        isinstance(a, str) and (a.endswith("ForCausalLM") or a.endswith("LMHeadModel"))
+                        for a in archs
+                    )
+                    mtype = cfg.get("model_type")
+                    return (str(mtype) if mtype else None, False, None, bool(is_lm))
+            except Exception:
+                return (None, False, None, False)
+        return (None, False, None, False)
+
+    # 1. Models from recent runs (newest first)
+    try:
+        summaries = store.list_run_summaries(limit=40)
+    except Exception:
+        summaries = []
+
+    for row in summaries:
+        last_used = row.get("created_at") or row.get("updated_at")
+        for side_key in ("model_a", "model_b"):
+            ref = str(row.get(side_key) or "").strip()
+            if not ref or ref.startswith("results:"):
+                continue
+            p = Path(ref).expanduser()
+            is_local_path = ref.startswith(("/", "~", "./", "../")) or p.exists()
+            if is_local_path:
+                if not p.exists():
+                    continue
+                dedup_key = f"path:{p.resolve()}"
+                mtype, is_lora, base, _ = _inspect_dir(p)
+            else:
+                dedup_key = f"ref:{ref}"
+                mtype, is_lora, base = None, False, None
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            models.append(
+                {
+                    "ref": ref,
+                    "name": _model_name(ref),
+                    "source": "run",
+                    "model_type": mtype,
+                    "is_lora": is_lora,
+                    "base": base,
+                    "last_used": last_used,
+                }
+            )
+
+    # 2. Local Hugging Face Hub cache (~/.cache/huggingface/hub/models--org--name)
+    hf_home = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
+    if hf_home:
+        hub_dir = Path(hf_home).expanduser()
+    else:
+        base_hf = os.environ.get("HF_HOME")
+        hub_dir = (Path(base_hf).expanduser() / "hub") if base_hf else (Path("~/.cache/huggingface/hub").expanduser())
+
+    if hub_dir.is_dir():
+        try:
+            entries = sorted(
+                (d for d in hub_dir.iterdir() if d.is_dir() and d.name.startswith("models--")),
+                key=lambda d: d.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            entries = []
+        for entry in entries[:60]:
+            snaps_dir = entry / "snapshots"
+            if not snaps_dir.is_dir():
+                continue
+            snap_dirs = sorted(
+                (s for s in snaps_dir.iterdir() if s.is_dir()),
+                key=lambda s: s.stat().st_mtime,
+                reverse=True,
+            )
+            if not snap_dirs:
+                continue
+            snap = snap_dirs[0]
+            mtype, is_lora, base, valid = _inspect_dir(snap)
+            if not valid:
+                continue
+            repo_id = entry.name[len("models--") :].replace("--", "/", 1)
+            dedup_keys = {f"ref:{repo_id}", f"path:{snap.resolve()}"}
+            if dedup_keys & seen_keys:
+                continue
+            seen_keys.update(dedup_keys)
+            models.append(
+                {
+                    "ref": repo_id,
+                    "name": _model_name(repo_id),
+                    "source": "hf_cache",
+                    "model_type": mtype,
+                    "is_lora": is_lora,
+                    "base": base,
+                    "last_used": None,
+                }
+            )
+
+    return models
+
+
+# ---------------------------------------------------------------------------
+# Request schemas
+# ---------------------------------------------------------------------------
+
+
+class PreflightRequest(BaseModel):
+    model_a: str
+    model_b: str
+    base_model: str | None = None
+    dtype: str = "bf16"
+    gpu_index: int | None = None
+    sequential: bool = False
+
+
+class DiffJobRequest(BaseModel):
+    model_a: str
+    model_b: str
+    base_model: str | None = None
+    suite: str | None = None
+    from_run: str | None = None
+    only_regressions: bool = False
+    dtype: str = "bf16"
+    gpu_index: int | None = None
+    sequential: bool = False
+    force: bool = False
+    top_n_internals: int = 5
+    trust_remote_code: bool = False
+    fp_a: str | None = None
+    fp_b: str | None = None
+    sampling: SamplingConfig | None = None
+    thresholds: ThresholdConfig | None = None
+
+
+class ResultsDiffRequest(BaseModel):
+    results_a_path: str | None = None
+    results_b_path: str | None = None
+    results_a: str | None = None
+    results_b: str | None = None
+    suite_path: str | None = None
+    suite: str | None = None
+    thresholds: ThresholdConfig | None = None
+    run_id: str | None = None
+
+
+class RebranchRequest(BaseModel):
+    forced_token_id: int
+    max_new_tokens: int = 64
+    attach: bool = True
+
+
+class AnnotationCreateRequest(BaseModel):
+    prompt_id: str
+    label: Literal["expected_change", "regression", "noise", "investigate", "other"] = "expected_change"
+    note: str = ""
+    author: str = "user"
+
+
+class PinRequest(BaseModel):
+    prompt_id: str
+    suite_path: str = "difflens.yaml"
+    tag: Literal["target", "guard", "neutral"] | None = None
+    check: str | None = None
+
+
+def _build_check_from_shorthand(check: str | None) -> list[CheckSpec]:
+    if not check:
+        return []
+    c = check.strip()
+    if c == "json":
+        return [CheckSpec(type="json", name="json_valid")]
+    if c == "no_loop":
+        return [CheckSpec(type="stop_reason", disallow=["max_tokens", "loop"], name="no_loop")]
+    if c.startswith("contains:"):
+        return [CheckSpec(type="contains", value=c.split(":", 1)[1], name="contains")]
+    if c.startswith("not_contains:"):
+        return [CheckSpec(type="not_contains", value=c.split(":", 1)[1], name="not_contains")]
+    if c.startswith("regex:"):
+        return [CheckSpec(type="regex", pattern=c.split(":", 1)[1], name="regex")]
+    return [CheckSpec(type="contains", value=c, name="contains")]
+
+
+# ---------------------------------------------------------------------------
+# FastAPI app factory
+# ---------------------------------------------------------------------------
+
+
+def unload_active_engine(app: FastAPI, *, lock_timeout_sec: float = 5.0) -> bool:
+    """Unload the live engine and release its GPU lease before the server process stops.
+
+    Returns False when a request still uses the engine after `lock_timeout_sec`.
+    """
+    if not app.state.engine_lock.acquire(timeout=lock_timeout_sec):
+        return False
+    try:
+        app.state.unload_active_engine_locked()
+    finally:
+        app.state.engine_lock.release()
+    return True
+
+
+def create_app(store: Any | None = None, auth_token: str | None = None) -> FastAPI:
+    """Create and configure the DiffLens FastAPI application."""
+    if store is None:
+        from difflens.storage import get_store
+
+        store = get_store()
+
+    token = auth_token if auth_token is not None else secrets.token_urlsafe(24)[:32]
+
+    app = FastAPI(title="DiffLens API", version=__version__)
+    app.state.store = store
+    app.state.auth_token = token
+    app.state.active_engine = None
+    app.state.active_engine_key = None
+    app.state.active_engine_lease = None
+    app.state.engine_lock = threading.Lock()
+
+    def verify_token(request: Request) -> None:
+        expected: str = request.app.state.auth_token
+        candidate = (
+            request.headers.get("X-DiffLens-Token")
+            or request.query_params.get("token")
+            or request.cookies.get(COOKIE_NAME)
+        )
+        if not _tokens_match(candidate, expected):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: missing or invalid DiffLens session token",
+            )
+
+    def _unload_active_engine_locked() -> bool:
+        engine = app.state.active_engine
+        lease = app.state.active_engine_lease
+        had_engine = engine is not None
+        try:
+            if engine is not None:
+                engine.unload()
+        finally:
+            app.state.active_engine = None
+            app.state.active_engine_key = None
+            app.state.active_engine_lease = None
+            if lease is not None:
+                try:
+                    from difflens.remote.leases import release_lease
+
+                    release_lease(lease)
+                except Exception:
+                    pass
+        return had_engine
+
+    app.state.unload_active_engine_locked = _unload_active_engine_locked
+
+    def _get_or_attach_engine_locked(bundle: RunBundle, *, allow_attach: bool = False) -> Any:
+        key = _engine_cache_key(bundle)
+        if app.state.active_engine is not None and app.state.active_engine_key == key:
+            return app.state.active_engine
+        if not allow_attach:
+            return None
+        if bundle.mode != "gpu_diff" or bundle.model_a.kind == "ssh" or bundle.model_b.kind == "ssh":
+            return None
+        if bundle.model_a.kind == "local" and not Path(bundle.model_a.path).exists():
+            return None
+        if bundle.model_b.kind == "local" and not Path(bundle.model_b.path).exists():
+            return None
+        try:
+            from difflens.engine.diff_engine import DiffEngine
+        except Exception:
+            return None
+
+        if app.state.active_engine is not None:
+            try:
+                _unload_active_engine_locked()
+            except Exception:
+                pass
+
+        dtype, gpu_idx, sequential, trust_remote_code = _resolve_bundle_engine_params(bundle)
+        lease = None
+        try:
+            from difflens.remote.leases import LeaseConflictError, acquire_lease
+
+            gpu_key = _resolve_gpu_lease_key(gpu_idx)
+            lease_dir = getattr(app.state.store, "home", None)
+            lease = acquire_lease(
+                gpu_key=gpu_key,
+                run_id=bundle.run_id,
+                owner="api_worker",
+                lease_dir=(Path(lease_dir) / "leases") if lease_dir is not None else None,
+            )
+        except LeaseConflictError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except Exception:
+            lease = None
+
+        try:
+            engine = DiffEngine(
+                bundle.model_a,
+                bundle.model_b,
+                dtype=dtype,
+                gpu_index=gpu_idx,
+                sequential=sequential,
+                trust_remote_code=trust_remote_code,
+            )
+        except Exception:
+            if lease is not None:
+                try:
+                    from difflens.remote.leases import release_lease
+
+                    release_lease(lease)
+                except Exception:
+                    pass
+            raise
+
+        app.state.active_engine = engine
+        app.state.active_engine_key = key
+        app.state.active_engine_lease = lease
+        return engine
+
+    # ------------------------------------------------------------------
+    # Frontend entrypoint
+    # ------------------------------------------------------------------
+
+    @app.get("/", response_class=HTMLResponse)
+    def serve_index(request: Request, response: Response, token_q: str | None = Query(default=None, alias="token")) -> HTMLResponse:
+        from difflens.storage import load_prefs
+
+        if WEB_INDEX_PATH.is_file():
+            html = WEB_INDEX_PATH.read_text(encoding="utf-8")
+            prefs = load_prefs(getattr(request.app.state.store, "home", None))
+            attrs = (
+                f' data-theme="{prefs["theme"]}"'
+                f' data-guide="{"on" if prefs["guide"] else "off"}"'
+                f' data-sidebar="{prefs["sidebar"]}"'
+            )
+            html = html.replace("<html", f"<html{attrs}", 1)
+        else:
+            html = "<html><body><h1>DiffLens</h1><p>UI file not found.</p></body></html>"
+        resp = HTMLResponse(content=html, media_type="text/html")
+        if _tokens_match(token_q, request.app.state.auth_token):
+            resp.set_cookie(
+                key=COOKIE_NAME,
+                value=request.app.state.auth_token,
+                httponly=True,
+                samesite="lax",
+            )
+        return resp
+
+    @app.get("/assets/{name}", include_in_schema=False)
+    def serve_asset(name: str) -> FileResponse:
+        # Match against the directory listing so a crafted name can never leave WEB_DIR.
+        asset = next((p for p in WEB_DIR.iterdir() if p.name == name and p.suffix in WEB_ASSET_TYPES), None)
+        if asset is None:
+            raise HTTPException(status_code=404, detail=f"Asset '{name}' not found")
+        # `no-cache` makes the browser revalidate, so an upgraded server never runs with old scripts.
+        return FileResponse(asset, media_type=WEB_ASSET_TYPES[asset.suffix], headers={"Cache-Control": "no-cache"})
+
+    # ------------------------------------------------------------------
+    # Public health check
+    # ------------------------------------------------------------------
+
+    @app.get("/api/health")
+    def api_health() -> dict[str, str]:
+        return {"status": "ok", "version": __version__}
+
+    @app.get("/api/prefs", dependencies=[Depends(verify_token)])
+    def api_get_prefs() -> dict[str, Any]:
+        from difflens.storage import load_prefs
+
+        return load_prefs(getattr(app.state.store, "home", None))
+
+    @app.put("/api/prefs", dependencies=[Depends(verify_token)])
+    def api_put_prefs(payload: dict[str, Any]) -> dict[str, Any]:
+        from difflens.storage import save_prefs
+
+        return save_prefs(payload, getattr(app.state.store, "home", None))
+
+    @app.get("/api/models/recent", dependencies=[Depends(verify_token)])
+    def api_recent_models() -> dict[str, Any]:
+        return {"models": _discover_recent_models(app.state.store)}
+
+    # ------------------------------------------------------------------
+    # Hosts & environment
+    # ------------------------------------------------------------------
+
+    @app.get("/api/hosts", dependencies=[Depends(verify_token)])
+    def api_hosts() -> dict[str, Any]:
+        from difflens.preflight import detect_local_gpus
+        from difflens.remote.ssh import list_ssh_hosts
+
+        gpus = [g.model_dump() for g in detect_local_gpus()]
+        ssh_hosts = list_ssh_hosts()
+        hosts = [{"host": "local", "kind": "local", "gpus": gpus}] + [
+            {"kind": "ssh", **h} for h in ssh_hosts
+        ]
+        return {"hosts": hosts, "local_gpus": gpus}
+
+    @app.get("/api/hosts/{host}/doctor", dependencies=[Depends(verify_token)])
+    def api_host_doctor(host: str) -> dict[str, Any]:
+        from difflens.remote.ssh import doctor_host
+
+        try:
+            return doctor_host(None if host == "local" else host)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Host doctor failed for '{host}': {exc}",
+            ) from exc
+
+    @app.get("/api/hosts/{host}/browse", dependencies=[Depends(verify_token)])
+    def api_host_browse(host: str, path: str = Query(default="~")) -> dict[str, Any]:
+        from difflens.remote.ssh import browse_remote_dir
+
+        try:
+            entries = browse_remote_dir(None if host == "local" else host, path=path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to browse '{host}:{path}': {exc}",
+            ) from exc
+        return {"host": host, "path": path, "entries": entries}
+
+    # ------------------------------------------------------------------
+    # Smoke pack & preflight
+    # ------------------------------------------------------------------
+
+    @app.get("/api/smoke-pack", dependencies=[Depends(verify_token)])
+    def api_smoke_pack() -> dict[str, Any]:
+        prompts = [p.model_dump() for p in get_smoke_pack()]
+        return {"count": len(prompts), "prompts": prompts}
+
+    @app.post("/api/preflight", dependencies=[Depends(verify_token)])
+    def api_preflight(req: PreflightRequest) -> dict[str, Any]:
+        from difflens.preflight import run_preflight
+
+        try:
+            report = run_preflight(
+                req.model_a,
+                req.model_b,
+                base_model=req.base_model,
+                dtype=req.dtype,
+                gpu_index=req.gpu_index,
+                sequential=req.sequential,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return report.model_dump()
+
+    # ------------------------------------------------------------------
+    # Runs: list, launch, results-diff, inspect, SSE, cancel
+    # ------------------------------------------------------------------
+
+    @app.get("/api/runs", dependencies=[Depends(verify_token)])
+    def api_list_runs(limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
+        # Fast O(index) listing — avoids loading multi-MB run.json files (P1-13)
+        summaries = app.state.store.list_run_summaries(limit=limit)
+        return {"runs": summaries}
+
+    @app.post("/api/runs/diff", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(verify_token)])
+    def api_start_diff(req: DiffJobRequest) -> dict[str, Any]:
+        from difflens.jobs import start_async_diff_job
+
+        # P1-10: Auto-unload any idle cached live engine holding a local GPU lease before starting a new diff
+        with app.state.engine_lock:
+            if app.state.active_engine is not None:
+                _unload_active_engine_locked()
+
+        suite_cfg = None
+        suite_prompts: list[PromptItem] | None = None
+        suite_source: str | None = None
+        if req.suite:
+            try:
+                suite_prompts, suite_cfg, suite_source = load_suite(req.suite)
+            except (FileNotFoundError, ValueError, OSError, json.JSONDecodeError, yaml.YAMLError) as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid suite '{req.suite}': {exc}",
+                ) from exc
+
+        base_sampling = (
+            suite_cfg.sampling.model_dump() if suite_cfg is not None else SamplingConfig().model_dump()
+        )
+        if req.sampling is not None:
+            base_sampling.update(req.sampling.model_dump(exclude_unset=True))
+        effective_sampling = SamplingConfig.model_validate(base_sampling)
+
+        base_thresholds = (
+            suite_cfg.thresholds.model_dump() if suite_cfg is not None else ThresholdConfig().model_dump()
+        )
+        if req.thresholds is not None:
+            base_thresholds.update(req.thresholds.model_dump(exclude_unset=True))
+        effective_thresholds = ThresholdConfig.model_validate(base_thresholds)
+
+        params = req.model_dump(exclude_none=True)
+        params["force"] = req.force
+        params["sampling"] = effective_sampling.model_dump()
+        params["thresholds"] = effective_thresholds.model_dump()
+
+        if req.from_run:
+            prev_bundle = _load_run_or_404(app.state.store, req.from_run)
+            suite_map = {item.id: item for item in (suite_prompts or [])}
+            selected = [
+                p
+                for p in prev_bundle.prompts
+                if (not req.only_regressions or p.check_delta == "pass->fail")
+            ]
+            rebuilt = [
+                suite_map[p.prompt_id] if p.prompt_id in suite_map else _prompt_item_from_result(p)
+                for p in selected
+            ]
+            params["prompts"] = [item.model_dump() for item in rebuilt]
+            params["suite_source"] = (
+                f"from_run:{req.from_run}{':regressions' if req.only_regressions else ''}"
+            )
+        elif suite_prompts is not None:
+            params["prompts"] = [item.model_dump() for item in suite_prompts]
+            params["suite_source"] = suite_source
+
+        try:
+            bundle = start_async_diff_job(params, store=app.state.store)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return bundle.model_dump()
+
+    @app.post("/api/runs/results-diff", dependencies=[Depends(verify_token)])
+    def api_results_diff(req: ResultsDiffRequest) -> dict[str, Any]:
+        from difflens.results_diff import run_results_diff
+
+        path_a = req.results_a_path or req.results_a
+        path_b = req.results_b_path or req.results_b
+        if not path_a or not path_b:
+            raise HTTPException(
+                status_code=422,
+                detail="Both results_a_path and results_b_path are required",
+            )
+        suite_path = req.suite_path or req.suite
+        resolved_thresholds = req.thresholds
+        if suite_path:
+            try:
+                _, suite_cfg, _ = load_suite(suite_path)
+                if resolved_thresholds is None and suite_cfg is not None:
+                    resolved_thresholds = suite_cfg.thresholds
+            except (FileNotFoundError, ValueError, OSError, json.JSONDecodeError, yaml.YAMLError) as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid suite '{suite_path}': {exc}",
+                ) from exc
+        try:
+            bundle = run_results_diff(
+                path_a,
+                path_b,
+                suite_path=suite_path,
+                thresholds=resolved_thresholds,
+                run_id=req.run_id,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        app.state.store.save_run(bundle)
+        return bundle.model_dump()
+
+    @app.get("/api/runs/{run_id}", dependencies=[Depends(verify_token)])
+    def api_get_run(run_id: str) -> dict[str, Any]:
+        bundle = _load_run_or_404(app.state.store, run_id)
+        return bundle.model_dump()
+
+    @app.get("/api/runs/{run_id}/status", dependencies=[Depends(verify_token)])
+    def api_run_status(run_id: str) -> dict[str, Any]:
+        from difflens.jobs import get_job_status
+
+        try:
+            return get_job_status(run_id, store=app.state.store)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/runs/{run_id}/events", dependencies=[Depends(verify_token)])
+    async def api_run_events(run_id: str, request: Request) -> StreamingResponse:
+        from difflens.jobs import get_job_status
+
+        # Ensure run exists before opening stream
+        _load_run_or_404(app.state.store, run_id)
+
+        async def event_stream():
+            seen_prompts: set[str] = set()
+            last_progress_json = ""
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    await asyncio.to_thread(get_job_status, run_id, app.state.store)
+                    bundle = await asyncio.to_thread(app.state.store.load_run, run_id)
+                except FileNotFoundError:
+                    yield f"event: error\ndata: {json.dumps({'error': 'run not found'})}\n\n"
+                    break
+
+                prog_payload = {
+                    "run_id": bundle.run_id,
+                    "status": bundle.status,
+                    "progress": bundle.progress.model_dump(),
+                }
+                prog_json = json.dumps(prog_payload)
+                if prog_json != last_progress_json:
+                    last_progress_json = prog_json
+                    yield f"event: progress\ndata: {prog_json}\n\n"
+
+                for p in bundle.prompts:
+                    if p.prompt_id not in seen_prompts:
+                        seen_prompts.add(p.prompt_id)
+                        summary = {
+                            "prompt_id": p.prompt_id,
+                            "tag": p.tag,
+                            "category": p.category,
+                            "check_delta": p.check_delta,
+                            "confident_flips": p.confident_flips,
+                            "mean_kl": p.mean_kl,
+                            "max_kl": p.max_kl,
+                            "triage_score": p.triage_score,
+                        }
+                        yield f"event: prompt\ndata: {json.dumps(summary)}\n\n"
+
+                if bundle.status in {"completed", "failed", "cancelled"}:
+                    done_payload = {
+                        "run_id": bundle.run_id,
+                        "status": bundle.status,
+                        "verdict": bundle.verdict,
+                        "coverage": bundle.coverage.model_dump(),
+                        "error": bundle.error.model_dump() if bundle.error else None,
+                    }
+                    yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
+                    break
+
+                await asyncio.sleep(0.25)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post("/api/runs/{run_id}/cancel", dependencies=[Depends(verify_token)])
+    def api_cancel_run(run_id: str) -> dict[str, Any]:
+        from difflens.jobs import cancel_job
+
+        try:
+            ok = cancel_job(run_id, store=app.state.store)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"run_id": run_id, "cancelled": ok}
+
+    # ------------------------------------------------------------------
+    # Prompts, Token Internals, Re-branch, Repro Snippet
+    # ------------------------------------------------------------------
+
+    @app.get("/api/runs/{run_id}/prompts/{prompt_id:path}", dependencies=[Depends(verify_token)])
+    def api_get_prompt(run_id: str, prompt_id: str) -> dict[str, Any]:
+        bundle = _load_run_or_404(app.state.store, run_id)
+        return _find_prompt(bundle, prompt_id).model_dump()
+
+    def _raise_structured_engine_error(exc: Exception) -> None:
+        is_oom = isinstance(exc, MemoryError) or "out of memory" in str(exc).lower()
+        if not is_oom:
+            try:
+                import torch
+
+                oom_cls = getattr(torch, "OutOfMemoryError", None)
+                cuda_oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+                if (oom_cls and isinstance(exc, oom_cls)) or (cuda_oom_cls and isinstance(exc, cuda_oom_cls)):
+                    is_oom = True
+            except Exception:
+                pass
+        if is_oom:
+            err = StructuredError(
+                error_code="OUT_OF_MEMORY",
+                message=str(exc),
+                recoverable=True,
+                details={"exception_type": type(exc).__name__},
+                remedies=[
+                    RemedyOption(
+                        flag="POST /api/worker/unload",
+                        preserves_measurement=True,
+                        note="Unload VRAM and retry in --sequential mode",
+                    ),
+                ],
+            )
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=err.model_dump()) from exc
+        err = StructuredError(
+            error_code="ENGINE_ERROR",
+            message=str(exc),
+            recoverable=True,
+            details={"exception_type": type(exc).__name__},
+        )
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=err.model_dump()) from exc
+
+    @app.get("/api/runs/{run_id}/tokens/{token_ref:path}/internals", dependencies=[Depends(verify_token)])
+    def api_get_token_internals(run_id: str, token_ref: str) -> dict[str, Any]:
+        try:
+            prompt_id, side, pos = parse_token_ref(token_ref)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        bundle = _load_run_or_404(app.state.store, run_id)
+        prompt_result = _find_prompt(bundle, prompt_id)
+
+        if token_ref in prompt_result.internals:
+            return prompt_result.internals[token_ref].model_dump()
+
+        for cached in prompt_result.internals.values():
+            if cached.side == side and cached.token_pos == pos:
+                return cached.model_dump()
+
+        _validate_token_pos(prompt_result, side, pos, allow_end=False)
+
+        with app.state.engine_lock:
+            try:
+                engine = _get_or_attach_engine_locked(bundle, allow_attach=True)
+                if engine is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Live worker needed to compute internals for this uncached token",
+                    )
+                internals = engine.compute_internals_for_prompt(prompt_result, pos, side=side)
+            except HTTPException:
+                raise
+            except (IndexError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                _unload_active_engine_locked()
+                _raise_structured_engine_error(exc)
+
+        # Re-read the latest run from disk before saving so annotations added concurrently
+        # while the live engine computed internals are never overwritten.
+        fresh_bundle = app.state.store.load_run(run_id)
+        fresh_prompt = _find_prompt(fresh_bundle, prompt_id)
+        fresh_prompt.internals[token_ref] = internals
+        app.state.store.save_run(fresh_bundle)
+        return internals.model_dump()
+
+    @app.post("/api/runs/{run_id}/tokens/{token_ref:path}/rebranch", dependencies=[Depends(verify_token)])
+    def api_rebranch_token(run_id: str, token_ref: str, req: RebranchRequest) -> dict[str, Any]:
+        try:
+            prompt_id, side, pos = parse_token_ref(token_ref)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if req.max_new_tokens < 1:
+            raise HTTPException(status_code=400, detail="max_new_tokens must be >= 1")
+
+        bundle = _load_run_or_404(app.state.store, run_id)
+        prompt_result = _find_prompt(bundle, prompt_id)
+        _validate_token_pos(prompt_result, side, pos, allow_end=True)
+        _check_forced_token_bounds(req.forced_token_id, bundle)
+
+        with app.state.engine_lock:
+            try:
+                engine = _get_or_attach_engine_locked(bundle, allow_attach=req.attach)
+                if engine is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Live local DiffEngine worker is required for Edit & Re-branch",
+                    )
+                _check_forced_token_bounds(req.forced_token_id, bundle, engine=engine)
+                sig = inspect.signature(engine.rebranch)
+                if "side" in sig.parameters or any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in sig.parameters.values()
+                ):
+                    result = engine.rebranch(
+                        prompt_result,
+                        pos,
+                        req.forced_token_id,
+                        max_new_tokens=req.max_new_tokens,
+                        side=side,
+                    )
+                else:
+                    result = engine.rebranch(
+                        prompt_result,
+                        pos,
+                        req.forced_token_id,
+                        max_new_tokens=req.max_new_tokens,
+                    )
+            except HTTPException:
+                raise
+            except (IndexError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                _unload_active_engine_locked()
+                _raise_structured_engine_error(exc)
+
+        return result.model_dump()
+
+    @app.get("/api/runs/{run_id}/tokens/{token_ref:path}/snippet", dependencies=[Depends(verify_token)])
+    def api_token_snippet(run_id: str, token_ref: str) -> dict[str, str]:
+        from difflens.engine.snippets import generate_repro_snippet
+
+        try:
+            prompt_id, side, pos = parse_token_ref(token_ref)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        bundle = _load_run_or_404(app.state.store, run_id)
+        prompt_result = _find_prompt(bundle, prompt_id)
+        try:
+            snippet = generate_repro_snippet(bundle, prompt_result, pos, side=side)
+        except (IndexError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"token_ref": token_ref, "snippet": snippet}
+
+    # ------------------------------------------------------------------
+    # Annotations, Pinning, HTML Export, Worker Unload
+    # ------------------------------------------------------------------
+
+    @app.post("/api/runs/{run_id}/annotations", dependencies=[Depends(verify_token)])
+    def api_add_annotation(run_id: str, req: AnnotationCreateRequest) -> dict[str, Any]:
+        bundle = _load_run_or_404(app.state.store, run_id)
+        _find_prompt(bundle, req.prompt_id)
+        ann = Annotation(
+            prompt_id=req.prompt_id,
+            label=req.label,
+            note=req.note,
+            author=req.author,
+        )
+        app.state.store.add_annotation(run_id, ann)
+        return ann.model_dump()
+
+    @app.post("/api/runs/{run_id}/pin", dependencies=[Depends(verify_token)])
+    def api_pin_prompt(run_id: str, req: PinRequest) -> dict[str, Any]:
+        bundle = _load_run_or_404(app.state.store, run_id)
+        p = _find_prompt(bundle, req.prompt_id)
+        item = _prompt_item_from_result(
+            p,
+            tag_override=req.tag,
+            extra_checks=_build_check_from_shorthand(req.check),
+        )
+        dest = pin_prompt_to_suite(Path(req.suite_path), item)
+        return {"pinned": True, "prompt_id": p.prompt_id, "suite_path": str(dest)}
+
+    @app.get("/api/runs/{run_id}/export.html", response_class=HTMLResponse, dependencies=[Depends(verify_token)])
+    def api_export_html(run_id: str) -> HTMLResponse:
+        bundle = _load_run_or_404(app.state.store, run_id)
+        html = export_run_html(bundle)
+        return HTMLResponse(
+            content=html,
+            media_type="text/html",
+            headers={"Content-Disposition": f'inline; filename="{run_id}.html"'},
+        )
+
+    @app.post("/api/worker/unload", dependencies=[Depends(verify_token)])
+    def api_worker_unload() -> dict[str, Any]:
+        with app.state.engine_lock:
+            unloaded = _unload_active_engine_locked()
+        if unloaded:
+            return {"unloaded": True}
+        return {"unloaded": False, "message": "No active worker loaded"}
+
+    return app
