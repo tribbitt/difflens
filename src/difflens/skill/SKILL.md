@@ -34,7 +34,8 @@ difflens wait <run_id> --timeout 100 --json
 ```
 
 - `check` exits `0` only if the diff is safe to start. On exit `11`, read `error_code`, `findings`, and `remedies`.
-- `PREFLIGHT_UNVERIFIED` means that a Hub model is not on this machine, or that its size is unknown. `suggested_command` gets only its small config file, which proves that the ID exists.
+- `PREFLIGHT_UNVERIFIED` means that a Hub model is not on this machine, or that its size is unknown. `suggested_command` gets only its small config file, which proves that the ID exists. When one side's size is unknown, `execution_plan.estimate_partial` is `true` and `unknown_vram_sides` lists the unmeasured side(s).
+- Stable model load failures use `MODEL_NOT_FOUND`, `MODEL_ACCESS_DENIED`, or `MODEL_OFFLINE_NOT_CACHED` (raw backend text is in `details.raw_error`). LoRA base revision mismatches use `LORA_BASE_REVISION_MISMATCH`.
 - `--async` returns a `run_id` at once. If `wait` ends with `WAIT_TIMEOUT`, the job still runs: wait again.
 - `reused_cache: true` means that a finished run had the same inputs. Add `--force` to run again.
 - For models on an SSH host, use `host:path` for both, and run `difflens doctor <host> --json` first.
@@ -58,7 +59,7 @@ difflens show <run_id> <token_ref> --snippet
 
 - A token ref is `<prompt_id>.<a|b>.t<pos>`, for example `g1.b.t4`. Take it from `top_token_ref` or `cached_internals_refs`.
 - `token_a` and `token_b` are the tokens that A and B prefer. A positive `delta_logit` favors `token_b`.
-- `inflection_layer` is the first layer from which the gap stays large. `null` means no clear split. Quote `inflection_summary`.
+- `inflection_layer` is the split layer: the earliest layer from which Model A favors its token and Model B favors its token continuously through the final layer (with at least a 0.25-logit total gap, ignoring within-0.1-logit noise near zero). It is `null` when the models have different layer counts, agree at the final layer, or end within 0.25 logit of a tie. `largest_step_layer` is the layer with the largest single-layer change of the logit gap; quote `inflection_summary`.
 - `dla_summary` says if the peak layer pushes toward or against the choice of B.
 - `internals_cached: false` means that this token has no layer data.
 - `--full` adds every layer (about 25 KB for a token). For a whole run it can pass 700 KB, so send that to a file.
