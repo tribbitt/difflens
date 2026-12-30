@@ -102,8 +102,11 @@
 
   const toasts = new Map(); // "error" or "message" to the toast on the page, `{ el, timer }`
 
-  /** Show a line under the page. A newer one of the same kind takes the place of the older one. */
-  function notify(text, kind) {
+  /**
+   * Show a line under the page. A newer one of the same kind takes the place of the older one. `detail` is for the tooltip.
+   * An error, and a message with `isOfPage`, goes when the user opens another page.
+   */
+  function notify(text, kind, { detail, isOfPage = kind === "bad" } = {}) {
     const look = { bad: ["alert", "is-bad"], good: ["check", "is-good"] }[kind] || ["info", "muted"];
     const slot = kind === "bad" ? "error" : "message";
     const isNew = !toasts.has(slot);
@@ -113,22 +116,32 @@
       toasts.set(slot, { el, timer: null, isRead: false });
     }
     const toast = toasts.get(slot);
-    fill(toast.el, icon(...look), h("span", null, text));
+    toast.page = isOfPage ? pageOf() : null;
+    fill(toast.el, icon(...look), h("span", { title: detail }, text));
     if (isNew) byId("toasts").append(toast.el);
     else if (toast.el.classList.contains("is-leaving")) FL.comeBack(toast.el);
     clearTimeout(toast.timer);
     toast.timer = setTimeout(() => dismiss(slot), kind === "bad" ? 9000 : 4000);
   }
 
+  /** `#new` or `#run/<id>`, without the prompt. */
+  const pageOf = () => location.hash.split("/").slice(0, 2).join("/");
+
+  function dismissOfPage() {
+    for (const [slot, toast] of toasts) if (toast.page !== null && toast.page !== pageOf()) { toast.isRead = false; dismiss(slot); }
+  }
+
   async function dismiss(slot) {
     const toast = toasts.get(slot);
+    clearTimeout(toast.timer);
     if (toast.isRead) { toast.timer = setTimeout(() => dismiss(slot), 1000); return; }
     if (!await FL.leave(toast.el)) return; // a newer text took it over
     toasts.delete(slot);
     toast.el.remove();
   }
 
-  const notifyError = (err) => { if (session === "ok") notify(err.message, "bad"); }; // the sidebar shows a lost session
+  const notifyOfPage = (text, kind) => notify(text, kind, { isOfPage: true });
+  const notifyError = (err) => { if (session === "ok") notify(err.message, "bad", { detail: err.detail }); }; // the sidebar shows a lost session
 
   // ---------------------------------------------------------------- sidebar: machine
 
@@ -359,7 +372,8 @@
     return runs;
   }
 
-  const hasLiveRuns = () => runs.some((row) => LIVE.has(row.status));
+  /** The open run has its own stream. */
+  const hasLiveRuns = () => runs.some((row) => LIVE.has(row.status) && row.run_id !== current?.run_id);
 
   function pollSoon(delay) {
     clearTimeout(pollTimer);
@@ -373,8 +387,8 @@
     loadRuns().catch(() => pollSoon(10_000));
   }
 
-  /** Color of the dot of a run. A run is never green just because it finished. The line under the name says the same in words. */
-  const runTone = (row, tone) => (LIVE.has(row.status) ? "is-live" : { bad: "is-bad", warn: "is-warn", change: "is-warn", good: "is-good" }[tone] || "muted");
+  /** Color of the dot of a run. A run is never green just because it finished, and a run without a result has only a ring. The line under the name says the same in words. */
+  const runTone = (row, tone) => (LIVE.has(row.status) ? "is-live" : ["failed", "cancelled"].includes(row.status) ? "is-off" : { bad: "is-bad", warn: "is-warn", change: "is-warn", good: "is-good" }[tone] || "muted");
 
   /** `detail` is what tells this run from the ones that look the same, or empty. */
   function runItem(row, detail, when) {
@@ -518,6 +532,16 @@
     appEl.dataset.xray = "closed";
   }
 
+  /** Get a run. A file that cannot be read gives an error of the parser, which says nothing to a person, so it is the `detail`. */
+  async function fetchRun(runId) {
+    try {
+      return await api(`/api/runs/${encodeURIComponent(runId)}`);
+    } catch (err) {
+      if (err.status !== 400 && !(err.status >= 500)) throw err;
+      throw Object.assign(new Error(`This run cannot be read: ${runId}`), { status: err.status, detail: err.message });
+    }
+  }
+
   let early = null; // `{ runId, answer }` of the run that is about to open
 
   /** Ask for a run when the button goes down, because the click comes about 80 ms later. */
@@ -525,7 +549,7 @@
     const link = ev.target.closest(".run-item");
     const runId = link && ev.button === 0 && decodeURIComponent(link.hash.split("/")[1]);
     if (!runId || runCache.has(runId) || runId === current?.run_id) return;
-    const answer = api(`/api/runs/${encodeURIComponent(runId)}`);
+    const answer = fetchRun(runId);
     early = { runId, answer };
     answer.catch(() => {}).finally(() => setTimeout(() => { if (early?.answer === answer) early = null; }, 1000)); // it can be old after that
   }
@@ -539,7 +563,7 @@
     const slow = setTimeout(() => { if (turn === loadTurn) workspace.setAttribute("aria-busy", "true"); }, 150);
     let run;
     try {
-      run = cached || await (early?.runId === runId ? early.answer : api(`/api/runs/${encodeURIComponent(runId)}`));
+      run = cached || await (early?.runId === runId ? early.answer : fetchRun(runId));
     } finally {
       clearTimeout(slow);
       if (turn === loadTurn) workspace.removeAttribute("aria-busy");
@@ -550,7 +574,7 @@
     current = run;
     showPage("run"); // before the view, because charts measure their width
     view = new FL.RunView(byId("view-run"), run, {
-      mode: "live", api, notify,
+      mode: "live", api, notify: notifyOfPage,
       onXray: (open) => {
         const change = () => { appEl.dataset.xray = open ? "open" : "closed"; };
         if (view) dock(change); else change(); // a new page is in its place from the start
@@ -567,7 +591,7 @@
       onExport: () => exportRun(run.run_id),
       onRerunRegressions: rerunRegressions,
       onEditRun: editRun,
-      openRun: (id) => { location.hash = runHash(id); },
+      unload,
     });
     showSelection(promptId, ref);
     if (LIVE.has(run.status)) subscribe(run.run_id);
@@ -593,7 +617,7 @@
   async function refreshRun() {
     const turn = loadTurn;
     try {
-      const run = await api(`/api/runs/${encodeURIComponent(current.run_id)}`);
+      const run = await fetchRun(current.run_id);
       if (turn !== loadTurn) return;
       setRun(run);
       if (LIVE.has(run.status)) return;
@@ -659,7 +683,7 @@
    */
   async function editRun(runId, prompts = "same", options = {}) {
     try {
-      const run = current?.run_id === runId ? current : await api(`/api/runs/${encodeURIComponent(runId)}`);
+      const run = current?.run_id === runId ? current : await fetchRun(runId);
       location.hash = "#new";
       launcher.prefillFromRun(run, run.prompts?.length ? prompts : "smoke", options); // a run that failed early has no prompts
       return true;
@@ -676,8 +700,8 @@
 
   // ---------------------------------------------------------------- pages and routes
 
-  const launcher = new FL.Launcher(byId("view-new"), byId("folders"), {
-    api, notify, openRun: (id) => { location.hash = runHash(id); }, onMode: () => { if (page === "new") renderTopbar(); },
+  const launcher = new FL.Launcher(byId("view-new"), {
+    api, notify: notifyOfPage, openRun: (id) => { location.hash = runHash(id); }, onMode: () => { if (page === "new") renderTopbar(); },
   });
 
   let page = null;
@@ -692,6 +716,7 @@
     else byId("new-comparison").removeAttribute("aria-current");
     renderTopbar();
     renderRuns();
+    pollSoon(3000); // a live run that was open a moment ago is now one of the others
     // The next Tab goes on from the top of the new page, and not from the link or the button that opened it.
     if (isChange) byId("main").focus({ preventScroll: true });
     requestAnimationFrame(() => { appEl.dataset.started = ""; }); // from now on, a page fades in
@@ -748,6 +773,7 @@
 
   async function route() {
     closeDrawer();
+    dismissOfPage();
     const [name, ...rest] = location.hash.slice(1).split("/");
     const args = rest.map((part) => { try { return decodeURIComponent(part); } catch { return part; } });
     try {

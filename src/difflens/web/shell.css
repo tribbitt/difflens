@@ -77,9 +77,9 @@ html, body, .app { height: 100%; overflow: hidden; }
 .run-item[aria-current="page"] { background: var(--bg-active); }
 .run-item:focus-visible { outline-offset: -2px; }
 .run-dot { width: 6px; height: 6px; background: currentColor; border-radius: 50%; transform: translateY(-2px); }
+.run-dot.is-off { color: var(--ink-3); background: none; box-shadow: inset 0 0 0 1.5px currentColor; }
 .run-dot.is-live { animation: pulse 1.2s ease-in-out infinite alternate; }
 @keyframes pulse { from { opacity: 1; } to { opacity: 0.25; } }
-@media (prefers-reduced-motion: reduce) { .run-dot.is-live, .workspace[aria-busy="true"]::after { animation: none; } }
 .run-name { color: var(--ink-2); font-weight: 500; transition: color var(--fast); }
 .run-item:is(:hover, [aria-current="page"]) .run-name { color: var(--ink); }
 .run-when { font-size: var(--fs-small); color: var(--ink-3); }

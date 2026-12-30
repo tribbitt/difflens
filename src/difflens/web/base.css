@@ -209,6 +209,7 @@ ins { background: var(--side-b-soft); }
   .run-dot, .host-dot { forced-color-adjust: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { transition: none !important; }
-  .meter.is-waiting > i { animation: none; width: 100% !important; opacity: 0.4; }
+  /* The times in tokens.css are 0 then. These are the parts that move on and on. */
+  *, *::before, *::after { animation: none !important; }
+  .meter.is-waiting > i { width: 100% !important; opacity: 0.4; }
 }

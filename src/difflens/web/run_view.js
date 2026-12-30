@@ -702,7 +702,7 @@ FL.RunView = class RunView {
     const rows = explain.checkRows(p);
     if (!rows.length) return h("p", { class: "hint" }, `No checks on this prompt.${this.isLiveHost ? " Pin it to add one." : ""}`);
     const cell = (passed) => h("td", null, passed === null ? h("span", { class: "muted" }, "not run")
-      : h("span", { class: `check ${passed ? "is-good" : "is-bad"}` }, icon(passed ? "check" : "cross"), passed ? "Pass" : "Fail"));
+      : h("span", { class: `check ${passed ? "is-good" : "is-bad"}` }, icon(passed ? "check" : "close"), passed ? "Pass" : "Fail"));
     const head = (key) => h("th", null, h("span", { class: "check" }, charts.side(key), h("span", { class: "sr" }, `Model ${key.toUpperCase()}`)));
     return h("section", { class: "block" },
       h("table", { class: "checks" },

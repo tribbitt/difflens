@@ -197,6 +197,5 @@
   }
 
   FL.controls = { select, segmented: FL.segmented, popover };
-  FL.select = select;
   FL.helpButton = helpButton;
 })();

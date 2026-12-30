@@ -66,7 +66,6 @@ const FL = (() => {
     check: "M3 8.5l3.5 3.5L13 4.5",
     alert: "M8 2L14.5 13.5h-13zM8 6.5v3.2M8 11.6v.2",
     info: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 7.3V11M8 5v.2",
-    cross: "M4 4l8 8M12 4l-8 8",
     branch: "M4 3v4.5a3 3 0 0 0 3 3h6M10 7.5l3 3-3 3",
     plus: "M8 3v10M3 8h10",
     dash: "M4 8h8",
@@ -128,19 +127,39 @@ const FL = (() => {
       .replace(/^ +| +$/g, (m) => "·".repeat(m.length));
   }
 
-  /** Short label for a checkpoint: `org/name` for HF cache snapshots, `host:name` over SSH. */
-  function modelName(raw) {
+  /** `org/name` of a model in the Hugging Face cache, or null for any other path or name. */
+  function hubName(raw) {
+    const [, org, name] = String(raw ?? "").match(/models--([^/]+?)--([^/]+)\/snapshots\//) || [];
+    return org ? `${org}/${name}` : null;
+  }
+
+  /** A model as path parts, from the machine to the name. The commit of a cached or pinned model has 7 characters. */
+  function modelParts(raw) {
     const text = String(raw ?? "");
-    const remote = text.match(/^(?:ssh:\/\/([^/]+)\/|([\w.@-]{2,}):)(.*)$/);
-    const host = remote ? `${remote[1] || remote[2]}:` : "";
-    const path = remote ? remote[3] : text;
-    const cached = path.match(/models--([^/]+?)--([^/]+)\/snapshots\//);
-    if (cached) return `${host}${cached[1]}/${cached[2]}`;
-    if (!remote && !/^[/~.]/.test(path)) return path;
-    const parts = path.split("/").filter(Boolean);
-    const last = parts.pop() || path;
-    const generic = /^(checkpoint|epoch|step|global_step|iter)[-_]?\d+$|^(final|merged|latest|best|adapter)$/i.test(last);
-    return host + (generic && parts.length ? `${parts.pop()}/${last}` : last);
+    const [, urlHost, host, rest] = text.match(/^(?:ssh:\/\/([^/]+)\/|([\w.@-]{2,}):)(.*)$/) || [];
+    const commit = text.match(/\/snapshots\/([0-9a-f]{7})/)?.[1];
+    const cached = hubName(text);
+    const path = cached ? `${cached}${commit ? `@${commit}` : ""}` : (rest ?? text).replace(/@([0-9a-f]{7})[0-9a-f]{33}$/, "@$1");
+    return [urlHost || host ? `${urlHost || host}:` : "", ...path.split("/").filter(Boolean)];
+  }
+
+  /**
+   * The name of a model, everywhere in the app: the last part of its path or of its Hugging Face name. A folder such as
+   * `checkpoint-500` also has its parent. If `other` has the same name and is another model, the name starts at the first
+   * part that differs.
+   */
+  function modelName(raw, other = null) {
+    const short = (ref) => {
+      const parts = modelParts(ref).slice(1);
+      const last = hubName(ref) ? hubName(ref).split("/").pop() : parts.at(-1) ?? "";
+      const isGeneric = /^(checkpoint|epoch|step|global_step|iter)[-_]?\d+$|^(final|merged|latest|best|adapter)$/i.test(last);
+      return isGeneric && parts.length > 1 ? `${parts.at(-2)}/${last}` : last;
+    };
+    const name = short(raw);
+    if (other === null || short(other) !== name) return name;
+    const [mine, theirs] = [modelParts(raw), modelParts(other)];
+    const start = mine.findIndex((part, i) => part !== theirs[i]);
+    return start < 0 ? name : mine.slice(start).join("/");
   }
 
   function timeAgo(iso) {
@@ -442,7 +461,7 @@ const FL = (() => {
   })();
 
   return {
-    h, s, fill, icon, ICONS, isNum, num, signed, kl, pct, arrows, plural, tokenText, modelName, timeAgo, duration,
+    h, s, fill, icon, ICONS, isNum, num, signed, kl, pct, arrows, plural, tokenText, hubName, modelName, timeAgo, duration,
     chip, kbd, tokenChip, segmented, diffText, showTip, hideTip, copyText, isTyping, timing, glide, leave, comeBack, prefs,
   };
 })();

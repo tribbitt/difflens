@@ -175,7 +175,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .answer-end { flex: none; margin-left: auto; font-size: var(--fs-small); color: var(--ink-3); white-space: nowrap; }
 .answer-end.is-bad { color: var(--bad); }
 @container answer (max-width: 300px) { .answer-end:not(.is-bad) span { display: none; } }
-.answer-body { flex: 1; min-height: 60px; padding: 12px 14px; overflow: auto; font: 12.5px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.answer-body { flex: 1; min-height: 60px; padding: 12px 14px; overflow: auto; font: var(--fs-body)/20px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 /* A light tint, so the text stays easy to read when many words are marked. */
 :is(.answer-body, .prompt-text) :is(del, ins) { padding: 1px 0; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
 :is(.answer-body, .prompt-text) del { background: color-mix(in srgb, var(--side-a-soft) 60%, transparent); }

@@ -15,7 +15,7 @@ FL.Launcher = class Launcher {
   };
   static MAX_PAIRS = 2; // more would cut the names
 
-  constructor(root, _dialog, app) { // app.js still passes the old folder dialog
+  constructor(root, app) {
     this.root = root;
     this.app = app;
     this.mode = "checkpoints";
@@ -388,7 +388,7 @@ FL.Launcher = class Launcher {
   }
 
   /** What makes a model the same one in two runs. A Hugging Face model can be a cache path or a name. */
-  static idOf(ref) { return /models--[^/]+\/snapshots\//.test(ref) ? FL.modelName(ref) : ref.replace(/(.)\/+$/, "$1").replace(/@[0-9a-f]{40}$/, ""); }
+  static idOf(ref) { return FL.hubName(ref) ?? ref.replace(/(.)\/+$/, "$1").replace(/@[0-9a-f]{40}$/, ""); }
 
   /** Called at the start and each time a picker opens, because a training run can add models at any time. */
   async loadModels() {
@@ -434,7 +434,7 @@ FL.Launcher = class Launcher {
     const side = (letter) => h("span", { class: `side is-${letter}`, "aria-hidden": "true" }, letter.toUpperCase());
     el.pairs.hidden = pairs.size === 0;
     FL.fill(el.pairs, h("span", { class: "hint" }, "Recent"), h("div", { class: "pair-list" }, [...pairs.values()].slice(0, FL.Launcher.MAX_PAIRS).map(([a, b]) =>
-      h("button", { type: "button", class: "pick pair-pick", title: `${FL.modelName(a)} → ${FL.modelName(b)}`, onclick: () => pick(a, b) },
+      h("button", { type: "button", class: "pick pair-pick", title: `${idOf(a)} → ${idOf(b)}`, onclick: () => pick(a, b) },
         side("a"), h("span", { class: "truncate" }, nameIn(a, b)), side("b"), h("span", { class: "truncate" }, nameIn(b, a))))));
   }
 
@@ -797,7 +797,7 @@ FL.Launcher = class Launcher {
       ["Vocabulary", (m) => m.vocab_size], ["Parameters", (m) => (m.estimated_params_b ? `${num(m.estimated_params_b, 2)}B` : null)],
       ["Chat format", (m) => m.chat_template_hash?.slice(0, 8) || (m.has_chat_template === false ? "none" : null)],
       ["Stop token", (m) => (m.eos_token_id === null ? null : [m.eos_token_id].flat().join(", "))],
-      ["LoRA", (m) => (m.lora_r ? `rank ${m.lora_r}, alpha ${m.lora_alpha}` : null)], ["Base", (m) => m.base_model_name_or_path && FL.modelName(m.base_model_name_or_path)],
+      ["LoRA", (m) => (m.lora_r ? `rank ${m.lora_r}, alpha ${m.lora_alpha}` : null)], ["Base", (m) => m.base_model_name_or_path && (FL.hubName(m.base_model_name_or_path) ?? m.base_model_name_or_path)],
     ].map(([label, get]) => [label, get(a) ?? "–", get(b) ?? "–"]).filter(([, x, y]) => x !== "–" || y !== "–");
     return rows.length > 0 && h("details", { class: "files" }, h("summary", null, FL.icon("chevron", "twist"), "Compare the model files"),
       h("table", { class: "file-table" },

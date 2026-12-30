@@ -385,9 +385,9 @@ class PinRequest(BaseModel):
 
 
 def _build_check_from_shorthand(check: str | None) -> list[CheckSpec]:
-    if not check:
+    c = (check or "").strip()
+    if not c:
         return []
-    c = check.strip()
     if c == "json":
         return [CheckSpec(type="json", name="json_valid")]
     if c == "no_loop":
@@ -845,7 +845,7 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
     async def api_run_events(run_id: str, request: Request) -> StreamingResponse:
         from difflens.jobs import get_job_status
 
-        # Ensure run exists before opening stream (lightweight status check, never parses full run.json)
+        # Check that the run exists before the stream opens. This reads run.json only if the small status file is missing or old.
         try:
             app.state.store.read_status(run_id)
         except FileNotFoundError as exc:

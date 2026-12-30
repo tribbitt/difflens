@@ -1,0 +1,100 @@
+// Logic of the page that needs no page. tests/test_web_logic.py runs this file with node, and gives it what the server
+// says about the same inputs in DIFFLENS_FACTS, so the two sides cannot drift apart.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { test } from "node:test";
+import vm from "node:vm";
+
+const WEB = new URL("../../src/difflens/web/", import.meta.url);
+const facts = JSON.parse(process.env.DIFFLENS_FACTS);
+
+// The files only need a parser to read the SVG namespace, and a page for nothing else that is tested here.
+const DOMParser = class { parseFromString() { return { querySelector: () => ({ namespaceURI: "svg" }) }; } };
+const context = vm.createContext({ DOMParser, console, URLSearchParams });
+const source = ["core.js", "explainer.js", "insights.js", "model_picker.js"].map((name) => fs.readFileSync(new URL(name, WEB), "utf8"));
+const FL = vm.runInContext(`${source.join("\n")}\nFL;`, context);
+const plain = (value) => JSON.parse(JSON.stringify(value)); // objects of the other context have other prototypes
+
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+const cached = (org, name, sha = SHA) => `/Users/me/.cache/huggingface/hub/models--${org}--${name}/snapshots/${sha}`;
+
+const NAMES = [
+  ["HuggingFaceTB/SmolLM2-135M", "SmolLM2-135M"],
+  [`HuggingFaceTB/SmolLM2-135M@${SHA}`, "SmolLM2-135M@0123456"],
+  ["org/model@main", "model@main"],
+  [cached("HuggingFaceTB", "SmolLM2-135M"), "SmolLM2-135M"],
+  ["/data/models/llama", "llama"],
+  ["/data/models/llama/", "llama"],
+  ["~/runs/run7/checkpoint-500", "run7/checkpoint-500"],
+  ["./out/final", "out/final"],
+  ["gpu1:/data/run7/checkpoint-500", "run7/checkpoint-500"],
+  ["ssh://me@gpu1/data/llama", "llama"],
+];
+
+test("a model has one name in the picker, the run list and the top bar", () => {
+  for (const [raw, name] of NAMES) {
+    assert.equal(FL.modelName(raw), name, raw);
+    assert.equal(FL.models.shortName(raw), name, `picker: ${raw}`);
+    assert.equal(FL.explain.names({ model_a: { raw: "x/other" }, model_b: { raw } }).b, name, `run: ${raw}`);
+  }
+});
+
+test("two models with the same name get the part that differs", () => {
+  const pairs = [
+    ["org-a/m", "org-b/m", "org-a/m", "org-b/m"],
+    ["/x/exp1/model", "/x/exp2/model", "exp1/model", "exp2/model"],
+    ["gpu1:/x/m", "gpu2:/x/m", "gpu1:/x/m", "gpu2:/x/m"],
+    [cached("o", "m"), cached("o", "m", "f".repeat(40)), "m@0123456", "m@fffffff"],
+    ["o/m", "o/m", "m", "m"],
+    ["o/m", "o/n", "m", "n"],
+  ];
+  for (const [a, b, nameA, nameB] of pairs) assert.deepEqual([FL.modelName(a, b), FL.modelName(b, a)], [nameA, nameB], `${a} and ${b}`);
+});
+
+test("only a cached model has a Hugging Face name", () => {
+  assert.equal(FL.hubName(cached("org", "m")), "org/m");
+  assert.equal(FL.hubName("org/m"), null);
+  assert.equal(FL.hubName("/data/m"), null);
+});
+
+test("a typed model is read like `parse_model_ref`", () => {
+  for (const { raw, kind, host, path } of facts.refs) {
+    const read = FL.models.parsePath(raw);
+    assert.equal(read === null ? "hf_hub" : read.host === "local" ? "local" : "ssh", kind, raw);
+    if (kind === "ssh") assert.deepEqual([read.host, read.path], [host, path], raw);
+  }
+});
+
+test("the pin form shows the check that the server saves", () => {
+  for (const { text, check } of facts.checks) {
+    const said = FL.explain.checkShorthand(text);
+    if (check === null) { assert.equal(said, null, text); continue; }
+    const [saved] = FL.explain.checkRows({ original_prompt: { checks: [check] }, checks_a: [{ name: check.name, passed: true }], checks_b: [] });
+    assert.equal(said.asks, saved.asks, text);
+  }
+  assert.equal(FL.explain.checkShorthand("conatins:Tokyo").suggestion, "contains:Tokyo");
+});
+
+test("an unfinished run counts against its plan", () => {
+  const row = (status, done, plan) => FL.explain.summarizeRunRow({
+    status, model_a: "o/a", model_b: "o/b", total_prompts: done, outcomes: null, progress: { completed_prompts: done, total_prompts: plan },
+  }).headline;
+  assert.equal(row("running", 6, 15), "6 of 15 done");
+  assert.equal(row("cancelled", 1, 15), "Cancelled · 1 of 15 done");
+  assert.equal(row("queued", 0, 15), "Waiting to start");
+  assert.equal(row("failed", 2, 15), "Run failed");
+});
+
+test("diffText keeps the whole text of both sides", () => {
+  const join = (parts, side) => parts.filter(([op]) => op === "=" || op === side).map(([, text]) => text).join("");
+  for (const [a, b] of [["", ""], ["same", "same"], ["", "new"], ["the cat sat", "the dog sat"], ["a\n\nb", "a\nb  c"], ["東京 is", "東京 was"]]) {
+    const parts = FL.diffText(a, b);
+    assert.deepEqual([join(parts, "-"), join(parts, "+")], [a, b]);
+  }
+  assert.deepEqual(plain(FL.diffText("the cat sat", "the dog sat")), [["=", "the "], ["-", "cat"], ["+", "dog"], ["=", " sat"]]);
+});
+
+test("numbers", () => {
+  assert.deepEqual([0, 0.00001, 0.01234, 0.5, 12.34, null].map(FL.kl), ["0", "<0.0001", "0.012", "0.50", "12.3", "–"]);
+  assert.deepEqual([0, 0.00001, 0.005, 0.5, 1, undefined].map(FL.pct), ["0%", "<0.01%", "0.50%", "50.0%", "100.0%", "–"]);
+});
