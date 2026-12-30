@@ -1,0 +1,594 @@
+"use strict";
+
+/* Live app: session, sidebar, top bar, routes, SSE updates, and the command palette. */
+(() => {
+  const { h, icon, fill, modelName, timeAgo, kbd, prefs } = FL;
+  const byId = (id) => document.getElementById(id);
+  const appEl = document.querySelector(".app");
+  const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+  const LIVE = new Set(["queued", "running"]);
+  const FILTER_FROM = 12; // the run list gets a filter above this many runs
+
+  // ---------------------------------------------------------------- session
+
+  // The server sets an HttpOnly cookie for `/?token=`. Keep the token out of the address bar after that,
+  // and hold it in memory in case the browser blocks the cookie.
+  const query = new URLSearchParams(location.search);
+  let token = query.get("token") || "";
+  if (query.has("token")) {
+    query.delete("token");
+    history.replaceState(null, "", `${location.pathname}${query.size ? `?${query}` : ""}${location.hash}`);
+  }
+
+  function errorText(payload, status) {
+    const detail = payload?.detail ?? payload;
+    if (Array.isArray(detail)) return detail.map((d) => `${(d.loc || []).slice(1).join(".")}: ${d.msg}`).join("; ");
+    const text = detail?.message ?? detail; // engine errors are objects
+    return typeof text === "string" && text ? text : `The server answered with HTTP ${status}`;
+  }
+
+  async function api(path, { method = "GET", body, signal } = {}) {
+    const headers = {};
+    if (token) headers["X-DiffLens-Token"] = token;
+    if (body) headers["Content-Type"] = "application/json";
+    let res;
+    try {
+      res = await fetch(path, { method, headers, signal, credentials: "same-origin", body: body && JSON.stringify(body) });
+    } catch (err) {
+      if (err.name === "AbortError") throw err;
+      setSession("offline");
+      throw new Error("Cannot reach the DiffLens server. Check that it is still running.");
+    }
+    const isJson = (res.headers.get("content-type") || "").includes("application/json");
+    const payload = isJson ? await res.json() : await res.text();
+    if (res.status === 401) {
+      setSession("locked");
+      throw new Error("This page needs a session token.");
+    }
+    setSession("ok");
+    if (!res.ok) throw new Error(errorText(payload, res.status));
+    return payload;
+  }
+  prefs.connect(api);
+
+  let session = null; // "ok", "locked" or "offline"
+  function setSession(next) {
+    if (session === next) return;
+    session = next;
+    renderHost();
+    const panel = byId("host-panel");
+    if (panel.matches(":popover-open")) renderHostPanel();
+    else if (next === "locked") panel.showPopover();
+  }
+
+  // ---------------------------------------------------------------- toasts
+
+  function notify(text, kind) {
+    const look = { bad: ["alert", "is-bad"], good: ["check", "is-good"] }[kind] || ["info", "muted"];
+    const toast = h("div", { class: "toast" }, icon(...look), h("span", null, text));
+    byId("toasts").append(toast);
+    while (byId("toasts").children.length > 3) byId("toasts").firstChild.remove();
+    setTimeout(() => toast.remove(), kind === "bad" ? 9000 : 4000);
+  }
+  const notifyError = (err) => { if (session === "ok") notify(err.message, "bad"); }; // the sidebar shows a lost session
+
+  // ---------------------------------------------------------------- sidebar: machine
+
+  let machine = { name: "This computer", gpus: [] };
+  let version = "";
+
+  async function loadHosts() {
+    const { hosts, local_gpus: gpus } = await api("/api/hosts");
+    machine = { name: gpus.some((g) => g.backend === "mps") ? "This Mac" : "This computer", gpus };
+    renderHost();
+    launcher.setHosts(hosts, machine.name);
+  }
+
+  function renderHost() {
+    const button = byId("host");
+    const [gpu] = machine.gpus;
+    const isOff = session === "locked" || session === "offline";
+    const text = { locked: "Token needed", offline: "Server is offline" }[session] || machine.name;
+    const free = !isOff && gpu ? `${FL.num(gpu.free_vram_gb, 1)} GB free` : "";
+    const used = gpu?.total_vram_gb > 0 ? 1 - gpu.free_vram_gb / gpu.total_vram_gb : null;
+    button.classList.toggle("is-off", isOff);
+    button.title = [text, !isOff && gpu?.name, free].filter(Boolean).join(", ");
+    fill(button, h("i", { class: "host-dot" }), h("span", { class: "truncate" }, text), h("span", { class: "host-free" }, free),
+      !isOff && used !== null && h("div", { class: "meter" }, h("i", { style: { width: `${Math.round(used * 100)}%` } })));
+  }
+
+  function renderHostPanel(report = null) {
+    const panel = byId("host-panel");
+    if (session === "locked") { fill(panel, tokenForm()); panel.querySelector("input").focus(); return; }
+    if (session === "offline") {
+      fill(panel, h("h3", null, "Server is offline"), h("p", null, "Start DiffLens again, and then try again here."),
+        h("div", { class: "host-actions" }, h("button", { type: "button", class: "btn", onclick: () => { panel.hidePopover(); start(); } }, "Try again")));
+      return;
+    }
+    const packages = ["torch", "transformers", "peft"].map((name) => report?.packages?.[name] && `${name} ${report.packages[name]}`).filter(Boolean);
+    const unloadButton = h("button", { type: "button", class: "btn", onclick: () => unload(unloadButton) }, "Unload models");
+    fill(panel, h("h3", null, machine.name),
+      h("dl", { class: "host-facts" },
+        machine.gpus.length ? machine.gpus.map((g) => [h("dt", null, g.name), h("dd", null, `${FL.num(g.free_vram_gb, 1)} of ${FL.num(g.total_vram_gb, 1)} GB free`)])
+          : [h("dt", null, "GPU"), h("dd", null, "None found, so it runs on the CPU")],
+        report && !report.ok && [h("dt", null, "Problem"), h("dd", { class: "is-warn" }, report.error || "Not ready")],
+        packages.length > 0 && [h("dt", null, "Packages"), h("dd", null, packages.join(", "))],
+        version && [h("dt", null, "DiffLens"), h("dd", null, version)]),
+      h("div", { class: "host-actions" }, unloadButton),
+      h("p", { class: "hint" }, "X-ray keeps both models in memory. Unload them to free that memory. The next X-ray loads them again."));
+  }
+
+  async function openHostPanel() {
+    renderHostPanel();
+    if (session !== "ok") return;
+    try {
+      const [report] = await Promise.all([api("/api/hosts/local/doctor"), loadHosts()]);
+      if (byId("host-panel").matches(":popover-open") && session === "ok") renderHostPanel(report);
+    } catch { /* `api` shows a lost session in the panel, and the panel is complete without the package versions. */ }
+  }
+
+  function tokenForm() {
+    const input = h("input", { type: "password", class: "input mono", placeholder: "Token", autocomplete: "off", "aria-label": "Session token" });
+    const error = h("p", { class: "is-bad", role: "alert", hidden: true });
+    return h("form", {
+      class: "token-form",
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        token = input.value.trim();
+        error.hidden = true;
+        try {
+          await fetch(`/?token=${encodeURIComponent(token)}`, { credentials: "same-origin" }); // sets the cookie
+          await api("/api/runs?limit=1");
+          byId("host-panel").hidePopover();
+          start();
+        } catch (err) {
+          error.textContent = session === "locked" ? "That token does not match this server." : err.message;
+          error.hidden = false;
+        }
+      },
+    }, h("h3", null, "Connect to DiffLens"), h("p", null, "Paste the session token. It is in the address that ", h("code", null, "difflens"), " printed when it started."),
+    input, error, h("button", { type: "submit", class: "btn btn-primary" }, "Connect"));
+  }
+
+  async function unload(button) {
+    if (button) button.disabled = true;
+    try {
+      const { unloaded } = await api("/api/worker/unload", { method: "POST" });
+      notify(unloaded ? "The models are unloaded" : "No models are loaded", unloaded ? "good" : undefined);
+      await loadHosts();
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  // ---------------------------------------------------------------- sidebar: settings
+
+  const THEMES = { system: "System", light: "Light", dark: "Dark" };
+  const setTheme = (theme) => prefs.set("theme", theme);
+  const nextTheme = () => { const list = Object.keys(THEMES); return list[(list.indexOf(prefs.get("theme")) + 1) % list.length]; };
+  const toggleGuide = () => prefs.set("guide", !prefs.get("guide"));
+  const toggleSidebar = () => prefs.set("sidebar", prefs.get("sidebar") === "full" ? "rail" : "full");
+
+  function renderSettings() {
+    const [theme, guide, sidebar] = ["theme", "guide", "toggle-sidebar"].map(byId);
+    const label = (button, text) => { button.title = text; button.setAttribute("aria-label", text); };
+    label(theme, `Theme: ${THEMES[prefs.get("theme")]}. Click for ${THEMES[nextTheme()]}.`);
+    label(guide, `Guide notes: ${prefs.get("guide") ? "on" : "off"}`);
+    guide.setAttribute("aria-pressed", String(prefs.get("guide")));
+    label(sidebar, `${prefs.get("sidebar") === "full" ? "Collapse" : "Expand"} the sidebar (${isMac ? "⌘" : "Ctrl+"}\\)`);
+  }
+
+  // ---------------------------------------------------------------- sidebar: runs
+
+  let runs = [];
+  let pollTimer = null;
+  let drawnRuns = "";
+  const runHash = (runId, ...rest) => `#run/${[runId, ...rest].filter(Boolean).map(encodeURIComponent).join("/")}`;
+
+  async function loadRuns() {
+    const before = new Map(runs.map((row) => [row.run_id, row.status]));
+    ({ runs } = await api("/api/runs?limit=100"));
+    renderRuns();
+    for (const row of runs) {
+      if (LIVE.has(before.get(row.run_id)) && !LIVE.has(row.status) && row.run_id !== current?.run_id) {
+        const { names, headline, tone } = FL.explain.summarizeRunRow(row);
+        notify(`${names.a} → ${names.b}: ${headline}`, tone === "bad" ? "bad" : undefined);
+      }
+    }
+    clearTimeout(pollTimer);
+    if (runs.some((row) => LIVE.has(row.status))) pollTimer = setTimeout(pollRuns, 3000);
+    return runs;
+  }
+
+  /** Follow the runs that are not on screen. Asking for the status also marks a run as failed if its process died. */
+  async function pollRuns() {
+    const others = runs.filter((row) => LIVE.has(row.status) && row.run_id !== current?.run_id);
+    await Promise.allSettled(others.map((row) => api(`/api/runs/${encodeURIComponent(row.run_id)}/status`)));
+    loadRuns().catch(() => { pollTimer = setTimeout(pollRuns, 10_000); });
+  }
+
+  /** Icon and color of a run. A run never gets a check mark just because it finished. */
+  function runMark(row, { level, tone }) {
+    if (LIVE.has(row.status)) return ["dash", "muted"];
+    if (level === "regression") return ["cross-circle", "is-bad"];
+    return { bad: ["alert", "is-bad"], warn: ["alert", "is-warn"], change: ["changed", "is-warn"], good: ["check-circle", "is-good"] }[tone]
+      || [level === "unfinished" ? "dash" : level === "unknown" ? "info" : "equal", "muted"];
+  }
+
+  function runItem(row) {
+    const summary = FL.explain.summarizeRunRow(row);
+    const { names, headline, tone } = summary;
+    const [mark, cls] = runMark(row, summary);
+    const { completed_prompts: done = 0, total_prompts: planned = 0 } = row.progress || {};
+    const isLive = LIVE.has(row.status);
+    const when = timeAgo(row.created_at);
+    return h("a", { class: "run-item", href: runHash(row.run_id), title: `${names.a} → ${names.b}\n${headline}\n${row.run_id}, ${when}`, "aria-current": page === "run" && row.run_id === current?.run_id ? "page" : null },
+      icon(mark, cls),
+      h("span", { class: "run-name truncate" }, names.b), h("span", { class: "run-when" }, isLive ? "" : when.replace(/^just | ago$/g, "")),
+      h("span", { class: "run-sub truncate" }, `vs ${names.a}`),
+      h("span", { class: `run-line ${tone === "bad" ? "is-bad" : ""}` }, headline),
+      isLive && h("div", { class: `meter ${done ? "" : "is-waiting"}` }, h("i", { style: { width: `${planned ? (100 * done) / planned : 0}%` } })));
+  }
+
+  const runText = (row) => { const { names, headline } = FL.explain.summarizeRunRow(row); return `${names.a} ${names.b} ${headline} ${row.run_id}`.toLowerCase(); };
+
+  function renderRuns({ force = false } = {}) {
+    const list = byId("run-list");
+    const filter = byId("run-filter");
+    filter.hidden = runs.length <= FILTER_FROM;
+    const words = filter.hidden ? [] : filter.value.toLowerCase().split(/\s+/).filter(Boolean);
+    // The poll often brings nothing new. Skip that, so it does not move the focus or the tooltip.
+    const key = JSON.stringify([runs, words, page, current?.run_id]);
+    if (key === drawnRuns && !force) return;
+    drawnRuns = key;
+    const shown = runs.filter((row) => words.every((w) => runText(row).includes(w)));
+    shown.sort((a, b) => LIVE.has(b.status) - LIVE.has(a.status)); // the sort is stable, so the newest stay first
+    const focused = list.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
+    fill(list, shown.length ? shown.map(runItem) : h("p", { class: "run-empty" }, runs.length ? "No run matches this filter." : "Finished runs show here."));
+    if (focused) [...list.children].find((el) => el.getAttribute("href") === focused)?.focus();
+  }
+
+  /** Put the state of the open run into its row, without a request. */
+  function updateRow(run) {
+    const row = runs.find((r) => r.run_id === run.run_id);
+    if (!row) return;
+    Object.assign(row, { status: run.status, progress: run.progress });
+    renderRuns();
+  }
+
+  // ---------------------------------------------------------------- open run
+
+  let current = null; // the run on screen
+  let view = null; // its FL.RunView
+  let stream = null;
+  let refreshTimer = null;
+  let loadTurn = 0; // changes when the user goes to another page, so a late answer is dropped
+
+  function stopStream() {
+    stream?.close();
+    stream = null;
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+
+  function closeRun() {
+    stopStream();
+    view?.destroy();
+    view = null;
+    current = null;
+    byId("view-run").replaceChildren();
+    byId("view-run").className = "run";
+    appEl.dataset.xray = "closed";
+  }
+
+  /** Load a run and show it. Does nothing if the user went to another page in the meantime. */
+  async function openRun(runId, promptId, ref) {
+    const turn = ++loadTurn;
+    const run = await api(`/api/runs/${encodeURIComponent(runId)}`);
+    if (turn !== loadTurn) return;
+    closeRun();
+    current = run;
+    showPage("run"); // before the view, because charts measure their width
+    view = new FL.RunView(byId("view-run"), run, {
+      mode: "live", api, notify,
+      onXray: (open) => { appEl.dataset.xray = open ? "open" : "closed"; },
+      onRunChange: (updated) => {
+        if (updated.run_id !== current?.run_id) return;
+        current = updated;
+        updateRow(updated);
+        renderTopbar();
+        loadRuns().catch(notifyError);
+      },
+      onSelect: (id, tokenRef) => history.replaceState(null, "", runHash(run.run_id, id, tokenRef)),
+      onExport: () => exportRun(run.run_id),
+      onRerunRegressions: rerunRegressions,
+      openRun: (id) => { location.hash = runHash(id); },
+    });
+    showSelection(promptId, ref);
+    if (LIVE.has(run.status)) subscribe(run.run_id);
+  }
+
+  /** Show the prompt and token of the address. A token without saved layers only selects its prompt, because its X-ray loads both models. */
+  function showSelection(promptId, ref) {
+    if (!promptId) return;
+    const prompt = (current.prompts || []).find((p) => p.prompt_id === promptId);
+    if (ref && prompt?.internals?.[ref]) view.openToken(ref);
+    else view.selectPrompt(promptId);
+  }
+
+  function setRun(run) {
+    current = run;
+    view.update(run);
+    updateRow(run);
+    renderTopbar();
+  }
+
+  /** Read the open run again. The view keeps the selection. */
+  async function refreshRun() {
+    const turn = loadTurn;
+    try {
+      const run = await api(`/api/runs/${encodeURIComponent(current.run_id)}`);
+      if (turn !== loadTurn) return;
+      setRun(run);
+      if (LIVE.has(run.status)) return;
+      stopStream();
+      await loadRuns(); // the row needs the counts of the finished run
+    } catch (err) {
+      if (turn === loadTurn) notifyError(err);
+    }
+  }
+
+  /** Several prompts can finish together, so join their refreshes. */
+  function refreshSoon(delay = 250) {
+    refreshTimer ??= setTimeout(() => { refreshTimer = null; refreshRun(); }, delay);
+  }
+
+  function subscribe(runId) {
+    const source = stream = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events${token ? `?token=${encodeURIComponent(token)}` : ""}`);
+    source.addEventListener("progress", (ev) => {
+      const data = JSON.parse(ev.data);
+      if (stream !== source) return;
+      if (current.status !== data.status) refreshSoon(0);
+      else setRun({ ...current, progress: data.progress });
+    });
+    source.addEventListener("prompt", (ev) => {
+      const { prompt_id: id } = JSON.parse(ev.data);
+      if (stream === source && !(current.prompts || []).some((p) => p.prompt_id === id)) refreshSoon();
+    });
+    source.addEventListener("done", () => { if (stream === source) { stopStream(); refreshRun(); } });
+    source.addEventListener("error", () => {
+      // The browser connects again by itself unless the server refused the stream. Poll in that case.
+      if (stream !== source || source.readyState !== EventSource.CLOSED) return;
+      const poll = async () => {
+        if (stream !== source) return;
+        await refreshRun();
+        if (stream === source) setTimeout(poll, 2000);
+      };
+      poll();
+    });
+  }
+
+  async function exportRun(runId) {
+    const name = `${runId}.html`;
+    try {
+      const html = await api(`/api/runs/${encodeURIComponent(runId)}/export.html`);
+      const saved = await FL.desktop.saveFile(name, html);
+      if (saved === null) return; // the user cancelled
+      if (saved === undefined) {
+        const url = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+        h("a", { href: url, download: name }).click();
+        setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      }
+      notify(`Saved ${saved || name}. It opens offline.`, "good");
+    } catch (err) {
+      notify(`The report was not saved. ${err.message || err}`, "bad");
+    }
+  }
+
+  async function rerunRegressions(runId) {
+    try {
+      const run = current?.run_id === runId ? current : await api(`/api/runs/${encodeURIComponent(runId)}`);
+      location.hash = "#new";
+      launcher.prefillFromRun(run);
+    } catch (err) {
+      notifyError(err);
+    }
+  }
+
+  // ---------------------------------------------------------------- pages and routes
+
+  const launcher = new FL.Launcher(byId("view-new"), byId("folders"), {
+    api, notify, openRun: (id) => { location.hash = runHash(id); }, onMode: () => { if (page === "new") renderTopbar(); },
+  });
+
+  let page = null;
+  function showPage(name) {
+    page = name;
+    appEl.dataset.page = name;
+    for (const id of ["new", "run"]) byId(`view-${id}`).hidden = id !== name;
+    if (name === "new") { loadTurn++; closeRun(); }
+    FL.hideTip();
+    if (name === "new") byId("new-comparison").setAttribute("aria-current", "page");
+    else byId("new-comparison").removeAttribute("aria-current");
+    renderTopbar();
+    renderRuns();
+  }
+
+  const DTYPES = { bf16: "bfloat16", fp16: "float16", fp32: "float32" };
+
+  /** Where and how the models ran, such as "local · mps · float32". */
+  function runtimeText(run) {
+    if (run.mode === "results_diff") return "saved outputs · no GPU";
+    const plan = run.preflight?.execution_plan;
+    const meta = run.metadata || {};
+    const dtype = String(meta.dtype || plan?.dtype || "").replace("torch.", "");
+    return [plan?.host || run.model_a.host || "local", meta.device || plan?.device, DTYPES[dtype] || dtype].filter(Boolean).join(" · ");
+  }
+
+  function setTitle(text) {
+    const title = `DiffLens — ${text}`;
+    document.title = title;
+    FL.desktop.setTitle(title)?.catch?.(() => {}); // the window keeps its old title
+  }
+
+  function renderTopbar() {
+    const search = h("button", { type: "button", class: "search", onclick: openPalette }, icon("search"), h("span", null, "Search"), kbd(isMac ? "⌘K" : "Ctrl K"));
+    if (page !== "run") {
+      setTitle("New comparison");
+      fill(byId("topbar"), h("span", { class: "topbar-title" }, "New comparison"),
+        FL.controls.segmented("Compare", [["checkpoints", "Checkpoints"], ["results", "Saved outputs (no GPU)"]], launcher.mode, (mode) => launcher.setMode(mode)),
+        h("div", { class: "spacer" }), search);
+      return;
+    }
+    const { a, b } = FL.explain.names(current);
+    setTitle(`${a} → ${b}`);
+    const model = (side, name, ref) => h("span", { class: "pair-model", title: `Model ${side.toUpperCase()}: ${ref.raw}` },
+      h("span", { class: `side is-${side}`, "aria-hidden": "true" }, side.toUpperCase()), h("span", { class: "truncate" }, name));
+    fill(byId("topbar"),
+      h("div", { class: "pair" }, model("a", a, current.model_a), h("span", { class: "pair-arrow" }, "→"), model("b", b, current.model_b)),
+      h("span", { class: "topbar-meta" }, runtimeText(current)),
+      h("div", { class: "spacer" }), search,
+      h("button", { type: "button", class: "btn", disabled: !current.prompts?.length, onclick: () => exportRun(current.run_id) }, "Export HTML"));
+  }
+
+  async function route() {
+    const [name, ...rest] = location.hash.slice(1).split("/");
+    const args = rest.map((part) => { try { return decodeURIComponent(part); } catch { return part; } });
+    try {
+      if (name === "run" && args[0]) {
+        if (args[0] === current?.run_id) { showSelection(args[1], args[2]); return; }
+        await openRun(...args);
+        loadRuns().catch(notifyError);
+      } else if (name === "new") {
+        showPage("new");
+        await loadRuns();
+      } else {
+        // The first start, and old links to the run list, open the newest run. The list is in the sidebar.
+        const turn = ++loadTurn;
+        const [newest] = await loadRuns();
+        if (turn !== loadTurn) return;
+        history.replaceState(null, "", newest ? runHash(newest.run_id) : "#new");
+        await route();
+      }
+    } catch (err) {
+      notifyError(err);
+      if (page === null) showPage("new");
+      // Without a session, keep the address, because `start` opens it after the user connects.
+      if (session === "ok") history.replaceState(null, "", page === "run" ? runHash(current.run_id) : "#new");
+    }
+  }
+
+  // ---------------------------------------------------------------- command palette
+
+  function commands() {
+    const list = [];
+    const add = (group, text, run, note, key) => list.push({ group, text, run, note, key });
+    if (page === "run") list.push(...(view?.searchCommands?.() || []));
+    add("Go to", "New comparison", () => { location.hash = "#new"; });
+    add("Go to", "Compare saved outputs", () => { location.hash = "#new"; launcher.setMode("results"); });
+    add("Go to", "Keyboard shortcuts", openShortcuts, "", "?");
+    for (const [theme, name] of Object.entries(THEMES)) if (theme !== prefs.get("theme")) add("Settings", `Use the ${name.toLowerCase()} theme`, () => setTheme(theme));
+    add("Settings", `Turn guide notes ${prefs.get("guide") ? "off" : "on"}`, toggleGuide);
+    add("Settings", `${prefs.get("sidebar") === "full" ? "Collapse" : "Expand"} the sidebar`, toggleSidebar, "", isMac ? "⌘\\" : "Ctrl \\");
+    add("Settings", "Unload models", () => unload(), "Frees GPU memory (VRAM)");
+    for (const row of runs) {
+      const { names, headline } = FL.explain.summarizeRunRow(row);
+      add("Runs", `${names.a} → ${names.b}`, () => { location.hash = runHash(row.run_id); }, `${headline}, ${timeAgo(row.created_at)}`);
+    }
+    return list;
+  }
+
+  function openPalette() {
+    const dialog = byId("palette");
+    if (dialog.open) { dialog.close(); return; }
+    if (document.querySelector("dialog[open]")) return;
+    loadRuns().then(() => { if (dialog.open) { all = commands(); draw(); } }).catch(() => {});
+    let all = commands();
+    let shown = [];
+    let at = 0;
+    const input = h("input", { class: "palette-input", placeholder: "Search runs, prompts, and commands", role: "combobox", "aria-expanded": "true", "aria-controls": "palette-list", "aria-label": "Search", autocomplete: "off", spellcheck: "false" });
+    const list = h("ul", { id: "palette-list", class: "palette-list", role: "listbox", "aria-label": "Results" });
+    const choose = (item) => { dialog.close(); item?.run(); };
+    const mark = () => {
+      list.querySelectorAll("[role=option]").forEach((el, i) => {
+        el.setAttribute("aria-selected", String(i === at));
+        if (i === at) { el.scrollIntoView({ block: "nearest" }); input.setAttribute("aria-activedescendant", el.id); }
+      });
+    };
+    const draw = () => {
+      const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+      shown = all.filter((c) => words.every((w) => `${c.group} ${c.text} ${c.note || ""}`.toLowerCase().includes(w))).slice(0, 80);
+      at = Math.min(at, Math.max(0, shown.length - 1));
+      fill(list, shown.length === 0 && h("li", { class: "empty" }, "Nothing matches."), shown.map((c, i) => [
+        (i === 0 || shown[i - 1].group !== c.group) && h("li", { class: "palette-group", role: "presentation" }, c.group),
+        h("li", { class: "palette-item", role: "option", id: `palette-${i}`, onclick: () => choose(c), onpointermove: () => { if (at !== i) { at = i; mark(); } } },
+          h("span", { class: "palette-text truncate" }, c.text), c.note && h("span", { class: "palette-note truncate" }, c.note), c.key && kbd(c.key)),
+      ]));
+      mark();
+    };
+    input.addEventListener("input", () => { at = 0; draw(); });
+    input.addEventListener("keydown", (ev) => {
+      const move = { ArrowDown: 1, ArrowUp: -1 }[ev.key];
+      if (move && shown.length) { ev.preventDefault(); at = (at + move + shown.length) % shown.length; mark(); }
+      if (ev.key === "Enter") { ev.preventDefault(); choose(shown[at]); }
+    });
+    fill(dialog, input, list);
+    dialog.showModal();
+    input.focus();
+    draw();
+  }
+
+  function openShortcuts() {
+    const dialog = byId("shortcuts");
+    const command = (key) => (isMac ? `⌘${key}` : `Ctrl+${key}`);
+    const keys = [[command("K"), "Search"], FL.desktop.available && [command("N"), "New comparison"], [command("\\"), "Collapse or expand the sidebar"], ...FL.RunView.KEYS, ["?", "Show this list"]].filter(Boolean);
+    fill(dialog,
+      h("div", { class: "dialog-head" }, h("h2", null, "Keyboard shortcuts"), h("div", { class: "spacer" }), h("button", { type: "button", class: "btn btn-icon", "aria-label": "Close", onclick: () => dialog.close() }, icon("close"))),
+      h("dl", null, keys.map(([key, text]) => [h("dt", null, key.split(" / ").map((k) => [kbd(k), " "])), h("dd", null, text)])));
+    dialog.showModal();
+  }
+
+  // ---------------------------------------------------------------- start
+
+  async function start() {
+    await route();
+    if (session !== "ok") return;
+    launcher.load();
+    loadHosts().catch(notifyError);
+  }
+
+  fill(byId("toggle-sidebar"), icon("sidebar"));
+  fill(byId("theme"), icon("theme"));
+  fill(byId("guide"), icon("guide"));
+  fill(byId("open-shortcuts"), icon("keyboard"));
+  fill(byId("new-comparison"), icon("plus"), h("span", null, "New comparison"));
+  byId("new-comparison").title = "New comparison";
+  renderSettings();
+  renderHost();
+  prefs.subscribe(renderSettings);
+
+  byId("toggle-sidebar").addEventListener("click", toggleSidebar);
+  byId("theme").addEventListener("click", () => setTheme(nextTheme()));
+  byId("guide").addEventListener("click", toggleGuide);
+  byId("open-shortcuts").addEventListener("click", openShortcuts);
+  byId("run-filter").addEventListener("input", () => renderRuns());
+  FL.controls.popover(byId("host"), byId("host-panel"), { beforeOpen: openHostPanel });
+  document.querySelectorAll("dialog").forEach((dialog) => dialog.addEventListener("click", (ev) => { if (ev.target === dialog) dialog.close(); }));
+
+  document.addEventListener("keydown", (ev) => {
+    const isCommand = (isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey) && !ev.altKey && !ev.shiftKey;
+    if (isCommand && ev.key.toLowerCase() === "k") { ev.preventDefault(); openPalette(); return; }
+    if (document.querySelector("dialog[open]")) return;
+    if (isCommand && ev.key === "\\") { ev.preventDefault(); toggleSidebar(); return; }
+    if (isCommand && ev.key.toLowerCase() === "n" && FL.desktop.available) { ev.preventDefault(); location.hash = "#new"; return; }
+    if (ev.key === "?" && !FL.isTyping(ev.target)) { openShortcuts(); return; }
+  });
+  window.addEventListener("hashchange", route);
+  setInterval(() => renderRuns({ force: true }), 60_000); // the times in the list
+  FL.desktop.onReady(() => renderTopbar()); // the first title came before the native calls worked
+
+  fetch("/api/health").then((r) => r.json()).then((d) => { version = d.version; }).catch(() => {});
+  start();
+})();

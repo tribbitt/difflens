@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DiffLens</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/assets/tokens.css">
+<link rel="stylesheet" href="/assets/base.css">
+<link rel="stylesheet" href="/assets/run.css">
+<link rel="stylesheet" href="/assets/shell.css">
+<!-- In the head, so the saved theme is there before the first paint. -->
+<script src="/assets/core.js"></script>
+</head>
+<body>
+<div class="app" data-page="new" data-xray="closed">
+  <aside class="sidebar" aria-label="Workspace">
+    <div class="sidebar-head">
+      <a class="brand" href="#new" title="DiffLens">
+        <svg class="brand-mark" viewBox="0 0 20 20" aria-hidden="true">
+          <rect class="is-a" x="1.5" y="1.5" width="11.5" height="11.5" rx="3"></rect>
+          <rect class="is-b" x="7" y="7" width="11.5" height="11.5" rx="3"></rect>
+        </svg>
+        <span>DiffLens</span>
+      </a>
+      <button type="button" class="btn btn-icon" id="toggle-sidebar"></button>
+    </div>
+    <div class="sidebar-new"><a class="btn btn-primary" id="new-comparison" href="#new"></a></div>
+    <h2 class="sidebar-title">Recent runs</h2>
+    <input class="input run-filter" id="run-filter" placeholder="Filter runs" aria-label="Filter runs" autocomplete="off" spellcheck="false" hidden>
+    <nav class="run-list" id="run-list" aria-label="Recent runs"></nav>
+    <div class="status-strip">
+      <button type="button" class="host" id="host"></button>
+      <div class="status-actions">
+        <button type="button" class="btn btn-icon" id="theme"></button>
+        <button type="button" class="btn btn-icon" id="guide"></button>
+        <button type="button" class="btn btn-icon" id="open-shortcuts" title="Keyboard shortcuts" aria-label="Keyboard shortcuts"></button>
+      </div>
+    </div>
+  </aside>
+  <div class="workspace">
+    <header class="topbar" id="topbar"></header>
+    <main class="workspace-main">
+      <section id="view-new" class="launcher" hidden></section>
+      <section id="view-run" class="run" hidden></section>
+    </main>
+  </div>
+</div>
+
+<div id="host-panel" class="popover host-panel" role="dialog" aria-label="Machine and session"></div>
+<dialog id="palette" class="palette" aria-label="Search"></dialog>
+<dialog id="folders" class="folder-dialog" aria-label="Choose a folder"></dialog>
+<dialog id="shortcuts" class="shortcuts" aria-label="Keyboard shortcuts"></dialog>
+<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+<noscript><p class="empty">DiffLens needs JavaScript.</p></noscript>
+<script src="/assets/explainer.js"></script>
+<script src="/assets/insights.js"></script>
+<script src="/assets/controls.js"></script>
+<script src="/assets/desktop.js"></script>
+<script src="/assets/charts.js"></script>
+<script src="/assets/internals.js"></script>
+<script src="/assets/run_view.js"></script>
+<script src="/assets/launcher.js"></script>
+<script src="/assets/app.js"></script>
+</body>
+</html>
