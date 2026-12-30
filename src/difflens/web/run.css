@@ -27,8 +27,14 @@
 button.takeaway:hover { color: var(--ink); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
 .takeaway .icon { width: 14px; height: 14px; color: var(--ink-3); }
 
-.stats { display: flex; align-items: center; font-size: var(--fs-small); white-space: nowrap; color: var(--ink-2); }
-.stat + .stat::before { content: "·"; margin: 0 var(--s2); font-weight: 400; color: var(--ink-3); }
+/*
+ * Wraps between counts in a narrow window, and a count stays on one line. Each count has its dot on its left, and the
+ * list is shifted left by one gap and clipped, so the first count of each line shows no dot.
+ */
+.stats { min-width: 0; margin: -3px 0 -3px -6px; padding: 3px 0 3px 6px; overflow: hidden; }
+.stat-list { display: flex; flex-wrap: wrap; align-items: center; margin-left: -17px; font-size: var(--fs-small); color: var(--ink-2); }
+.stat { position: relative; padding-left: 17px; white-space: nowrap; }
+.stat::before { content: "·"; position: absolute; left: 6px; font-weight: 400; color: var(--ink-3); }
 .stat b { color: var(--ink); }
 .stat:is(.is-bad, .is-good, .is-warn) b { color: inherit; }
 .stat.is-zero, .stat.is-zero b { font-weight: 400; color: var(--ink-3); }

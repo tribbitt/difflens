@@ -244,7 +244,7 @@ FL.RunView = class RunView {
     };
     // A failed run has the error as its headline, so say here how far it got.
     const planned = Math.max(prompts.length, this.run.coverage?.total_prompts || this.run.progress?.total_prompts || 0);
-    return h("ul", { class: "stats", "aria-label": "Results" },
+    return h("div", { class: "stats" }, h("ul", { class: "stat-list", "aria-label": "Results" },
       this.run.status === "failed" && stat(null, `${prompts.length} of ${planned} done`, "Prompts that finished before the run failed", "is-zero"),
       checked.length ? stat(broke, "regressed", "Passed in A, failed in B", broke ? "is-bad" : "is-zero", "broke")
         : stat(null, "No checks", "No prompt has a check to pass or fail", "is-zero"),
@@ -254,7 +254,7 @@ FL.RunView = class RunView {
       // Eval files: rows whose ID is in one file only. They have no result, so they are not in the list.
       ["a", "b"].map((key) => this.run.coverage?.[`unmatched_${key}`] > 0 && stat(this.run.coverage[`unmatched_${key}`], `only in ${key.toUpperCase()}`, `Rows that only file ${key.toUpperCase()} has, so they could not be compared`, "is-warn")),
       median !== null && stat(...(level.key === "identical" ? [null, "No difference"] : [[null, "Near-zero difference"], ["Tiny", "difference"], ["Noticeable", "difference"], ["Strong", "difference"]][level.step]),
-        `Typical prompt: ${level.label.toLowerCase()}, median ${level.klText}`, level.step ? "" : "is-zero"));
+        `Typical prompt: ${level.label.toLowerCase()}, median ${level.klText}`, level.step ? "" : "is-zero")));
   }
 
   setupNotes() {
