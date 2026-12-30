@@ -23,7 +23,7 @@
   /* Text */
   --ink: light-dark(#111318, #f1f3f7);
   --ink-2: light-dark(#424956, #b9c0ce);
-  --ink-3: light-dark(#646c7a, #8891a2);
+  --ink-3: light-dark(#5f6774, #949dae);
 
   /* Primary action */
   --primary: light-dark(#111318, #f1f3f7);
@@ -104,16 +104,24 @@
 
   /*
    * Motion. Use one of these for each transition and animation. --fast is for a change of state, such as a hover color.
-   * --enter and --exit are for a part that comes or goes, with opacity and translate only. --slide is for a part that
-   * changes place. Never delay an action for motion.
+   * --enter and --exit are for a part that comes or goes, with opacity and translate only. A part that stays gets its new
+   * place at once. Never delay an action for motion.
    */
   --ease: cubic-bezier(0.2, 0, 0, 1);
   --fast: 90ms var(--ease);
   --enter: 140ms var(--ease);
   --exit: 90ms var(--ease);
-  --slide: 180ms var(--ease);
 }
-@media (prefers-reduced-motion: reduce) { :root { --fast: 0s; --enter: 0s; --exit: 0s; --slide: 0s; } }
+@media (prefers-reduced-motion: reduce) { :root { --fast: 0s; --enter: 0s; --exit: 0s; } }
+
+@media (prefers-contrast: more) {
+  :root {
+    --ink-2: light-dark(#2b303a, #d8dde7);
+    --ink-3: light-dark(#424956, #b9c0ce);
+    --line: light-dark(rgba(15, 23, 42, 0.32), rgba(255, 255, 255, 0.32));
+    --line-strong: light-dark(rgba(15, 23, 42, 0.55), rgba(255, 255, 255, 0.55));
+  }
+}
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
 

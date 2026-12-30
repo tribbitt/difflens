@@ -107,10 +107,14 @@
     const look = { bad: ["alert", "is-bad"], good: ["check", "is-good"] }[kind] || ["info", "muted"];
     const slot = kind === "bad" ? "error" : "message";
     const isNew = !toasts.has(slot);
-    if (isNew) toasts.set(slot, { el: h("div", { class: "toast" }), timer: null });
+    if (isNew) {
+      // Someone who moves the pointer on it reads it. A toast that only came up under the pointer still leaves in time.
+      const el = h("div", { class: "toast", onpointermove: (ev) => { if (ev.movementX || ev.movementY) toasts.get(slot).isRead = true; }, onpointerleave: () => { toasts.get(slot).isRead = false; } });
+      toasts.set(slot, { el, timer: null, isRead: false });
+    }
     const toast = toasts.get(slot);
     fill(toast.el, icon(...look), h("span", null, text));
-    if (isNew) moveFoot(() => byId("toasts").append(toast.el));
+    if (isNew) byId("toasts").append(toast.el);
     else if (toast.el.classList.contains("is-leaving")) FL.comeBack(toast.el);
     clearTimeout(toast.timer);
     toast.timer = setTimeout(() => dismiss(slot), kind === "bad" ? 9000 : 4000);
@@ -118,22 +122,12 @@
 
   async function dismiss(slot) {
     const toast = toasts.get(slot);
-    if (toast.el.matches(":hover")) { toast.timer = setTimeout(() => dismiss(slot), 1000); return; } // someone reads it
+    if (toast.isRead) { toast.timer = setTimeout(() => dismiss(slot), 1000); return; }
     if (!await FL.leave(toast.el)) return; // a newer text took it over
     toasts.delete(slot);
-    moveFoot(() => toast.el.remove());
+    toast.el.remove();
   }
 
-  /** A toast takes its line from the page, so it covers nothing. The buttons at the foot of the X-ray then move, and not jump. */
-  function moveFoot(change) {
-    const foot = workspace.querySelector(".xray-foot");
-    const before = foot?.getBoundingClientRect().top;
-    change();
-    if (!foot) return;
-    foot.getAnimations().forEach((motion) => motion.cancel());
-    const from = before - foot.getBoundingClientRect().top;
-    if (from) foot.animate([{ translate: `0 ${from}px` }, { translate: "0 0" }], FL.timing("--enter"));
-  }
   const notifyError = (err) => { if (session === "ok") notify(err.message, "bad"); }; // the sidebar shows a lost session
 
   // ---------------------------------------------------------------- sidebar: machine
@@ -241,16 +235,25 @@
 
   const DRAWER_OUT = { opacity: 0, translate: "-12px 0" };
 
+  /** Fade the sidebar in, in its column or as a drawer. The page never moves with it. */
+  function enterSidebar() {
+    const shown = { opacity: 1, translate: "0 0" };
+    if (appEl.dataset.drawer) glide(sidebar, shown, "--enter"); // it is on its way out
+    else sidebar.animate([DRAWER_OUT, shown], FL.timing("--enter"));
+  }
+
   function openDrawer() {
-    const isNew = !appEl.dataset.drawer; // and not on its way out
+    enterSidebar();
     appEl.dataset.drawer = "open";
-    if (isNew) sidebar.animate([DRAWER_OUT, { opacity: 1, translate: "0 0" }], FL.timing("--enter"));
-    else glide(sidebar, { opacity: 1, translate: "0 0" }, "--enter");
     (byId("run-list").querySelector('[aria-current="page"]') || byId("new-comparison")).focus({ preventScroll: true });
   }
 
-  async function closeDrawer() {
-    if (appEl.dataset.drawer !== "open") return;
+  function closeDrawer() {
+    if (appEl.dataset.drawer === "open") exitSidebar();
+  }
+
+  /** Fade the sidebar out over the page, which has its new place already. */
+  async function exitSidebar() {
     if (sidebar.contains(document.activeElement)) byId("toggle-sidebar").focus({ preventScroll: true });
     appEl.dataset.drawer = "closing";
     if (!await glide(sidebar, DRAWER_OUT, "--exit")) return; // it is open again
@@ -265,22 +268,19 @@
   function toggleSidebar() {
     if (appEl.dataset.drawer === "open") { closeDrawer(); return; }
     if (!hasRoomForSidebar()) { openDrawer(); return; }
-    if (sidebar.contains(document.activeElement)) byId("toggle-sidebar").focus({ preventScroll: true });
-    movePage(() => prefs.set("sidebar", prefs.get("sidebar") === "full" ? "hidden" : "full"));
+    dock(() => prefs.set("sidebar", prefs.get("sidebar") === "full" ? "hidden" : "full"));
   }
 
-  let moves = 0;
-  /** `change` gives the sidebar its column or takes it. The layout is new at once, and then only the compositor works. */
-  async function movePage(change) {
-    const turn = ++moves;
-    const before = workspace.getBoundingClientRect().left; // where it is now, also in the middle of a move
+  /** `change` can give the sidebar its column or take it. The page has its new size at once. */
+  function dock(change) {
+    const isDocked = () => workspace.offsetLeft > 0;
+    const before = isDocked();
     change();
-    workspace.getAnimations().forEach((motion) => motion.cancel());
-    const from = before - workspace.offsetLeft;
-    if (!from) return;
-    workspace.classList.add("is-sliding");
-    await workspace.animate([{ translate: `${from}px 0` }, { translate: "0 0" }], FL.timing("--slide")).finished.catch(() => {});
-    if (turn === moves) workspace.classList.remove("is-sliding");
+    if (before && !isDocked()) exitSidebar();
+    if (!before && isDocked()) {
+      enterSidebar();
+      delete appEl.dataset.drawer;
+    }
   }
 
   // ---------------------------------------------------------------- sidebar: runs
@@ -396,7 +396,7 @@
     const { a, b } = FL.explain.summarizeRunRow(row).names;
     const sameB = runs.filter((_, i) => allNames[i].b === b);
     if (sameB.length < 2) return "";
-    const count = (r) => r.total_prompts || r.progress?.total_prompts || 0;
+    const count = (r) => (r.status === "completed" ? r.total_prompts : 0); // before the end it is what is done, and the headline has the plan
     const twins = runs.filter((_, i) => allNames[i].b === b && allNames[i].a === a);
     // A run from before the list had its settings has none here, and then there is nothing to compare.
     const facts = [
@@ -518,6 +518,18 @@
     appEl.dataset.xray = "closed";
   }
 
+  let early = null; // `{ runId, answer }` of the run that is about to open
+
+  /** Ask for a run when the button goes down, because the click comes about 80 ms later. */
+  function askEarly(ev) {
+    const link = ev.target.closest(".run-item");
+    const runId = link && ev.button === 0 && decodeURIComponent(link.hash.split("/")[1]);
+    if (!runId || runCache.has(runId) || runId === current?.run_id) return;
+    const answer = api(`/api/runs/${encodeURIComponent(runId)}`);
+    early = { runId, answer };
+    answer.catch(() => {}).finally(() => setTimeout(() => { if (early?.answer === answer) early = null; }, 1000)); // it can be old after that
+  }
+
   /** Load a run and show it. Does nothing if the user went to another page in the meantime. */
   async function openRun(runId, promptId, ref) {
     const turn = ++loadTurn;
@@ -527,7 +539,7 @@
     const slow = setTimeout(() => { if (turn === loadTurn) workspace.setAttribute("aria-busy", "true"); }, 150);
     let run;
     try {
-      run = cached || await api(`/api/runs/${encodeURIComponent(runId)}`);
+      run = cached || await (early?.runId === runId ? early.answer : api(`/api/runs/${encodeURIComponent(runId)}`));
     } finally {
       clearTimeout(slow);
       if (turn === loadTurn) workspace.removeAttribute("aria-busy");
@@ -541,7 +553,7 @@
       mode: "live", api, notify,
       onXray: (open) => {
         const change = () => { appEl.dataset.xray = open ? "open" : "closed"; };
-        if (view) movePage(change); else change(); // a new page is in its place from the start
+        if (view) dock(change); else change(); // a new page is in its place from the start
       },
       onRunChange: (updated) => {
         if (updated.run_id !== current?.run_id) return;
@@ -727,9 +739,10 @@
     const pair = [model("a", a, current.model_a), h("span", { class: "pair-arrow" }, "→"), model("b", b, current.model_b)];
     const canEdit = current.mode === "gpu_diff" && !LIVE.has(current.status);
     fill(byId("topbar"),
-      canEdit ? h("button", { type: "button", class: "pair is-button", title: `Change models or run again\nA: ${current.model_a.raw}\nB: ${current.model_b.raw}`, onclick: () => editRun(current.run_id) }, pair, icon("note")) : h("div", { class: "pair" }, pair),
+      h("div", { class: "pair" }, pair),
       h("span", { class: "topbar-meta pywebview-drag-region", title: detail }, where),
       h("div", { class: "spacer pywebview-drag-region" }), search,
+      canEdit && h("button", { type: "button", class: "btn btn-quiet again", title: "Run again with the same or other models and options", "aria-label": "Run again", onclick: () => editRun(current.run_id) }, icon("again"), h("span", null, "Run again")),
       h("button", { type: "button", class: "btn btn-quiet export", disabled: !current.prompts?.length, title: "Export as one HTML file", "aria-label": "Export", onclick: () => exportRun(current.run_id) }, icon("save"), h("span", null, "Export")));
   }
 
@@ -877,9 +890,16 @@
   }, { capture: true });
   byId("run-filter").addEventListener("input", () => renderRuns());
   byId("run-list").addEventListener("keydown", moveInRuns);
+  byId("run-list").addEventListener("pointerdown", askEarly);
   byId("skip").addEventListener("click", () => byId("main").focus());
   FL.controls.popover(byId("host"), byId("host-panel"), { beforeOpen: openHostPanel });
-  document.querySelectorAll("dialog").forEach((dialog) => dialog.addEventListener("click", (ev) => { if (ev.target === dialog) dialog.close(); }));
+  for (const dialog of document.querySelectorAll("dialog")) {
+    let openedAt = 0;
+    dialog.addEventListener("beforetoggle", (ev) => { openedAt = ev.timeStamp; });
+    // The second half of a double click on the button that opened it must not close it, or hit a button in it.
+    dialog.addEventListener("click", (ev) => { if (ev.detail > 1 && ev.timeStamp - openedAt < 500) { ev.preventDefault(); ev.stopPropagation(); } }, { capture: true });
+    dialog.addEventListener("click", (ev) => { if (ev.target === dialog) dialog.close(); });
+  }
 
   document.addEventListener("keydown", (ev) => {
     const isCommand = (isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey) && !ev.altKey && !ev.shiftKey;

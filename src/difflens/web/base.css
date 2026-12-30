@@ -165,10 +165,10 @@ kbd { flex: none; min-width: 18px; padding: 0 5px; font-family: var(--sans); lin
 .side.is-a, .side.is-b { color: var(--on-side); }
 .tok-chip { display: inline-block; max-width: 160px; padding: 0 5px; overflow: hidden; text-overflow: ellipsis; white-space: pre; vertical-align: bottom; line-height: 20px; color: var(--ink); background: var(--bg-active); border-radius: var(--r-small); }
 .tag { font-size: var(--fs-small); color: var(--ink-3); white-space: nowrap; }
-.badge, .chip { display: inline-block; padding: 0 6px; font-size: var(--fs-small); line-height: 18px; font-weight: 500; white-space: nowrap; border-radius: 9px; color: var(--ink-2); background: var(--bg-active); }
-:is(.badge, .chip).is-bad { color: var(--bad); background: var(--bad-soft); }
-:is(.badge, .chip).is-good { color: var(--good); background: var(--good-soft); }
-:is(.badge, .chip).is-warn { color: var(--warn); background: var(--warn-soft); }
+.badge, .chip { display: inline-block; padding: 0 6px; font-size: var(--fs-small); line-height: 18px; font-weight: 500; white-space: nowrap; border-radius: 9px; color: var(--ink-2); --fill: var(--bg-active); background: linear-gradient(var(--fill), var(--fill)) var(--bg-panel); } /* opaque, so it reads the same on a selected row */
+:is(.badge, .chip).is-bad { color: var(--bad); --fill: var(--bad-soft); }
+:is(.badge, .chip).is-good { color: var(--good); --fill: var(--good-soft); }
+:is(.badge, .chip).is-warn { color: var(--warn); --fill: var(--warn-soft); }
 .notice { display: flex; align-items: flex-start; gap: var(--s2); padding: var(--s2) var(--s3); color: var(--ink); background: var(--warn-soft); border-radius: var(--r-control); }
 .notice .icon { margin-top: 2px; color: var(--warn); }
 .notice.is-bad { color: var(--ink); background: var(--bad-soft); }
@@ -196,6 +196,18 @@ ins { background: var(--side-b-soft); }
 .xray-pill { display: inline-flex; align-items: center; gap: var(--s1); height: 18px; padding: 0 7px; font-size: var(--fs-small); font-weight: 600; color: var(--on-primary); background: var(--primary); border-radius: 9px; }
 .xray-pill .icon { width: 12px; height: 12px; }
 
+.is-swapping :is(*, ::before, ::after) { transition: none !important; }
+/* The fill of a selected or marked row takes contrast from the quiet text on it, so that text is one step stronger there. */
+:is(.run-item, .prompt-row, .moment)[aria-current]:not([aria-current="false"]), .palette-item[aria-selected="true"], :is(.menu li, .picker-row, .picker-action).is-at { --ink-3: var(--ink-2); }
+
+/* The system drops our fills. Show what is selected, and keep the colors that are a message. */
+@media (forced-colors: active) {
+  :is(.run-item, .prompt-row, .moment)[aria-current]:not([aria-current="false"]), .palette-item[aria-selected="true"], :is(.menu li, .picker-row, .picker-action).is-at { outline: 2px solid Highlight; outline-offset: -2px; }
+  :is(.segmented button, .switch input):is([aria-checked="true"], :checked) { forced-color-adjust: none; color: HighlightText; background: Highlight; }
+  .switch input::after { background: ButtonText; }
+  .switch input:checked::after { background: HighlightText; }
+  .run-dot, .host-dot { forced-color-adjust: none; }
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
   .meter.is-waiting > i { animation: none; width: 100% !important; opacity: 0.4; }

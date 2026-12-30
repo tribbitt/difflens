@@ -34,8 +34,6 @@ html, body, .app { height: 100%; overflow: hidden; }
 .app[data-drawer="open"] .new-tool { visibility: hidden; }
 .app[data-drawer="closing"] .sidebar { pointer-events: none; }
 
-.app:has(> .is-sliding) .sidebar { visibility: visible; } /* the page moves over it */
-
 /* A page fades in when it takes the place of the other one, but not when the app starts. */
 .workspace-main > * { transition: opacity var(--enter); }
 @starting-style { .app[data-started] .workspace-main > * { opacity: 0.3; } } /* not 0, so there is no empty frame */
@@ -70,11 +68,11 @@ html, body, .app { height: 100%; overflow: hidden; }
 .run-item { display: grid; grid-template-columns: 6px minmax(0, 1fr) auto; align-items: baseline; gap: 2px 10px; padding: 6px var(--s2); color: inherit; text-decoration: none; border-radius: var(--r-control); transition: background-color var(--fast); }
 .run-row { position: relative; }
 .run-row + .run-row { margin-top: 1px; }
-/* Takes the place of the time. */
-.run-delete { position: absolute; top: 3px; right: var(--s1); width: 24px; height: 24px; border-radius: var(--r-inner); }
+/* At the end of the second line, which gets shorter for it. A click on the name or the time always opens the run. */
+.run-delete { position: absolute; bottom: 2px; right: var(--s1); width: 24px; height: 22px; border-radius: var(--r-inner); }
 .run-delete .icon { width: 14px; height: 14px; }
-.run-row:not(:hover, :has(:focus-visible)) .run-delete { opacity: 0; }
-.run-row:has(.run-delete):is(:hover, :has(:focus-visible)) .run-when { visibility: hidden; }
+.run-row:not(:hover, :has(:focus-visible)) .run-delete { opacity: 0; pointer-events: none; }
+.run-row:has(.run-delete):is(:hover, :has(:focus-visible)) .run-line { margin-right: 22px; }
 .run-item:hover { background: var(--bg-hover); }
 .run-item[aria-current="page"] { background: var(--bg-active); }
 .run-item:focus-visible { outline-offset: -2px; }
@@ -116,10 +114,6 @@ html, body, .app { height: 100%; overflow: hidden; }
 .topbar-title { flex: none; font-weight: 600; letter-spacing: -0.008em; }
 .topbar .spacer { min-width: 0; height: 100%; }
 .pair { display: flex; align-items: center; gap: var(--s2); flex: 0 1 auto; min-width: 0; }
-.pair.is-button { height: var(--h-control); margin-left: calc(-1 * var(--s2)); padding: 0 10px 0 var(--s2); border-radius: var(--r-control); transition: background-color var(--fast); }
-.pair.is-button:hover { background: var(--bg-hover); }
-.pair.is-button:active { background: var(--bg-active); }
-.pair.is-button .icon { flex: none; width: 13px; height: 13px; color: var(--ink-3); }
 .pair-model { display: flex; align-items: center; gap: 6px; min-width: 0; font-weight: 500; }
 .pair-arrow { flex: none; color: var(--ink-3); }
 .topbar-meta { flex: none; font-size: var(--fs-small); color: var(--ink-3); white-space: nowrap; }
@@ -128,19 +122,19 @@ html, body, .app { height: 100%; overflow: hidden; }
 .search:active { background: var(--bg-active); }
 .search .icon { opacity: 0.8; }
 .search kbd { margin-left: var(--s1); }
-.export { padding: 0 var(--s2); }
+:is(.again, .export) { padding: 0 var(--s2); }
 .topbar > :last-child { margin-right: calc(-1 * var(--s2)); } /* its text ends at the edge of the page */
-.topbar > .search + .export { margin-left: calc(-1 * var(--s2)); }
+.topbar > :is(.again, .export) { margin-left: calc(-1 * var(--s2)); }
 @container topbar (max-width: 760px) { .topbar-meta { display: none; } }
 @container topbar (max-width: 600px) {
-  .topbar-title, .search > :is(span, kbd), .export > span { display: none; }
-  .export { width: var(--h-control); padding: 0; }
+  .topbar-title, .search > :is(span, kbd), :is(.again, .export) > span { display: none; }
+  :is(.again, .export) { width: var(--h-control); padding: 0; }
   .search { justify-content: center; width: var(--h-control); padding: 0; }
 }
 /* The names of two models often differ only at the end. So each one gets a line of its own, and not a half of one. */
 @container topbar (max-width: 500px) {
-  .pair-arrow, .pair.is-button > .icon { display: none; }
-  .pair, .pair.is-button { flex-direction: column; align-items: stretch; justify-content: center; gap: 0; height: 32px; }
+  .pair-arrow { display: none; }
+  .pair { flex-direction: column; align-items: stretch; justify-content: center; gap: 0; height: 32px; }
   .pair-model { height: 15px; font-size: var(--fs-small); line-height: 15px; }
   .pair-model .side { width: 13px; height: 13px; border-radius: 3px; }
 }
@@ -149,10 +143,13 @@ html, body, .app { height: 100%; overflow: hidden; }
 
 /* The position is here, because the browser centers a dialog only while it is in the top layer. */
 dialog { position: fixed; inset: 0; height: fit-content; max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); margin: auto; padding: 0; color: var(--ink); background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: var(--r-panel); box-shadow: var(--shadow-pop); }
-dialog::backdrop { background: var(--scrim); transition: opacity var(--enter); }
-@starting-style { dialog[open]::backdrop { opacity: 0; } }
-/* The backdrop is gone when the dialog closes. This shadow takes its place, and fades with the dialog. */
-dialog.is-leaving { box-shadow: var(--shadow-pop), 0 0 0 200vmax var(--scrim); }
+/*
+ * The dim behind a dialog. The browser takes ::backdrop away in the first frame of the way out, so this part of the page
+ * does its work. It also turns around in the middle when a dialog opens again.
+ */
+dialog::backdrop { background: none; }
+.scrim { position: fixed; z-index: 69; inset: 0; background: var(--scrim); opacity: 0; pointer-events: none; transition: opacity var(--exit); }
+dialog[open] ~ .scrim { opacity: 1; transition: opacity var(--enter); }
 .dialog-head { display: flex; align-items: center; gap: var(--s2); padding: var(--s3) var(--s3) var(--s3) var(--s4); font-size: var(--fs-title); border-bottom: 1px solid var(--line); }
 .dialog-foot { display: flex; align-items: center; gap: var(--s2); padding: var(--s3) var(--s4); border-top: 1px solid var(--line); }
 .palette { width: 620px; margin-top: 14vh; overflow: hidden; }

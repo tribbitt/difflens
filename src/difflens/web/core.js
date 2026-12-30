@@ -81,6 +81,7 @@ const FL = (() => {
     layers: "M8 2l6 3-6 3-6-3zM2 8l6 3 6-3M2 11l6 3 6-3",
     theme: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 2v12M8 5h4.5M8 8h6M8 11h4.5",
     save: "M8 2.5v7.5M5 7.2l3 3 3-3M3 13h10",
+    again: "M13.2 8.2A5.2 5.2 0 1 1 11.6 4.3L13.2 5.8M13.3 2.6v3.3H10",
     trash: "M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.6 8.5h6.8l.6-8.5M6.7 7v3.5M9.3 7v3.5",
     copy: "M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3",
     pin: "M6 2.5h4M7 2.5v4L4.5 9.5h7L9 6.5v-4M8 9.5v4",
@@ -356,6 +357,16 @@ const FL = (() => {
     }
   }, { capture: true });
 
+  /** Change the colors of the whole page in one frame. Without this, the parts that fade on hover keep their old colors longer. */
+  function swapColors(change) {
+    const root = document.documentElement;
+    root.classList.add("is-swapping");
+    change();
+    void root.offsetWidth; // draws the new colors with no transition
+    root.classList.remove("is-swapping");
+  }
+  globalThis.matchMedia?.("(prefers-color-scheme: dark)").addEventListener("change", () => swapColors(() => {}));
+
   // ---------------------------------------------------------------- saved settings
 
   /**
@@ -410,7 +421,8 @@ const FL = (() => {
         if (!KNOWN[key]?.includes(value)) throw new RangeError(`Unknown setting: ${key} = ${value}`);
         if (values[key] === value) return;
         values[key] = value;
-        data[key] = value;
+        if (key === "theme") swapColors(() => { data[key] = value; });
+        else data[key] = value;
         store(key, value);
         if (key === "theme") FL.desktop?.setTheme?.(value);
         listeners.forEach((fn) => fn(key, value));

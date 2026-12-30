@@ -1246,7 +1246,7 @@ FL.RunView = class RunView {
     if (this.isLiveHost && this.isRunning) add("Cancel the run", () => this.cancelRun());
     if (this.tokens.length) add(this.isXrayOpen ? "Close X-ray" : "Open X-ray", () => this.toggleXray(), "", "i");
     if (this.isLiveHost && !this.isRunning && this.host.onRerunRegressions && prompts.some((p) => p.check_delta === "pass->fail")) add("Re-run regressions", () => this.host.onRerunRegressions(runId));
-    if (this.isLiveHost && !this.isRunning && this.host.onEditRun && this.run.mode === "gpu_diff") add("Change models or run again", () => this.host.onEditRun(runId));
+    if (this.isLiveHost && !this.isRunning && this.host.onEditRun && this.run.mode === "gpu_diff") add("Run again", () => this.host.onEditRun(runId));
     // `search` has the whole prompt, because the shown text is cut.
     for (const p of prompts) {
       const messages = (p.original_prompt?.messages || []).map((m) => m.content);
