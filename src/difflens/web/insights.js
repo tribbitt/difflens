@@ -101,8 +101,8 @@ FL.insights = (() => {
    * most `limitA` or `limitB`. `restA` and `restB` are the odds of all other tokens.
    * `internals` can be null: every token has an odds card, also before its layers are loaded.
    */
-  function choices(tok, internals, run, { limit = 6 } = {}) {
-    const headline = tokenLine(tok, run);
+  function choices(tok, internals, run, { limit = 6, side } = {}) {
+    const headline = side ? tokenLine(tok, run, { side }) : tokenLine(tok, run);
     if (tokenKl(tok) === null) return { headline, isValid: false, rows: [], limitA: null, limitB: null, restA: null, restB: null };
     const rows = new Map();
     const row = (id, text) => rows.get(id) || rows.set(id, { id, text, probA: null, probB: null, source: null }).get(id);

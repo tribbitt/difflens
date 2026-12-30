@@ -42,10 +42,12 @@ MIN_WIDTH, MIN_HEIGHT = 1020, 680
 FALLBACK_BACKGROUND = "#0e0f11"
 WINDOW_STATE_PATH = Path("~/.config/difflens/window.json")
 
-_CONTROLS = "a, button, input, select, textarea, label, summary, [contenteditable], [role=button]"
-# The page area that moves the window. It leaves out controls, so a drag in a text field selects text.
+# The page area that moves the window. Keep this a plain class selector so pywebview's
+# global mousedown handler does a fast class lookup instead of running a complex `:not(:is(...))`
+# query across the DOM on every click. `DRAG_REGION_DIRECT_TARGET_ONLY = True` ensures child
+# controls inside a drag bar never start a window drag.
 # pywebview puts this in a JavaScript string with single quotes, so it must not contain one.
-DRAG_SELECTOR = f".pywebview-drag-region, .pywebview-drag-region :not(:is({_CONTROLS}), :is({_CONTROLS}) *)"
+DRAG_SELECTOR = ".pywebview-drag-region"
 
 
 class DesktopUnavailableError(RuntimeError):
@@ -563,6 +565,54 @@ def _extend_macos_menu(edit_title: str) -> None:
     app.setWindowsMenu_(window_menu)
 
 
+def _activate_macos_window(window: Any) -> None:
+    """Bring the app and window into active key focus on macOS (including macOS 14+ when launched from CLI)."""
+    from AppKit import (
+        NSApplication,
+        NSApplicationActivateAllWindows,
+        NSApplicationActivateIgnoringOtherApps,
+        NSApplicationActivationPolicyRegular,
+        NSRunningApplication,
+    )
+
+    app = NSApplication.sharedApplication()
+    try:
+        app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
+    except Exception:
+        pass
+    try:
+        NSRunningApplication.currentApplication().activateWithOptions_(
+            NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps
+        )
+    except Exception:
+        pass
+    if hasattr(app, "activate"):
+        try:
+            app.activate()
+        except Exception:
+            pass
+    try:
+        app.activateIgnoringOtherApps_(True)
+    except Exception:
+        pass
+    nswin = getattr(window, "native", None)
+    if nswin is not None:
+        nswin.makeKeyAndOrderFront_(None)
+        content = nswin.contentView()
+        if content is not None:
+            nswin.makeFirstResponder_(content)
+
+
+def _observe_macos_launch(window: Any) -> Any:
+    """Re-activate the window once Cocoa finishes launching. Keep the returned observer alive."""
+    from AppKit import NSApplicationDidFinishLaunchingNotification
+    from Foundation import NSNotificationCenter
+
+    return NSNotificationCenter.defaultCenter().addObserverForName_object_queue_usingBlock_(
+        NSApplicationDidFinishLaunchingNotification, None, None, lambda _: _activate_macos_window(window)
+    )
+
+
 def _observe_macos_quit(shutdown: Callable[[], bool]) -> Any:
     """Shut down on Command+Q, Quit in the Dock, logout, and Ctrl+C.
 
@@ -712,11 +762,15 @@ def run_desktop(run_id: str | None = None, *, port: int = 0, store: Any | None =
                     save_window_bounds(current)
 
             quit_observer = _observe_macos_quit(shutdown)  # noqa: F841 - keeps the observer alive
+            launch_observer = _observe_macos_launch(window)  # noqa: F841 - keeps the observer alive
             window.events.before_show += lambda: _set_macos_dark_appearance(saved_theme)
             window.events.before_show += lambda: _configure_macos_inset_titlebar(window)
+            window.events.shown += lambda: AppHelper.callAfter(_activate_macos_window, window)
             window.events.shown += lambda: AppHelper.callAfter(
                 _extend_macos_menu, window.localization["cocoa.menu.edit"]
             )
+            if hasattr(window.events, "loaded"):
+                window.events.loaded += lambda: AppHelper.callAfter(_activate_macos_window, window)
         else:
             frame = asdict(bounds)
             window.events.resized += lambda width, height: frame.update(width=int(width), height=int(height))

@@ -13,12 +13,14 @@ b { font-weight: 600; }
 ul { padding: 0; list-style: none; }
 code, kbd, pre, .mono { font-family: var(--mono); font-size: var(--fs-small); }
 button, input { font: inherit; color: inherit; }
-button { padding: 0; background: none; border: 0; text-align: left; cursor: default; }
+button { padding: 0; background: none; border: 0; text-align: left; cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+a[href] { cursor: pointer; }
 table { width: 100%; border-collapse: collapse; }
 th { font-size: var(--fs-small); font-weight: 500; text-align: left; color: var(--ink-3); }
 td { vertical-align: top; }
 .n { text-align: right; }
-summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: default; }
+summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; }
 summary::-webkit-details-marker { display: none; }
 [hidden] { display: none !important; }
 :focus { outline: none; }
@@ -51,13 +53,14 @@ details[open] > summary .twist, [aria-expanded="true"] > .twist { transform: rot
 /* Only the controls fade. Rows of data and tokens change at once, because there can be hundreds of them. */
 .btn, .input, .select-button, .segmented button, .pick, .help, .link { transition: background-color var(--fast), border-color var(--fast), color var(--fast), box-shadow var(--fast), opacity var(--fast); }
 /* The overlay goes on top of the surface, so the button stays opaque. */
-.btn:hover:where(:not(:disabled)), .btn[aria-expanded="true"] { background-image: linear-gradient(var(--bg-hover), var(--bg-hover)); }
-.btn:active:where(:not(:disabled)) { background-image: linear-gradient(var(--bg-active), var(--bg-active)); }
+.btn:hover:where(:not(:disabled)), .btn[aria-expanded="true"] { background-image: linear-gradient(var(--bg-hover), var(--bg-hover)); border-color: var(--ink-3); }
+.btn:active:where(:not(:disabled)) { background-image: linear-gradient(var(--bg-active), var(--bg-active)); transform: translateY(0.5px); }
 .btn-primary { background: var(--primary); border-color: transparent; color: var(--on-primary); font-weight: 600; }
-.btn-primary:is(:hover, :active):where(:not(:disabled)) { background: var(--primary-hover); }
+.btn-primary:is(:hover, :active):where(:not(:disabled)) { background: var(--primary-hover); border-color: transparent; }
 .btn-large { height: 36px; padding: 0 var(--s4); }
 .btn-quiet, .btn-icon { background: none; border-color: transparent; box-shadow: none; color: var(--ink-2); }
-.btn-quiet:hover:where(:not(:disabled)), .btn-icon:hover:where(:not(:disabled)) { background: var(--bg-hover); color: var(--ink); }
+.btn-quiet:hover:where(:not(:disabled)), .btn-icon:hover:where(:not(:disabled)) { background: var(--bg-hover); border-color: transparent; color: var(--ink); }
+.btn-quiet:active:where(:not(:disabled)), .btn-icon:active:where(:not(:disabled)) { background: var(--bg-active); border-color: transparent; color: var(--ink); }
 .btn-icon { width: var(--h-control); padding: 0; }
 .btn-icon:is([aria-pressed="true"], [aria-expanded="true"]) { background: var(--bg-active); color: var(--ink); }
 .btn:disabled { opacity: 0.45; }
@@ -86,9 +89,9 @@ kbd { min-width: 18px; padding: 0 var(--s1); line-height: 16px; text-align: cent
 .guide { display: none; color: var(--ink-2); }
 :root[data-guide="on"] .guide { display: block; }
 
-.switch { display: flex; align-items: flex-start; gap: var(--s2); }
+.switch { display: flex; align-items: flex-start; gap: var(--s2); cursor: pointer; }
 .switch input {
-  appearance: none; -webkit-appearance: none; position: relative; flex: none; width: 30px; height: 18px; margin: 1px 0 0;
+  appearance: none; -webkit-appearance: none; position: relative; flex: none; width: 30px; height: 18px; margin: 1px 0 0; cursor: pointer;
   background: var(--bg-active); border: 1px solid var(--line-strong); border-radius: 9px; transition: background var(--fast);
 }
 .switch input::after { content: ""; position: absolute; top: 1px; left: 1px; width: 14px; height: 14px; border-radius: 50%; background: var(--ink-2); transition: transform var(--fast); }
@@ -124,7 +127,7 @@ kbd { min-width: 18px; padding: 0 var(--s1); line-height: 16px; text-align: cent
 @starting-style { :is(.menu, .popover):popover-open { opacity: 0; } }
 .menu:focus-visible { outline: none; } /* the marked row shows the focus */
 .menu { max-width: calc(100vw - 16px); max-height: min(320px, calc(100vh - 16px)); padding: var(--s1); overflow: auto; font-weight: 400; }
-.menu li { display: flex; align-items: center; gap: var(--s2); min-height: 28px; padding: var(--s1) var(--s3) var(--s1) var(--s2); border-radius: var(--r-control); white-space: nowrap; }
+.menu li { display: flex; align-items: center; gap: var(--s2); min-height: 28px; padding: var(--s1) var(--s3) var(--s1) var(--s2); border-radius: var(--r-control); white-space: nowrap; cursor: pointer; }
 .menu li.is-at { background: var(--bg-active); }
 .menu .icon { visibility: hidden; }
 .menu li:is([aria-selected="true"], [aria-checked="true"]) .icon { visibility: visible; }

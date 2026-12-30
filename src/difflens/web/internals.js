@@ -72,7 +72,7 @@ FL.XrayPanel = class XrayPanel {
     const isSameToken = this.shownRef === ref;
     const scroll = isSameToken ? this.el.querySelector(".xray-body")?.scrollTop || 0 : 0;
     this.shownRef = ref;
-    const odds = FL.insights.choices(t, data, view.run, { limit: 5 });
+    const odds = FL.insights.choices(t, data, view.run, { limit: 5, side: view.side });
 
     FL.fill(this.el,
       h("div", { class: "xray-head" },
@@ -257,9 +257,20 @@ FL.XrayPanel = class XrayPanel {
       d && ["Evidence", `evidence_type: ${d.evidence_type}`],
       run.verdict && ["Engine verdict", FL.arrows(run.verdict)],
     ].filter(Boolean);
-    return this.fold("technical", "xray-section fold-section", h("h3", null, "Details"),
+    const tableSlot = d && h("div");
+    let tableBuilt = false;
+    const ensureTable = () => {
+      if (!tableSlot || tableBuilt) return;
+      tableBuilt = true;
+      const tbl = this.rawTable(d);
+      if (tbl) tableSlot.append(tbl);
+    };
+    if (this.openParts.has("technical")) ensureTable();
+    const details = this.fold("technical", "xray-section fold-section", h("h3", null, "Details"),
       h("dl", { class: "facts" }, rows.map(([name, value]) => [h("dt", null, name), h("dd", null, value)])),
-      d && this.rawTable(d));
+      tableSlot);
+    details.addEventListener("toggle", () => { if (details.open) ensureTable(); });
+    return details;
   }
 
   /** The numbers behind the three charts, one row per layer. */

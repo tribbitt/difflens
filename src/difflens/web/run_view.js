@@ -106,7 +106,7 @@ FL.RunView = class RunView {
   get tokens() { return this.prompt?.lockstep_tokens || []; }
   /** The model that wrote the compared text. */
   get side() { return this.prompt?.lockstep_source === "a" ? "a" : "b"; }
-  get token() { return this.tokens.find((t) => t.pos === this.state.pos) || null; }
+  get token() { return this.tokenByPos?.get(this.state.pos) ?? this.tokens.find((t) => t.pos === this.state.pos) ?? null; }
   refOf(token) { return `${this.prompt.prompt_id}.${this.side}.t${token.pos}`; }
   internalsOf(ref) { return this.prompt?.internals?.[ref] || null; }
   levelOf(t) { return FL.insights.level(t.kl, { token: t, noiseFloor: this.run.noise_floor_kl }); }
@@ -372,6 +372,7 @@ FL.RunView = class RunView {
     const box = this.els.detail;
     this.detailKey = this.currentDetailKey();
     this.tokenEls = new Map();
+    this.tokenByPos = new Map((p?.lockstep_tokens || []).map((t) => [t.pos, t]));
     this.trace = this.stream = this.momentsBox = this.stepLabel = null;
     if (!p) {
       FL.fill(box, h("p", { class: "empty" }, this.isRunning ? "The first result opens here." : this.run.prompts.length ? "Choose a prompt." : "Nothing to compare."));
@@ -669,19 +670,25 @@ FL.RunView = class RunView {
   }
 
   wireStream(stream) {
+    let hoveredPos = null;
     const tokenAt = (ev) => {
       const el = ev.target.closest?.(".tok");
-      return el ? [this.tokens.find((t) => t.pos === Number(el.dataset.pos)), el] : [];
+      if (!el) return [];
+      const pos = Number(el.dataset.pos);
+      return [this.tokenByPos.get(pos), el, pos];
     };
     stream.addEventListener("pointerover", (ev) => {
-      const [t, el] = tokenAt(ev);
-      if (t) FL.showTip(this.tokenCard(t), el.getClientRects()[0] || el.getBoundingClientRect());
-      else FL.hideTip();
+      const [t, el, pos] = tokenAt(ev);
+      if (!t) { hoveredPos = null; FL.hideTip(); return; }
+      if (pos === hoveredPos) return;
+      hoveredPos = pos;
+      FL.showTip(this.tokenCard(t), el.getClientRects()[0] || el.getBoundingClientRect());
     });
-    stream.addEventListener("pointerleave", FL.hideTip);
+    stream.addEventListener("pointerleave", () => { hoveredPos = null; FL.hideTip(); });
     stream.addEventListener("click", (ev) => {
       const [t] = tokenAt(ev);
       if (!t || String(getSelection())) return; // the user selected text to copy it
+      hoveredPos = null;
       FL.hideTip();
       this.openToken(this.refOf(t));
     });
@@ -691,7 +698,7 @@ FL.RunView = class RunView {
   tokenCard(t) {
     const { h, icon, charts, insights } = FL;
     const isSaved = Boolean(this.internalsOf(this.refOf(t)));
-    const view = insights.choices(t, null, this.run, { limit: 4 });
+    const view = insights.choices(t, null, this.run, { limit: 4, side: this.side });
     const level = this.levelOf(t);
     return h("div", { class: "token-card" }, charts.headline(view.headline), charts.choicesTable(view, { isCompact: true }),
       h("div", { class: "token-card-foot" }, h("span", { class: "xray-pill" }, icon("layers"), "X-ray"), isSaved ? "Click for layers" : this.canCompute ? "Click to load layers" : "Click for all odds", h("span", { class: "spacer" }), `${level.shortLabel}${level.kl === null ? "" : `, ${level.klText}`}`));

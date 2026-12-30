@@ -212,11 +212,23 @@ const FL = (() => {
 
   const DIFF_WORD = /<\|[^|>\n]*\|>|<\/?[\w]+>|\n|[^\S\n]+|[\p{L}\p{N}_]+|[^\p{L}\p{N}_\s]/gu;
   const MAX_DIFF_CELLS = 2_000_000;
+  const diffCache = new Map();
+  const MAX_DIFF_CACHE = 40;
 
   /** Word diff. Returns `[op, text]` runs where op is "=", "-" (A only) or "+" (B only). */
   function diffText(a, b) {
-    const left = String(a ?? "").match(DIFF_WORD) || [];
-    const right = String(b ?? "").match(DIFF_WORD) || [];
+    const sa = String(a ?? "");
+    const sb = String(b ?? "");
+    const cacheable = sa.length + sb.length <= 24_000;
+    const key = cacheable ? `${sa.length}:${sa}\0${sb}` : null;
+    if (key !== null && diffCache.has(key)) {
+      const hit = diffCache.get(key);
+      diffCache.delete(key);
+      diffCache.set(key, hit);
+      return hit;
+    }
+    const left = sa.match(DIFF_WORD) || [];
+    const right = sb.match(DIFF_WORD) || [];
     let start = 0;
     while (start < left.length && start < right.length && left[start] === right[start]) start++;
     let endL = left.length;
@@ -255,6 +267,10 @@ const FL = (() => {
       }
     }
     push("=", left.slice(endL).join(""));
+    if (key !== null) {
+      diffCache.set(key, runs);
+      if (diffCache.size > MAX_DIFF_CACHE) diffCache.delete(diffCache.keys().next().value);
+    }
     return runs;
   }
 

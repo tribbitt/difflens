@@ -183,13 +183,36 @@
   // ---------------------------------------------------------------- sidebar: runs
 
   let runs = [];
+  let runsLoaded = false;
   let pollTimer = null;
   let drawnRuns = "";
+  const runCache = new Map();
+  const MAX_RUN_CACHE = 24;
   const runHash = (runId, ...rest) => `#run/${[runId, ...rest].filter(Boolean).map(encodeURIComponent).join("/")}`;
+
+  function cacheRun(run) {
+    if (!run?.run_id) return;
+    if (LIVE.has(run.status)) { runCache.delete(run.run_id); return; }
+    runCache.delete(run.run_id);
+    runCache.set(run.run_id, run);
+    if (runCache.size > MAX_RUN_CACHE) runCache.delete(runCache.keys().next().value);
+  }
+
+  function markSidebarRun(runId) {
+    const target = runId ? runHash(runId) : null;
+    for (const el of byId("run-list").children) {
+      if (el.getAttribute("href") === target) el.setAttribute("aria-current", "page");
+      else el.removeAttribute("aria-current");
+    }
+  }
 
   async function loadRuns() {
     const before = new Map(runs.map((row) => [row.run_id, row.status]));
     ({ runs } = await api("/api/runs?limit=100"));
+    runsLoaded = true;
+    for (const row of runs) {
+      if (LIVE.has(row.status)) runCache.delete(row.run_id);
+    }
     renderRuns();
     launcher.setRuns(runs);
     for (const row of runs) {
@@ -282,8 +305,12 @@
   /** Load a run and show it. Does nothing if the user went to another page in the meantime. */
   async function openRun(runId, promptId, ref) {
     const turn = ++loadTurn;
-    const run = await api(`/api/runs/${encodeURIComponent(runId)}`);
+    // Highlight the clicked sidebar item immediately so navigation feels instant.
+    markSidebarRun(runId);
+    const cached = runCache.get(runId);
+    const run = cached || await api(`/api/runs/${encodeURIComponent(runId)}`);
     if (turn !== loadTurn) return;
+    cacheRun(run);
     closeRun();
     current = run;
     showPage("run"); // before the view, because charts measure their width
@@ -293,6 +320,7 @@
       onRunChange: (updated) => {
         if (updated.run_id !== current?.run_id) return;
         current = updated;
+        cacheRun(updated);
         updateRow(updated);
         renderTopbar();
         loadRuns().catch(notifyError);
@@ -317,6 +345,7 @@
 
   function setRun(run) {
     current = run;
+    cacheRun(run);
     view.update(run);
     updateRow(run);
     renderTopbar();
@@ -442,9 +471,9 @@
     const search = h("button", { type: "button", class: "search", onclick: openPalette }, icon("search"), h("span", null, "Search"), kbd(isMac ? "⌘K" : "Ctrl K"));
     if (page !== "run") {
       setTitle("New comparison");
-      fill(byId("topbar"), h("span", { class: "topbar-title" }, "New comparison"),
+      fill(byId("topbar"), h("span", { class: "topbar-title pywebview-drag-region" }, "New comparison"),
         FL.controls.segmented("Compare", [["checkpoints", "Models"], ["results", "Eval files", "Compare two JSONL output files without loading models"]], launcher.mode, (mode) => launcher.setMode(mode)),
-        h("div", { class: "spacer" }), search);
+        h("div", { class: "spacer pywebview-drag-region" }), search);
       return;
     }
     const { a, b } = FL.explain.names(current);
@@ -455,8 +484,8 @@
     const canEdit = current.mode === "gpu_diff" && !LIVE.has(current.status);
     fill(byId("topbar"),
       canEdit ? h("button", { type: "button", class: "pair is-button", title: `Change models or run again\nA: ${current.model_a.raw}\nB: ${current.model_b.raw}`, onclick: () => editRun(current.run_id) }, pair, icon("note")) : h("div", { class: "pair" }, pair),
-      h("span", { class: "topbar-meta", title: runtime(current).join(" · ") }, runtime(current).slice(0, 2).join(" · ")),
-      h("div", { class: "spacer" }), search,
+      h("span", { class: "topbar-meta pywebview-drag-region", title: runtime(current).join(" · ") }, runtime(current).slice(0, 2).join(" · ")),
+      h("div", { class: "spacer pywebview-drag-region" }), search,
       h("button", { type: "button", class: "btn", disabled: !current.prompts?.length, title: "Save as one HTML file", onclick: () => exportRun(current.run_id) }, "Export"));
   }
 
@@ -467,10 +496,10 @@
       if (name === "run" && args[0]) {
         if (args[0] === current?.run_id) { showSelection(args[1], args[2]); return; }
         await openRun(...args);
-        loadRuns().catch(notifyError);
+        if (!runsLoaded || !runs.some((r) => r.run_id === args[0])) loadRuns().catch(notifyError);
       } else if (name === "new") {
         showPage("new");
-        await loadRuns();
+        if (!runsLoaded) await loadRuns();
       } else {
         // The first start, and old links to the run list, open the newest run. The list is in the sidebar.
         const turn = ++loadTurn;

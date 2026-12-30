@@ -514,7 +514,7 @@ def fake_webview(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNames
 
     def create_window(title: str, url: str, **options: Any) -> FakeWindow:
         window = FakeWindow()
-        names = ("before_show", "shown", "resized", "moved", "closing")
+        names = ("before_show", "shown", "loaded", "resized", "moved", "closing")
         window.events = SimpleNamespace(**{name: FakeEvent() for name in names})  # type: ignore[attr-defined]
         fake.title, fake.url, fake.options, fake.window = title, url, options, window
         return window
@@ -526,6 +526,8 @@ def fake_webview(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNames
     monkeypatch.setattr(desktop, "WINDOW_STATE_PATH", tmp_path / "window.json")
     monkeypatch.setattr(desktop, "_set_macos_app_name", lambda: None)
     monkeypatch.setattr(desktop, "_observe_macos_quit", lambda shutdown: None)
+    monkeypatch.setattr(desktop, "_observe_macos_launch", lambda window: None)
+    monkeypatch.setattr(desktop, "_activate_macos_window", lambda window: None)
     monkeypatch.setattr(desktop, "_macos_window_bounds", lambda window: WindowBounds(1380, 880, 30, 40))
     return fake
 
@@ -608,6 +610,30 @@ def test_only_the_macos_page_moves_the_window(
     assert fake_webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] is True
     assert "'" not in desktop.DRAG_SELECTOR
     assert not {"frameless", "transparent"} & set(fake_webview.options)
+
+
+def test_activate_macos_window_brings_window_to_front_and_focuses_content(monkeypatch: pytest.MonkeyPatch) -> None:
+    appkit = pytest.importorskip("AppKit")
+    fake_app = MagicMock()
+    fake_running = MagicMock()
+    fake_nsapp = MagicMock()
+    fake_nsapp.sharedApplication.return_value = fake_app
+    fake_nsrunning = MagicMock()
+    fake_nsrunning.currentApplication.return_value = fake_running
+    monkeypatch.setattr(appkit, "NSApplication", fake_nsapp)
+    monkeypatch.setattr(appkit, "NSRunningApplication", fake_nsrunning)
+    content = MagicMock()
+    native = MagicMock()
+    native.contentView.return_value = content
+
+    desktop._activate_macos_window(SimpleNamespace(native=native))
+
+    fake_app.setActivationPolicy_.assert_called_once_with(appkit.NSApplicationActivationPolicyRegular)
+    fake_running.activateWithOptions_.assert_called_once_with(
+        appkit.NSApplicationActivateAllWindows | appkit.NSApplicationActivateIgnoringOtherApps
+    )
+    native.makeKeyAndOrderFront_.assert_called_once_with(None)
+    native.makeFirstResponder_.assert_called_once_with(content)
 
 
 def test_pywebview_has_the_drag_settings() -> None:

@@ -15,12 +15,15 @@ FL.charts = (() => {
   function responsive(render, cls, height = 20) {
     const host = h("div", { class: `chart ${cls || ""}`, style: { "min-height": `${height}px` } });
     let width = 0;
-    new ResizeObserver(([entry]) => {
-      const next = Math.floor(entry.contentRect.width);
-      if (next <= 0 || next === width) return;
-      width = next;
+    const draw = (next) => {
+      const w = Math.floor(next);
+      if (w <= 0 || w === width) return;
+      width = w;
       host.replaceChildren(render(width));
-    }).observe(host);
+    };
+    new ResizeObserver(([entry]) => draw(entry.contentRect.width)).observe(host);
+    // Draw on the next frame if ResizeObserver hasn't fired yet, avoiding blank pop-in.
+    requestAnimationFrame(() => { if (!width && host.isConnected) draw(host.clientWidth); });
     host.redraw = () => { if (width) host.replaceChildren(render(width)); };
     return host;
   }
@@ -84,6 +87,8 @@ FL.charts = (() => {
     const hasBand = groups.length > 1;
     const plotH = 40;
     let selected = selectedPos;
+    let currentBins = [];
+    let currentBars = [];
     const value = (t) => I.tokenKl(t) ?? -1;
 
     const host = responsive((width) => {
@@ -104,6 +109,8 @@ FL.charts = (() => {
         ];
         return s("path", { class: `trace-bar ${cls.filter(Boolean).join(" ")}`, d: barPath(i * step, w, plotH, plotH - barH) });
       });
+      currentBins = bins;
+      currentBars = bars;
 
       const x = (index) => Math.floor(index / perBin) * step;
       let from = 0;
@@ -131,7 +138,12 @@ FL.charts = (() => {
       svg.addEventListener("click", (ev) => onPick?.(at(ev).token));
       return svg;
     }, "is-clickable", plotH + (hasBand ? 30 : 7));
-    host.select = (pos) => { selected = pos; host.redraw(); };
+    host.select = (pos) => {
+      selected = pos;
+      for (let i = 0; i < currentBars.length; i++) {
+        currentBars[i].classList.toggle("is-selected", currentBins[i].group.some((t) => t.pos === selected));
+      }
+    };
     return host;
   }
 

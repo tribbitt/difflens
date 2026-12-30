@@ -16,9 +16,9 @@
 /* ---- story */
 
 /* One row, so the prompts and the answers get the height. More opens under it, and scrolls inside when it is long. */
-.story { container: story / inline-size; min-width: 0; background: var(--bg-window); border-bottom: 1px solid var(--line); }
-.story-strip { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto auto; align-items: center; gap: var(--s1) var(--s3); min-height: 48px; padding: var(--s1) var(--s4); }
-.story-mark { display: grid; place-items: center; width: 24px; height: 24px; color: var(--ink-2); background: var(--bg-active); border-radius: var(--r-control); }
+.story { container: story / inline-size; min-width: 0; background: var(--bg-panel); border-bottom: 1px solid var(--line); }
+.story-strip { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto auto; align-items: center; gap: var(--s1) var(--s3); min-height: 48px; padding: 8px var(--s5); }
+.story-mark { display: grid; place-items: center; width: 26px; height: 26px; color: var(--ink-2); background: var(--bg-active); border-radius: var(--r-control); }
 .story-mark.is-bad { color: var(--bad); background: var(--bad-soft); }
 .story-mark:is(.is-warn, .is-change) { color: var(--warn); background: var(--warn-soft); }
 .story-mark.is-good { color: var(--good); background: var(--good-soft); }
@@ -78,16 +78,16 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .has-xray .run-body { grid-template-columns: var(--w-prompts) minmax(0, 1fr) var(--w-xray); }
 .run-body > * { min-width: 0; min-height: 0; }
 
-/* In light mode the gray fades from the sidebar to the white page. In dark mode the list and the page are one surface. */
-.prompts { display: flex; flex-direction: column; background: light-dark(var(--bg-well), var(--bg-window)); border-right: 1px solid var(--line); }
+/* In light mode the gray fades from the sidebar to the white page. In dark mode the list stays subtly recessed. */
+.prompts { display: flex; flex-direction: column; background: var(--bg-well); border-right: 1px solid var(--line); }
 .prompts > .guide-note { padding: 0 var(--s4) var(--s2); }
-.prompts-head { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: var(--s1); flex: none; padding: var(--s2) var(--s2) var(--s1); }
-.prompt-list { position: relative; flex: 1; min-height: 0; padding: var(--s1) var(--s2) var(--s2); overflow: auto; }
+.prompts-head { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 6px; flex: none; padding: var(--s2) var(--s2) var(--s1); }
+.prompt-list { position: relative; flex: 1; min-height: 0; padding: var(--s1) var(--s2) var(--s3); overflow: auto; }
 .prompt-list:first-child { padding-top: var(--s2); }
-.prompt-row { display: grid; gap: var(--s1); width: 100%; padding: 7px var(--s2); border-radius: var(--r-control); }
+.prompt-row { display: grid; gap: 6px; width: 100%; padding: 8px 10px; border-radius: var(--r-control); transition: background-color var(--fast), box-shadow var(--fast); }
 .prompt-row + .prompt-row { margin-top: 2px; }
 .prompt-row:hover { background: var(--bg-hover); }
-.prompt-row[aria-current="true"] { background: var(--bg-active); }
+.prompt-row[aria-current="true"] { background: var(--bg-active); box-shadow: inset 2px 0 0 var(--ink); }
 .prompt-row:focus-visible { outline-offset: -2px; }
 .prompt-title { display: -webkit-box; overflow: hidden; line-height: 18px; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .prompt-row[aria-current="true"] .prompt-title { font-weight: 500; }
@@ -102,7 +102,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 
 /* ---- one prompt */
 
-.detail { container: detail / inline-size; position: relative; display: flex; flex-direction: column; gap: var(--s3); padding: var(--s3) var(--s4) var(--s5); overflow: auto; background: var(--bg-window); }
+.detail { container: detail / inline-size; position: relative; display: flex; flex-direction: column; gap: 18px; padding: 18px var(--s5) 36px; overflow: auto; background: var(--bg-window); }
 .detail > * { flex: none; }
 .detail > .empty { flex: 1; }
 .detail-head { display: flex; align-items: flex-start; gap: var(--s2); min-height: 28px; }
@@ -135,13 +135,13 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 
 /* Two sheets of the same height. A long answer scrolls inside its sheet, so the two stay side by side. */
 .answers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s3); }
-.answer { container: answer / inline-size; display: flex; flex-direction: column; min-width: 0; max-height: max(240px, 32vh); overflow: hidden; background: var(--bg-well); border: 1px solid var(--line); border-radius: var(--r-panel); }
+.answer { container: answer / inline-size; display: flex; flex-direction: column; min-width: 0; max-height: max(250px, 34vh); overflow: hidden; background: var(--bg-panel); border: 1px solid var(--line); border-radius: var(--r-panel); }
 .answer-head b { font-size: var(--fs-small); }
-.answer-head { display: flex; align-items: center; gap: var(--s2); flex: none; min-height: 32px; padding: 0 var(--s3); border-bottom: 1px solid var(--line); }
+.answer-head { display: flex; align-items: center; gap: var(--s2); flex: none; min-height: 34px; padding: 0 var(--s3); background: var(--bg-well); border-bottom: 1px solid var(--line); }
 .answer-end { flex: none; margin-left: auto; font-size: var(--fs-small); color: var(--ink-3); white-space: nowrap; }
 .answer-end.is-bad { color: var(--bad); }
 @container answer (max-width: 300px) { .answer-end:not(.is-bad) span { display: none; } }
-.answer-body { flex: 1; min-height: 56px; padding: 10px var(--s3); overflow: auto; font: var(--fs-small)/20px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.answer-body { flex: 1; min-height: 60px; padding: 12px 14px; overflow: auto; font: 12.5px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 /* A light tint, so the text stays easy to read when many words are marked. */
 :is(.answer-body, .prompt-text) :is(del, ins) { padding: 1px 0; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
 :is(.answer-body, .prompt-text) del { background: color-mix(in srgb, var(--side-a-soft) 60%, transparent); }
@@ -193,7 +193,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .trace { display: grid; gap: var(--s1); margin-top: var(--s1); }
 .trace-title { font-size: var(--fs-small); line-height: 16px; color: var(--ink-3); }
 /* 35px is the least that keeps the small text off the fill and the ring of the line above it. */
-.stream { padding: 18px var(--s3) var(--s2); font: var(--fs-body)/35px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-well); border: 1px solid var(--line); border-radius: var(--r-panel); }
+.stream { padding: 18px 16px 14px; font: var(--fs-body)/36px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-panel); border: 1px solid var(--line); border-radius: var(--r-panel); }
 .stream:focus-visible { outline-offset: -2px; }
 
 /*
@@ -235,11 +235,10 @@ rt { padding: 0 2px 5px; font: var(--fs-small)/1 var(--mono); color: var(--ink-2
 /* ---- X-ray panel */
 
 .xray { display: flex; flex-direction: column; background: var(--bg-panel); border-left: 1px solid var(--line); }
-.xray-head { display: flex; align-items: center; gap: var(--s2); flex: none; min-height: 45px; padding: var(--s2) var(--s2) var(--s2) var(--s4); border-bottom: 1px solid var(--line); }
+.xray-head { display: flex; align-items: center; gap: var(--s2); flex: none; min-height: 46px; padding: var(--s2) var(--s2) var(--s2) var(--s4); background: var(--bg-panel); border-bottom: 1px solid var(--line); }
 .xray-head h2 { font-size: var(--fs-title); }
 .xray-head .tok-chip { flex: 0 1 auto; min-width: 24px; }
-/* The end fades and has free space, so the bar under it never looks as if it cuts a chart. */
-.xray-body { position: relative; flex: 1; min-height: 0; padding-bottom: var(--s5); overflow: auto; mask-image: linear-gradient(to top, transparent, var(--ink) var(--s5)); }
+.xray-body { position: relative; flex: 1; min-height: 0; padding-bottom: var(--s5); overflow: auto; }
 .xray-section { display: grid; gap: 10px; padding: var(--s4) var(--s4) 20px; border-bottom: 1px solid var(--line); }
 .xray-section > * { min-width: 0; }
 .xray-section .section-head { min-height: 28px; }

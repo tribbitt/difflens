@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -110,6 +113,8 @@ class _LocalInspectExtras:
 
 
 def _detect_cuda_via_torch() -> list[GpuInfo] | None:
+    if sys.platform == "darwin":
+        return []
     try:
         import torch  # type: ignore[import-not-found]
     except Exception:
@@ -254,10 +259,35 @@ def _estimate_macos_unified_memory_gb() -> tuple[float, float]:
 
 
 def _detect_mps_via_torch() -> list[GpuInfo]:
-    try:
-        import torch  # type: ignore[import-not-found]
-    except Exception:
+    if sys.platform != "darwin":
         return []
+
+    torch = sys.modules.get("torch")
+    if torch is None:
+        # Avoid importing 500MB of PyTorch (1.3s+) just to report Apple Silicon MPS on startup or preflight.
+        if platform.machine().lower() != "arm64" or importlib.util.find_spec("torch") is None:
+            return []
+        total_gb, vm_free_gb = _estimate_macos_unified_memory_gb()
+        avail_gb = vm_free_gb
+        try:
+            import psutil
+
+            ps_avail = float(psutil.virtual_memory().available) / (1024**3)
+            avail_gb = max(vm_free_gb, ps_avail)
+        except Exception:
+            pass
+        free_gb = round(min(total_gb, max(avail_gb, min(total_gb * 0.25, avail_gb + 1.5))), 2)
+        used_gb = round(max(0.0, total_gb - free_gb), 2)
+        return [
+            GpuInfo(
+                index=0,
+                name="Apple Silicon (MPS)",
+                total_vram_gb=total_gb,
+                free_vram_gb=free_gb,
+                used_vram_gb=used_gb,
+                backend="mps",
+            )
+        ]
 
     try:
         mps = getattr(torch.backends, "mps", None)
