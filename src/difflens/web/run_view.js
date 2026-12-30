@@ -257,7 +257,8 @@ FL.RunView = class RunView {
 
 
   /** The run in a few counts, such as "2 regressed, 3 changed, Strong difference". A click on a count filters the prompts. */
-  stats({ counts }) {
+  stats(story) {
+    const { counts } = story;
     const { h, insights } = FL;
     const { prompts } = this.run;
     const checked = prompts.filter((p) => p.check_delta && p.check_delta !== "none");
@@ -274,7 +275,8 @@ FL.RunView = class RunView {
     const planned = Math.max(prompts.length, this.run.coverage?.total_prompts || this.run.progress?.total_prompts || 0);
     return h("div", { class: "stats" }, h("ul", { class: "stat-list", "aria-label": "Results" },
       this.run.status === "failed" && stat(null, `${prompts.length} of ${planned} done`, "Prompts that finished before the run failed", "is-zero"),
-      checked.length ? stat(broke, "regressed", "Passed in A, failed in B", broke ? "is-bad" : "is-zero", "broke")
+      // A headline that says "No regressions" already has this count.
+      checked.length ? !broke && /^No regressions/.test(story.headline) ? null : stat(broke, "regressed", "Passed in A, failed in B", broke ? "is-bad" : "is-zero", "broke")
         : stat(null, "No checks", "No prompt has a check to pass or fail", "is-zero"),
       counts.fixed > 0 && stat(counts.fixed, "fixed", "Failed in A, passed in B", "is-good", "fixed"),
       counts.both_failed > 0 && stat(counts.both_failed, "both failed", "Failed in A and in B", "", "both_failed"),
@@ -779,7 +781,8 @@ FL.RunView = class RunView {
           this.stepButtons[0],
           this.stepLabel = h("span", { "aria-live": "polite", title: "Tokens where the models put different tokens first" }),
           this.stepButtons[1])),
-      this.formatNote && h("p", { class: "format-note" }, icon("info"), h("span", null, this.formatNote)),
+      // The notice under the prompt says the formats differ. Here a short tag says which one the scores read.
+      this.formatNote && h("p", { class: "format-tag", title: this.formatNote }, icon("info"), h("span", null, FL.explain.lockstepFormatNote(p, this.run, { isShort: true }))),
       reasoning && charts.headline(reasoning),
       (this.trace || legend.childElementCount > 0) && h("div", { class: "trace" }, h("div", { class: "trace-head" }, this.trace && h("span", { class: "trace-title", title: scale }, "Difference by token"), legend), this.trace),
       this.momentsBox,
@@ -835,7 +838,7 @@ FL.RunView = class RunView {
           type: "button", class: `moment ${isFirst ? "is-first" : ""}`, "aria-label": `Token ${t.pos + 1}. ${what}. ${insights.plainText(entry.headline)} ${entry.level.klText}. ${action(entry)}.`,
           title: `Token ${t.pos + 1}: ${what.toLowerCase()}, ${entry.level.klText}. ${form} ${action(entry)}.`, "data-pos": t.pos,
           "aria-current": String(this.isXrayOpen && t.pos === this.state.pos), onclick: (ev) => this.openToken(entry.ref, { anchor: ev.currentTarget }),
-        }, h("span", { class: "moment-rank" }, rank), h("span", { class: "moment-pair" }, pair), entry.isReady && h("span", { class: "moment-saved", role: "img", title: action(entry), "aria-label": action(entry) }, icon("layers")));
+        }, h("span", { class: "moment-rank" }, rank), h("span", { class: "moment-pair" }, pair));
       })));
   }
 

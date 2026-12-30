@@ -107,7 +107,12 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 /* Quiet menus: they are used less than the rows under them. */
 .prompts-head { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 6px; flex: none; padding: var(--s2) var(--s2) var(--s1); }
 .prompts-head .select-button { padding: 0 6px 0 7px; color: var(--ink-2); } /* 7px and the 1px border */
-.prompt-list { position: relative; flex: 1; min-height: 0; padding: var(--s1) var(--s2) var(--s3); overflow: auto; }
+/* When the list scrolls, a shade at its bottom shows that there is more, also when it ends on the edge of a row. */
+.prompt-list {
+  position: relative; flex: 1; min-height: 0; padding: var(--s1) var(--s2) var(--s3); overflow: auto;
+  background: linear-gradient(transparent, var(--bg-well) 70%) bottom / 100% 28px no-repeat local,
+    linear-gradient(transparent, var(--line-strong)) bottom / 100% 16px no-repeat scroll;
+}
 .prompt-list:first-child { padding-top: var(--s2); }
 .prompt-row { content-visibility: auto; contain-intrinsic-size: auto 62px; display: grid; gap: 6px; width: 100%; padding: 8px; border-radius: var(--r-control); transition: background-color var(--fast); }
 .prompt-row + .prompt-row { margin-top: 2px; }
@@ -150,6 +155,8 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .detail-head > .btn:last-child, .stepper { margin-right: calc(-1 * var(--s2)); } /* the icon ends at the edge of the text */
 .detail-tags { margin-top: calc(-1 * var(--s2)); }
 /* One quiet line. It always shows, because the chat format alone can change every answer. */
+.format-tag { display: flex; align-items: center; gap: 6px; margin-top: calc(-1 * var(--s1)); font-size: var(--fs-small); color: var(--ink-3); }
+.format-tag .icon { width: 14px; height: 14px; }
 .format-note { display: flex; align-items: flex-start; gap: 6px; font-size: var(--fs-small); line-height: 18px; color: var(--ink-2); }
 .format-note .icon { width: 14px; height: 14px; margin-top: 2px; color: var(--warn); }
 .format-note p { min-width: 0; }
@@ -191,8 +198,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 :is(.answer-body, .prompt-text) del { background: color-mix(in srgb, var(--side-a-soft) 60%, transparent); }
 :is(.answer-body, .prompt-text) ins { background: color-mix(in srgb, var(--side-b-soft) 60%, transparent); }
 .newline { color: var(--ink-3); }
-.answers-block.is-tall { flex: 1 0 auto; display: flex; flex-direction: column; }
-.answers-block.is-tall .answers { flex: 1; }
+/* Without a token section, a long answer may use the height. A short one stays short. */
 .answers-block.is-tall .answer { max-height: none; }
 @container detail (max-width: 519px) { .answers { grid-template-columns: minmax(0, 1fr); } }
 
@@ -241,8 +247,6 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .moment-rank { color: var(--ink-3); }
 .moment-pair { display: inline-flex; align-items: center; gap: var(--s1); min-width: 0; }
 .moment .tok-chip { min-width: 0; max-width: 120px; padding: 0 var(--s1); line-height: 18px; }
-.moment-saved { display: grid; color: var(--ink); }
-.moment-saved .icon { width: 14px; height: 14px; }
 .calm { flex: 1; display: flex; align-items: center; justify-content: space-between; gap: var(--s3); color: var(--ink-2); }
 @container detail (max-width: 600px) { .detail-head .btn > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
 
