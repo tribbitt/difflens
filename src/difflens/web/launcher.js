@@ -363,7 +363,7 @@ FL.Launcher = class Launcher {
   /** Put the focus in Model A of an empty page, unless the user is somewhere else. */
   focusFirst() {
     const { modelA, modelB } = this.el;
-    const isFree = document.activeElement === document.body || document.activeElement?.closest("#new-comparison");
+    const isFree = document.activeElement === document.body || document.activeElement?.closest("#main, #new-comparison") === document.activeElement;
     if (!this.root.hidden && this.mode === "checkpoints" && !modelA.value && !modelB.value && isFree) modelA.focus();
   }
 
