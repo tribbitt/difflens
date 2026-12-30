@@ -26,12 +26,6 @@ FL.models = (() => {
   /** The machine that has the files of a model, or null for a Hugging Face name, which works on any machine. */
   const hostOf = (ref) => parsePath(ref)?.host ?? null;
 
-  /** The name of a model without its machine, because the picker shows the machine with the place. */
-  function shortName(ref) {
-    const isRemote = ![null, "local"].includes(hostOf(ref));
-    return isRemote ? FL.modelName(ref).replace(/^[^:]*:/, "") : FL.modelName(ref);
-  }
-
   const shortPath = (path) => path.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
 
   /** Where a model is: its owner on Hugging Face, or its parent folder. */
@@ -88,7 +82,7 @@ FL.models = (() => {
    */
   function facts(model) {
     return [
-      ...(model.is_lora ? [`Adapter${model.base ? ` on ${shortName(model.base)}` : ""}`, model.rank && `rank ${model.rank}`]
+      ...(model.is_lora ? [`Adapter${model.base ? ` on ${FL.modelName(model.base)}` : ""}`, model.rank && `rank ${model.rank}`]
         : [model.model_type, size(model.size_bytes) || params(model.params_b)]),
       model.kind === "hf_hub" && { not_downloaded: "Not downloaded", partial: "Partly downloaded", no_weights: "Weights not downloaded" }[model.state],
     ].filter(Boolean);
@@ -103,7 +97,7 @@ FL.models = (() => {
     return { text: isOffline ? `Can’t reach ${host}` : `${host} gave an error`, detail };
   }
 
-  return { HF_URL, HUB_NAME, parsePath, hostOf, shortName, shortPath, place, ownPlace, nearPlace, factLine, size, params, problem, facts, elsewhere, sshProblem };
+  return { HF_URL, HUB_NAME, parsePath, hostOf, shortPath, place, ownPlace, nearPlace, factLine, size, params, problem, facts, elsewhere, sshProblem };
 })();
 
 FL.ModelPicker = class ModelPicker {
@@ -233,7 +227,7 @@ FL.ModelPicker = class ModelPicker {
 
   // ---------------------------------------------------------------- the closed field
 
-  nameOf(ref) { return ref ? FL.models.shortName(ref) : ""; }
+  nameOf(ref) { return ref ? FL.modelName(ref) : ""; }
 
   /** True for an entry of a folder that is a choice. Another one opens. */
   isChoice(entry) { return Boolean(entry.is_checkpoint); }
@@ -446,7 +440,7 @@ FL.ModelPicker = class ModelPicker {
     const when = model.last_used ? timeAgo(model.last_used) : model.kind === "local" && !model.repo && model.saved_at ? `saved ${timeAgo(model.saved_at)}` : "";
     const problem = models.problem(model);
     return {
-      key: model.ref, name: models.shortName(model.ref), title: model.ref, facts: [...models.facts(model), problem].filter(Boolean), place: models.place(model.ref, model.repo), when,
+      key: model.ref, name: FL.modelName(model.ref), title: model.ref, facts: [...models.facts(model), problem].filter(Boolean), place: models.place(model.ref, model.repo), when,
       isChosen: model.ref === this.ref, takenBy: this.source.takenBy(model.ref, this), run: () => this.pick(model.ref),
     };
   }
@@ -499,7 +493,7 @@ FL.ModelPicker = class ModelPicker {
     const isExact = where || FL.models.HUB_NAME.test(text);
     const found = [];
     for (const model of models) {
-      const name = FL.models.shortName(model.ref).toLowerCase();
+      const name = FL.modelName(model.ref).toLowerCase();
       const all = `${name} ${model.ref} ${model.repo || ""} ${model.model_type || ""} ${model.is_lora ? "adapter lora" : ""}`.toLowerCase();
       if (!words.every((w) => all.includes(w))) continue;
       const isSame = model.ref === text || model.repo === text;

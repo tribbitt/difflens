@@ -34,7 +34,6 @@ const NAMES = [
 test("a model has one name in the picker, the run list and the top bar", () => {
   for (const [raw, name] of NAMES) {
     assert.equal(FL.modelName(raw), name, raw);
-    assert.equal(FL.models.shortName(raw), name, `picker: ${raw}`);
     assert.equal(FL.explain.names({ model_a: { raw: "x/other" }, model_b: { raw } }).b, name, `run: ${raw}`);
   }
 });

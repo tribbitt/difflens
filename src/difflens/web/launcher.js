@@ -462,7 +462,6 @@ FL.Launcher = class Launcher {
     const { h } = FL;
     const { el } = this;
     const { idOf } = FL.Launcher;
-    const { shortName } = FL.models;
     const known = new Set(this.models.map((m) => idOf(m.ref)));
     const pairs = new Map();
     for (const { model_a: a, model_b: b, mode } of this.runs) {
@@ -474,14 +473,12 @@ FL.Launcher = class Launcher {
       this.changed();
       el.launch.focus();
     };
-    /** The name in a pair. Two folders with the same name also have the part of the path that differs. */
-    const nameIn = (ref, other) => (shortName(ref) === shortName(other) && ref !== other ? `${FL.models.ownPlace(FL.models.place(ref), [FL.models.place(other)])}/${shortName(ref).split("/").pop()}` : shortName(ref));
     const side = (letter) => h("span", { class: `side is-${letter}`, "aria-hidden": "true" }, letter.toUpperCase());
     el.pairs.hidden = pairs.size === 0;
     el.lead.hidden = pairs.size > 0;
     FL.fill(el.pairs, h("span", { class: "hint" }, "Recent"), h("div", { class: "pair-list" }, [...pairs.values()].slice(0, FL.Launcher.MAX_PAIRS).map(([a, b]) =>
       h("button", { type: "button", class: "pick pair-pick", title: `${idOf(a)} → ${idOf(b)}`, onclick: () => pick(a, b) },
-        side("a"), h("span", { class: "truncate" }, nameIn(a, b)), side("b"), h("span", { class: "truncate" }, nameIn(b, a))))));
+        side("a"), h("span", { class: "truncate" }, FL.modelName(a, b)), side("b"), h("span", { class: "truncate" }, FL.modelName(b, a))))));
   }
 
   /** True for a Hugging Face model whose files are not all here, so the setup check could not read them. */
@@ -518,7 +515,7 @@ FL.Launcher = class Launcher {
     const report = this.isCurrent ? this.checked.report : null;
     const [a, b] = [el.modelA.value, el.modelB.value];
     const places = [a, b].map((ref) => (ref ? models.place(ref, this.known.get(ref)?.repo) : ""));
-    const isTwin = a && b && models.shortName(a) === models.shortName(b);
+    const isTwin = a && b && FL.modelName(a) === FL.modelName(b);
     [[el.modelA, report?.model_a, places[0], "a"], [el.modelB, report?.model_b, places[1], "b"], [el.base]].forEach(([picker, info, place, side]) => {
       const { facts, more = [], problem } = this.factsOf(picker.value, info, side);
       picker.show(picker.value, models.factLine(facts, place ?? (picker.value && models.place(picker.value)), isTwin ? places : []), { isBad: Boolean(problem), more });
@@ -531,7 +528,7 @@ FL.Launcher = class Launcher {
     const say = (text, action, run) => h("div", { class: "notice is-info" }, icon("info"), h("span", null, text), action && h("button", { type: "button", class: "link", onclick: run }, action));
     FL.fill(el.pairNote,
       a && a === b && say("Model A and Model B are the same."),
-      suggested && say("Model B is an adapter.", `Use ${models.shortName(suggested)} as Model A`, () => this.setModel("modelA", suggested)),
+      suggested && say("Model B is an adapter.", `Use ${FL.modelName(suggested)} as Model A`, () => this.setModel("modelA", suggested)),
       (needsBase || codes.has("LORA_BASE_MISMATCH")) && !el.base.value && say(needsBase ? "The base model of the adapter was not found." : "The adapter was trained on a different base model.", "Set the base model", () => { el.advanced.open = true; el.baseField.hidden = false; el.base.open(); }));
     el.packNote.hidden = this.suiteKind !== "smoke" || !report || ![report.model_a, report.model_b].some((m) => m.has_chat_template === false);
   }
@@ -560,7 +557,7 @@ FL.Launcher = class Launcher {
     el.suiteNote.textContent = {
       smoke: prompts ? `${count("guard")} must keep working · ${count("target")} should improve` : "Loading prompts",
       file: "Your own prompts and checks.",
-      same: this.fromRun && `From ${FL.models.shortName(this.fromRun.model_a.raw)} → ${FL.models.shortName(this.fromRun.model_b.raw)}`,
+      same: this.fromRun && `From ${FL.modelName(this.fromRun.model_a.raw)} → ${FL.modelName(this.fromRun.model_b.raw)}`,
       run: "Prompts that passed in A and failed in B.",
     }[kind];
     el.suiteField.hidden = kind !== "file";
@@ -788,13 +785,11 @@ FL.Launcher = class Launcher {
   /** One finding. A click shows what it means. One that stops the run is open from the start, because the user must act on it. */
   finding(f, mark, tone, isOpen = false) {
     const { h, icon } = FL;
-    // This code has several causes, such as a config.json that cannot be read. Only the fix knows which one it is.
-    const text = f.code === "CHECKPOINT_INVALID_FORMAT" ? f.fix
-      : f.code === "VRAM_INSUFFICIENT" && !this.checked?.report?.vram_error?.remedies?.length ? "Free some memory, or choose smaller models." : f.meaning;
+    const hasNoFix = f.code === "VRAM_INSUFFICIENT" && !this.checked?.report?.vram_error?.remedies?.length;
     return h("li", null, h("details", { class: "finding", open: isOpen },
       h("summary", null, icon(mark, tone), h("span", null, f.title), icon("chevron", "twist")),
       h("div", { class: "finding-body" },
-        h("p", { class: "finding-text" }, text || f.fix),
+        h("p", { class: "finding-text" }, hasNoFix ? "Free some memory, or choose smaller models." : f.meaning || f.fix),
         h("details", { class: "finding-raw" }, h("summary", null, icon("chevron", "twist"), "Details"),
           h("p", { class: "finding-text is-raw" }, h("code", null, f.code), " ", FL.arrows(f.raw))))));
   }
@@ -807,9 +802,12 @@ FL.Launcher = class Launcher {
     const plan = isUseful ? report.execution_plan : null;
     if (!plan && !speed) return null;
     const strategies = { dual: "Loads both models at once.", lora_hot_swap: "Loads the base once and switches the adapter.", sequential: "Loads one model at a time.", cpu: "Runs on the CPU, which is slow." };
-    // When both models do not fit, the plan has the numbers of the fix. The error has the need of the options as they are.
+    // When both models do not fit, the plan is the one of the fix. `requested` is the need of the options as they are. A report
+    // of an older version on another machine has it only in the error.
     const detail = report.vram_error?.details || {};
-    const [need, strategy] = FL.isNum(detail.dual_peak_vram_gb) ? [detail.dual_peak_vram_gb, "dual"] : [plan?.estimated_peak_vram_gb, plan?.strategy];
+    const requested = plan?.requested_peak_vram_gb ?? detail.dual_peak_vram_gb;
+    const need = requested ?? plan?.estimated_peak_vram_gb;
+    const strategy = plan?.strategy === "sequential" && need > plan.estimated_peak_vram_gb ? "dual" : plan?.strategy;
     const usable = plan?.usable_vram_gb ?? detail.usable_vram_gb ?? null;
     const free = plan?.free_vram_gb;
     const room = usable ?? free;
@@ -840,7 +838,7 @@ FL.Launcher = class Launcher {
     const card = (report.gpus || []).find((g) => String(g.index) === gpu);
     const less = report.vram_error?.details?.sequential_peak_vram_gb;
     const text = [
-      card && `It has ${num(card.free_vram_gb, 1)} GB free.`,
+      card && (FL.isNum(card.usable_vram_gb) ? `It has ${num(card.usable_vram_gb, 1)} GB usable.` : `It has ${num(card.free_vram_gb, 1)} GB free.`),
       isSequential && `Needs ${FL.isNum(less) ? `about ${num(less, 1)} GB` : "less memory"}, but takes longer.`,
       dtype && `Needs less memory than ${el.dtype.value}.`,
       r.preserves_measurement ? "The results stay the same." : "This can change the results.",
