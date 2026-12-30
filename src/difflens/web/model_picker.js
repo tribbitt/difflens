@@ -135,7 +135,7 @@ FL.ModelPicker = class ModelPicker {
       "aria-describedby": `${this.id}-facts`, placeholder, spellcheck: "false", autocomplete: "off", autocapitalize: "off",
     });
     this.factsLine = h("div", { class: "picker-facts", id: `${this.id}-facts` }, hint);
-    this.copyButton = h("button", { type: "button", class: "btn btn-icon picker-copy", title: "Copy the path", "aria-label": `Copy the path of ${label}`, hidden: true, onclick: () => this.copy() }, icon("copy"));
+    this.copyButton = h("button", { type: "button", class: "btn btn-icon picker-copy", hidden: true, onclick: () => this.copy() }, icon("copy"));
     this.clearButton = isOptional && h("button", { type: "button", class: "btn btn-icon", title: "Clear", "aria-label": `Clear ${label}`, hidden: true, onclick: () => this.pick("") }, icon("close"));
     this.field = h("div", { class: "picker-field" },
       h("div", { class: "picker-text" }, this.input, this.factsLine), this.copyButton, this.clearButton, icon("updown", "picker-arrow"));
@@ -151,9 +151,12 @@ FL.ModelPicker = class ModelPicker {
   bind() {
     const { input, field, panel } = this;
     field.addEventListener("click", (ev) => {
-      if (ev.target.closest("button")) return;
-      if (this.isOpen && ev.target !== input) this.close();
-      else if (!this.isOpen) this.open();
+      if (ev.target.closest("button") || ev.detail > 1) return;
+      // A click on the text box closes the list, too, if there is no text to edit. A list that opened by itself stays for
+      // the first click, because that click wants it open.
+      const isDone = ev.target !== input || (input.value === "" && this.isClicked);
+      if (!this.isOpen) this.open(); else if (isDone) this.close();
+      this.isClicked = true;
       input.focus();
     });
     input.addEventListener("focus", () => { if (!this.isOpen) input.select(); });
@@ -175,12 +178,27 @@ FL.ModelPicker = class ModelPicker {
     this.el.addEventListener("mousedown", (ev) => { if (ev.target !== input) ev.preventDefault(); });
     panel.addEventListener("click", (ev) => {
       const row = this.rows[ev.target.closest("[role=option]")?.dataset.index];
+      if (row) ModelPicker.ignoreRepeat();
       if (row) (ev.target.closest(".picker-into") ? row.into : row.run)();
     });
     panel.addEventListener("pointermove", (ev) => {
       const index = ev.target.closest("[role=option]")?.dataset.index;
       if (index !== undefined && Number(index) !== this.at) this.mark(Number(index), false);
     });
+  }
+
+  /**
+   * Drop the second half of a double click on a row. By then the row is gone, and something else is under the pointer: the
+   * list of the other model, or a button of the page.
+   */
+  static ignoreRepeat() {
+    const done = new AbortController();
+    const drop = (ev) => {
+      if (ev.detail < 2) { done.abort(); return; }
+      ev.preventDefault();
+      ev.stopPropagation();
+    };
+    for (const type of ["mousedown", "click", "dblclick"]) window.addEventListener(type, drop, { capture: true, signal: done.signal });
   }
 
   onKey(ev) {
@@ -227,6 +245,9 @@ FL.ModelPicker = class ModelPicker {
     this.field.title = [ref, more.join(" · ")].filter(Boolean).join("\n");
     this.el.classList.toggle("is-filled", Boolean(ref));
     this.copyButton.hidden = !ref;
+    const what = FL.models.hostOf(ref) === null ? "name" : "path";
+    this.copyButton.title = `Copy the ${what}`;
+    this.copyButton.setAttribute("aria-label", `Copy the ${what} of ${this.label}`);
     if (this.clearButton) this.clearButton.hidden = !ref;
     input.placeholder = this.isOpen && name ? name : this.placeholder;
     if (!this.isOpen && input.value !== name) input.value = name;
@@ -247,6 +268,7 @@ FL.ModelPicker = class ModelPicker {
   open(text = "") {
     if (this.isOpen) return;
     this.isOpen = true;
+    this.isClicked = false;
     this.view = "models";
     this.isTyped = text !== "";
     this.folders.clear();

@@ -48,6 +48,7 @@
 .place:first-child { margin-left: 0; }
 .picker-arrow { color: var(--ink-3); }
 .picker-copy { opacity: 0; }
+.picker.is-open .picker-copy { display: none; } /* next to the arrow, which closes the list */
 .picker:is(:hover, :focus-within):not(.is-open) .picker-copy { opacity: 1; }
 
 /* In the page and not in the popover layer, so it moves and resizes with its field. */
