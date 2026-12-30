@@ -811,6 +811,7 @@ FL.Launcher = class Launcher {
     const usable = plan?.usable_vram_gb ?? detail.usable_vram_gb ?? null;
     const free = plan?.free_vram_gb;
     const room = usable ?? free;
+    const reserve = usable !== null && free > usable && `${num(free, 1)} GB is free, and ${num(free - usable, 1)} GB of it stays in reserve`;
     const isOver = Boolean(report.vram_error) && FL.isNum(room) && need > room;
     const remedies = [...new Map([...(report.vram_error?.remedies || []), ...(plan?.remedies || [])].map((r) => [r.flag, r])).values()];
     return h("section", { class: "setup-group memory", "aria-label": "Memory" },
@@ -819,8 +820,7 @@ FL.Launcher = class Launcher {
         h("div", { class: "memory-line" }, h("span", null, `Needs ${isPartial ? "at least" : "about"} ${num(need, 1)} GB`), FL.isNum(room) && h("span", { class: "tag" }, `${num(room, 1)} GB ${usable === null ? "free" : "usable"}`)),
         isOver ? h("div", { class: "meter is-split", role: "img", "aria-label": `${num(need - room, 1)} GB too much` }, h("i", { style: { width: `${(100 * room) / need}%` } }), h("i", { class: "over" }))
           : room > 0 && h("div", { class: "meter", role: "img", "aria-label": `${Math.round((100 * need) / room)}% of the ${usable === null ? "free" : "usable"} memory` }, h("i", { style: { width: `${Math.min(100, (100 * need) / room)}%` } })),
-        h("p", { class: "hint", title: [plan.host || this.localName, plan.device, plan.dtype].filter(Boolean).join(", ") }, strategies[strategy],
-          usable !== null && FL.isNum(free) && ` ${num(free, 1)} GB is free, and ${num(free - usable, 1)} GB of it stays in reserve.`),
+        h("p", { class: "hint", title: [plan.host || this.localName, plan.device, plan.dtype, !isOver && reserve].filter(Boolean).join(", ") }, strategies[strategy], isOver && reserve && ` ${reserve}.`),
       ],
       remedies.length > 0 && h("ul", { class: "memory-options" }, remedies.map((r) => this.remedy(r, report))),
       speed && h("ul", null, speed.findings.map((f) => this.finding(f, "info", "muted"))));

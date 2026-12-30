@@ -174,7 +174,7 @@ step.
 | `cli.py`, `api.py`, `desktop.py` | The command line, the local server, and the window |
 | `web/` | The page, and the parts that the HTML report shares with it |
 | `preflight.py` | Checks of the model files before weights load |
-| `model_catalog.py` | The models on this machine, for the picker |
+| `model_catalog.py`, `input_files.py` | The models, suites, and eval files on this machine, for the pickers |
 | `engine/` | Runs the models and reads their layers |
 | `checks.py`, `results_diff.py` | Checks, the order of prompts, and saved outputs |
 | `remote/`, `jobs.py`, `storage.py` | SSH, background runs, and saved runs |
