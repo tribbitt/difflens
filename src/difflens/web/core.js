@@ -1,0 +1,349 @@
+"use strict";
+
+/*
+ * DiffLens UI core: DOM builders, icons, number and token formatting, text diff, tooltip, saved settings.
+ *
+ * Shared by the live app (index.html) and the offline report (export_html.py inlines this file).
+ * Dynamic strings only reach the page as text nodes or attribute values. Do not add innerHTML here
+ * or in the files that build on this one: prompts and completions are untrusted.
+ */
+const FL = (() => {
+  // Read the namespace from the parser so the offline report carries no external URL.
+  const SVG_NS = new DOMParser().parseFromString("<svg></svg>", "text/html").querySelector("svg").namespaceURI;
+
+  function applyProps(el, props) {
+    for (const [key, value] of Object.entries(props || {})) {
+      if (value === null || value === undefined || value === false) continue;
+      if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
+      else if (key === "style") Object.entries(value).forEach(([k, v]) => el.style.setProperty(k, v));
+      else if (key === "value") el.value = value;
+      else el.setAttribute(key, value === true ? "" : String(value));
+    }
+    return el;
+  }
+
+  function append(el, children) {
+    for (const child of children.flat(Infinity)) {
+      if (child === null || child === undefined || child === false) continue;
+      el.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return el;
+  }
+
+  /** Build an HTML element. `on<event>` props add listeners. String children become text nodes. */
+  const h = (tag, props, ...children) => {
+    const el = document.createElement(tag);
+    append(el, children); // before props, so `value` on a <select> can match its options
+    return applyProps(el, props);
+  };
+  /** Build an SVG element with the same rules as `h`. */
+  const s = (tag, props, ...children) => append(applyProps(document.createElementNS(SVG_NS, tag), props), children);
+
+  /** Replace the children of `el`, with the same rules as `h` for lists and empty values. */
+  const fill = (el, ...children) => { el.replaceChildren(); return append(el, children); };
+
+  /** Icon paths on a 16 by 16 grid. */
+  const ICONS = {
+    close: "M4 4l8 8M12 4l-8 8",
+    search: "M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10zM10.8 10.8L14 14",
+    chevron: "M6 4l4 4-4 4",
+    up: "M8 13V3M4 7l4-4 4 4",
+    swap: "M5 2v11M2 10l3 3 3-3M11 14V3M8 6l3-3 3 3",
+    folder: "M2 4h4l1.5 2H14v7H2z",
+    check: "M3 8.5l3.5 3.5L13 4.5",
+    alert: "M8 2L14.5 13.5h-13zM8 6.5v3.2M8 11.6v.2",
+    info: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 7.3V11M8 5v.2",
+    cross: "M4 4l8 8M12 4l-8 8",
+    branch: "M4 3v4.5a3 3 0 0 0 3 3h6M10 7.5l3 3-3 3",
+    plus: "M8 3v10M3 8h10",
+    dash: "M4 8h8",
+    equal: "M4 6h8M4 10h8",
+    changed: "M2.5 9.5c1.8-4 3.6-4 5.5-1.5s3.7 2.5 5.5-1.5",
+    updown: "M5 6.5l3-3 3 3M5 9.5l3 3 3-3",
+    "cross-circle": "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM6 6l4 4M10 6l-4 4",
+    "check-circle": "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM5.5 8.2l1.8 1.8 3.3-3.6",
+    sidebar: "M2.5 3h11v10h-11zM6.5 3v10",
+    sort: "M4 4h8M5.5 8h5M7 12h2",
+    scan: "M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3M4.5 8h7",
+    layers: "M8 2l6 3-6 3-6-3zM2 8l6 3 6-3M2 11l6 3 6-3",
+    theme: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM8 2v12M8 5h4.5M8 8h6M8 11h4.5",
+    guide: "M8 4.5C6.5 3.3 4.5 3 2.5 3v9.5c2 0 4 .3 5.5 1.5 1.5-1.2 3.5-1.5 5.5-1.5V3c-2 0-4 .3-5.5 1.5zM8 4.5V14",
+    keyboard: "M1.5 4h13v8h-13zM4 6.5h.01M6.7 6.5h.01M9.3 6.5h.01M12 6.5h.01M5 9.5h6",
+    copy: "M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3",
+    pin: "M6 2.5h4M7 2.5v4L4.5 9.5h7L9 6.5v-4M8 9.5v4",
+    note: "M3 13l.7-3L10.5 3.2l2.3 2.3L6 12.3z",
+  };
+  const icon = (name, cls) =>
+    s("svg", { class: `icon ${cls || ""}`, viewBox: "0 0 16 16", "aria-hidden": "true" }, s("path", { d: ICONS[name] }));
+
+  // ---------------------------------------------------------------- formatting
+
+  const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  const num = (v, digits = 2) => (isNum(v) ? v.toFixed(digits).replace("-", "−") : "–");
+  const signed = (v, digits = 2) => (isNum(v) ? (v > 0 ? "+" : "") + num(v, digits) : "–");
+
+  /** KL spans about five decades, so keep two significant digits below 0.1. */
+  function kl(v) {
+    if (!isNum(v)) return "–";
+    if (v <= 0) return "0";
+    if (v < 1e-4) return "<0.0001";
+    if (v < 0.1) return String(Number(v.toPrecision(2)));
+    return v.toFixed(v < 10 ? 2 : 1);
+  }
+
+  function pct(p) {
+    if (!isNum(p)) return "–";
+    const v = p * 100;
+    if (v === 0) return "0%";
+    if (v < 0.01) return "<0.01%";
+    return `${v.toFixed(v < 1 ? 2 : 1)}%`;
+  }
+
+  /** Backend text writes arrows as "->". */
+  const arrows = (text) => String(text ?? "").replace(/->/g, "\u2192");
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many || `${one}s`}`;
+
+  /** Make whitespace visible so a token chip never looks empty. */
+  function tokenText(text) {
+    const t = String(text ?? "");
+    if (t === "") return "∅";
+    return t
+      .replace(/\n/g, "↵")
+      .replace(/\r/g, "␍")
+      .replace(/\t/g, "⇥")
+      .replace(/^ +| +$/g, (m) => "·".repeat(m.length));
+  }
+
+  /** Short label for a checkpoint: `org/name` for HF cache snapshots, `host:name` over SSH. */
+  function modelName(raw) {
+    const text = String(raw ?? "");
+    const remote = text.match(/^(?:ssh:\/\/([^/]+)\/|([\w.@-]{2,}):)(.*)$/);
+    const host = remote ? `${remote[1] || remote[2]}:` : "";
+    const path = remote ? remote[3] : text;
+    const cached = path.match(/models--([^/]+?)--([^/]+)\/snapshots\//);
+    if (cached) return `${host}${cached[1]}/${cached[2]}`;
+    if (!remote && !/^[/~.]/.test(path)) return path;
+    const parts = path.split("/").filter(Boolean);
+    const last = parts.pop() || path;
+    const generic = /^(checkpoint|epoch|step|global_step|iter)[-_]?\d+$|^(final|merged|latest|best|adapter)$/i.test(last);
+    return host + (generic && parts.length ? `${parts.pop()}/${last}` : last);
+  }
+
+  function timeAgo(iso) {
+    const then = Date.parse(iso);
+    if (Number.isNaN(then)) return "";
+    const sec = Math.max(0, (Date.now() - then) / 1000);
+    if (sec < 60) return "just now";
+    if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
+    if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`;
+    if (sec < 86400 * 14) return `${Math.floor(sec / 86400)}d ago`;
+    return new Date(then).toLocaleDateString();
+  }
+
+  function duration(sec) {
+    if (!isNum(sec) || sec <= 0) return "";
+    return sec < 60 ? `${Math.round(sec)}s` : `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s`;
+  }
+
+  // ---------------------------------------------------------------- small parts
+
+  const chip = (text, cls, title) => h("span", { class: `chip ${cls || ""}`, title }, text);
+  const kbd = (key) => h("kbd", null, key);
+  const tokenChip = (text, cls) => h("code", { class: `tok-chip ${cls || ""}`, title: JSON.stringify(String(text ?? "")) }, tokenText(text));
+
+  /**
+   * Segmented control. `options` is a list of `[value, label, title]`. The element has `value`. Tab moves to the
+   * chosen part, and the arrow keys, Home and End choose another one.
+   */
+  function segmented(label, options, current, onPick) {
+    const parts = options.map(([value, text, title]) =>
+      h("button", { type: "button", role: "radio", title, onclick: () => pick(value) }, text));
+    const root = h("div", { class: "segmented", role: "radiogroup", "aria-label": label, onkeydown: onKey }, parts);
+
+    function show(next) {
+      current = next;
+      const at = options.findIndex(([value]) => value === current);
+      parts.forEach((part, i) => {
+        part.setAttribute("aria-checked", String(i === at));
+        part.tabIndex = i === Math.max(0, at) ? 0 : -1;
+      });
+    }
+    function pick(next) {
+      if (next === current) return;
+      const hadFocus = root.contains(document.activeElement);
+      show(next);
+      onPick?.(next);
+      // A view that draws itself again replaces this control. Give the focus to the new one.
+      if (!hadFocus || root.isConnected) return;
+      [...document.querySelectorAll(".segmented")].find((el) => el.getAttribute("aria-label") === label)
+        ?.querySelector('[aria-checked="true"]')?.focus();
+    }
+    function onKey(ev) {
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      const at = parts.indexOf(ev.target);
+      const to = { ArrowRight: at + 1, ArrowDown: at + 1, ArrowLeft: at - 1, ArrowUp: at - 1, Home: 0, End: parts.length - 1 }[ev.key];
+      if (at < 0 || to === undefined) return;
+      ev.preventDefault();
+      ev.stopPropagation(); // the workspace also uses the arrow keys
+      const index = (to + parts.length) % parts.length;
+      parts[index].focus();
+      pick(options[index][0]);
+    }
+
+    Object.defineProperty(root, "value", { get: () => current, set: show });
+    show(current);
+    return root;
+  }
+
+  // ---------------------------------------------------------------- text diff
+
+  const DIFF_WORD = /<\|[^|>\n]*\|>|<\/?[\w]+>|\n|[^\S\n]+|[\p{L}\p{N}_]+|[^\p{L}\p{N}_\s]/gu;
+  const MAX_DIFF_CELLS = 2_000_000;
+
+  /** Word diff. Returns `[op, text]` runs where op is "=", "-" (A only) or "+" (B only). */
+  function diffText(a, b) {
+    const left = String(a ?? "").match(DIFF_WORD) || [];
+    const right = String(b ?? "").match(DIFF_WORD) || [];
+    let start = 0;
+    while (start < left.length && start < right.length && left[start] === right[start]) start++;
+    let endL = left.length;
+    let endR = right.length;
+    while (endL > start && endR > start && left[endL - 1] === right[endR - 1]) { endL--; endR--; }
+
+    const runs = [];
+    const push = (op, text) => {
+      if (!text) return;
+      if (runs.length && runs[runs.length - 1][0] === op) runs[runs.length - 1][1] += text;
+      else runs.push([op, text]);
+    };
+    push("=", left.slice(0, start).join(""));
+
+    const n = endL - start;
+    const m = endR - start;
+    if (n * m > MAX_DIFF_CELLS) {
+      push("-", left.slice(start, endL).join(""));
+      push("+", right.slice(start, endR).join(""));
+    } else {
+      const width = m + 1;
+      const lcs = new Uint32Array((n + 1) * width);
+      for (let i = n - 1; i >= 0; i--) {
+        for (let j = m - 1; j >= 0; j--) {
+          lcs[i * width + j] = left[start + i] === right[start + j]
+            ? lcs[(i + 1) * width + j + 1] + 1
+            : Math.max(lcs[(i + 1) * width + j], lcs[i * width + j + 1]);
+        }
+      }
+      let i = 0;
+      let j = 0;
+      while (i < n || j < m) {
+        if (i < n && j < m && left[start + i] === right[start + j]) { push("=", left[start + i]); i++; j++; }
+        else if (j >= m || (i < n && lcs[(i + 1) * width + j] >= lcs[i * width + j + 1])) push("-", left[start + i++]);
+        else push("+", right[start + j++]);
+      }
+    }
+    push("=", left.slice(endL).join(""));
+    return runs;
+  }
+
+  // ---------------------------------------------------------------- tooltip
+
+  let tip = null;
+  /** Show `content` next to a viewport rect. Prefers above the rect, and stays inside the window. */
+  function showTip(content, rect) {
+    if (!tip) tip = document.body.appendChild(h("div", { class: "tip", role: "tooltip" }));
+    tip.replaceChildren(content);
+    tip.classList.add("is-open");
+    const box = tip.getBoundingClientRect();
+    const left = Math.min(Math.max(8, rect.left), window.innerWidth - box.width - 8);
+    const above = rect.top - box.height - 8;
+    tip.style.left = `${Math.max(8, left)}px`;
+    tip.style.top = `${above >= 8 ? above : Math.min(rect.bottom + 8, window.innerHeight - box.height - 8)}px`;
+  }
+  const hideTip = () => tip && tip.classList.remove("is-open");
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  const isTyping = (target) =>
+    target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+
+  // ---------------------------------------------------------------- saved settings
+
+  /**
+   * Settings: `theme` ("system", "light", "dark"), `guide` (true or false) and `sidebar` ("full", "rail").
+   *
+   * The current value is on <html> as `data-theme`, `data-guide` ("on" or "off") and `data-sidebar`, and CSS reads it
+   * there. The live server puts the saved values there when it sends the page. The offline report has no server, so it
+   * reads localStorage. The native window clears localStorage when it closes, so the live app must call `connect`.
+   */
+  const prefs = (() => {
+    const KNOWN = { theme: ["system", "light", "dark"], guide: [true, false], sidebar: ["full", "rail"] }; // default first
+    const data = globalThis.document?.documentElement.dataset ?? {}; // the tests load this file without a page
+    const values = {};
+    const listeners = new Set();
+    let request = null;
+    let unsaved = {};
+    let isSaving = false;
+
+    const toText = (value) => (typeof value === "boolean" ? (value ? "on" : "off") : value);
+    const fromText = (key, text) => KNOWN[key].find((value) => toText(value) === text);
+    // Storage can be missing or blocked (private window, file page), so each access can fail.
+    const stored = (key) => { try { return localStorage.getItem(`difflens.${key}`); } catch { return null; } };
+    const store = (key, text) => { try { localStorage.setItem(`difflens.${key}`, text); } catch { /* The setting lasts until the page closes. */ } };
+
+    for (const key of Object.keys(KNOWN)) {
+      values[key] = fromText(key, data[key]) ?? fromText(key, stored(key)) ?? KNOWN[key][0];
+      data[key] = toText(values[key]);
+    }
+
+    /** Send the unsaved settings, one request at a time, so an old value never replaces a newer one. */
+    async function save() {
+      const send = request ?? FL.api;
+      if (!send || isSaving) return;
+      isSaving = true;
+      while (Object.keys(unsaved).length) {
+        const updates = unsaved;
+        unsaved = {};
+        try {
+          await send("/api/prefs", { method: "PUT", body: updates });
+        } catch (err) {
+          unsaved = { ...updates, ...unsaved }; // the next change or `connect` tries again
+          console.warn("DiffLens could not save the settings.", err);
+          break;
+        }
+      }
+      isSaving = false;
+    }
+
+    return {
+      get: (key) => values[key],
+      all: () => ({ ...values }),
+      set(key, value) {
+        if (!KNOWN[key]?.includes(value)) throw new RangeError(`Unknown setting: ${key} = ${value}`);
+        if (values[key] === value) return;
+        values[key] = value;
+        data[key] = toText(value);
+        store(key, data[key]);
+        if (key === "theme") FL.desktop?.setTheme?.(value);
+        listeners.forEach((fn) => fn(key, value));
+        unsaved[key] = value;
+        save();
+      },
+      /** Save to the server from now on. `api(path, { method, body })` must add the session token and reject on failure. */
+      connect(api) { request = api; save(); },
+      /** Call `fn(key, value)` after each change. Returns a function that stops it. */
+      subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    };
+  })();
+
+  return {
+    h, s, fill, icon, ICONS, isNum, num, signed, kl, pct, arrows, plural, tokenText, modelName, timeAgo, duration,
+    chip, kbd, tokenChip, segmented, diffText, showTip, hideTip, copyText, isTyping, prefs,
+  };
+})();

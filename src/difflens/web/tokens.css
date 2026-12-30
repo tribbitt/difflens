@@ -1,0 +1,108 @@
+/*
+ * DiffLens tokens. Shared by the live app and the offline report. Load this file before base.css.
+ *
+ * Chrome is neutral. A hue always means a model (A slate, B azure), an outcome (coral, emerald, amber),
+ * divergence (rose), or a state-space mixer (ochre). Each color is light-dark(light, dark), so the theme
+ * setting only changes `color-scheme`. This is the only CSS file with literal colors.
+ */
+:root {
+  color-scheme: light dark;
+
+  /* Surfaces, back to front. desktop.py reads --bg-window, so keep it as two hex values. */
+  --bg-window: light-dark(#f3f3f0, #17191d);
+  --bg-sidebar: light-dark(#ebebe7, #1d2025);
+  --bg-panel: light-dark(#fbfbf9, #1f2227);
+  --bg-raised: light-dark(#ffffff, #282c32);
+  --bg-well: light-dark(#ffffff, #191b20);
+  --bg-hover: light-dark(rgba(27, 29, 33, 0.05), rgba(236, 238, 242, 0.05));
+  --bg-active: light-dark(#e4e4df, #31363e);
+  --line: light-dark(rgba(27, 29, 33, 0.1), rgba(236, 238, 242, 0.085));
+  --line-strong: light-dark(rgba(27, 29, 33, 0.19), rgba(236, 238, 242, 0.17));
+
+  /* Text */
+  --ink: light-dark(#1b1d21, #eceef2);
+  --ink-2: light-dark(#474d58, #b6bcc8);
+  --ink-3: light-dark(#5b626e, #9ca4b2);
+
+  /* Primary action */
+  --primary: light-dark(#1b1d21, #eceef2);
+  --primary-hover: light-dark(#33373e, #ffffff);
+  --on-primary: light-dark(#ffffff, #17191d);
+  --focus: light-dark(#1b1d21, #eceef2);
+
+  /* Models */
+  --side-a: light-dark(#3b4372, #b8bfdf);
+  --side-b: light-dark(#007bac, #05abd7);
+  --on-side: light-dark(#ffffff, #0e1116);
+  --side-a-soft: light-dark(rgba(59, 67, 114, 0.12), rgba(184, 191, 223, 0.16));
+  --side-b-soft: light-dark(rgba(0, 123, 172, 0.13), rgba(5, 171, 215, 0.2));
+
+  /* Outcomes */
+  --bad: light-dark(#c2272a, #fa7878);
+  --good: light-dark(#0b7146, #6bdeaa);
+  --warn: light-dark(#875806, #ebb34b);
+  --bad-soft: light-dark(rgba(194, 39, 42, 0.05), rgba(250, 120, 120, 0.11));
+  --good-soft: light-dark(rgba(11, 113, 70, 0.08), rgba(107, 222, 170, 0.13));
+  --warn-soft: light-dark(rgba(135, 88, 6, 0.09), rgba(235, 179, 75, 0.14));
+
+  /*
+   * Divergence. --diverge is for lines, bars and meters, not for text. --heat-1 to --heat-4 are opaque token
+   * fills, and level 0 has none. Text on a fill uses --on-heat, or --on-heat-4 on the last one, and has a
+   * contrast of 7:1 or more. For color-blind readers, each fill and --diverge stay apart from --side-b.
+   */
+  --diverge: light-dark(#c93d78, #dd6396);
+  --diverge-soft: light-dark(rgba(201, 61, 120, 0.18), rgba(221, 99, 150, 0.18));
+  --heat-1: light-dark(#fde1e9, #482231);
+  --heat-2: light-dark(#fbbdd1, #6a2443);
+  --heat-3: light-dark(#f48eb2, #8c2055);
+  --heat-4: light-dark(#932155, #e87da7);
+  --on-heat: light-dark(#1b1d21, #eceef2);
+  --on-heat-4: light-dark(#ffffff, #17101a);
+
+  /* Network parts. Attention and MLP are neutral, because direction already uses the A and B hues. */
+  --comp-attn: light-dark(#3b414c, #dfe3ea);
+  --comp-mlp: light-dark(#8a92a0, #7d8696);
+  --comp-ssm: light-dark(#a86a00, #d4a138);
+  --attn: var(--comp-attn);
+  --mlp: var(--comp-mlp);
+  --ssm: var(--comp-ssm);
+
+  /* Type: four sizes. Nothing is smaller than 12px. */
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
+  --mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --fs-small: 12px;
+  --fs-body: 13px;
+  --fs-title: 15px;
+  --fs-display: 20px;
+
+  /* Space: 4, 8, 12, 16, 24 */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 24px;
+
+  --r-small: 4px;
+  --r-control: 6px;
+  --r-panel: 10px;
+  --h-control: 28px;
+  --h-topbar: 48px;
+  --w-sidebar: 240px;
+  --w-rail: 52px;
+  --w-prompts: 256px;
+  --w-xray: 384px;
+
+  /* Elevation. Panels use a hairline, not a shadow. Only floating things have one. */
+  --shadow-pop: 0 10px 30px light-dark(rgba(27, 29, 33, 0.16), rgba(0, 0, 0, 0.5));
+  --shadow-control: 0 1px 1px light-dark(rgba(27, 29, 33, 0.06), rgba(0, 0, 0, 0.2));
+  --fast: 120ms ease-out;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+
+/* The same color as --diverge, for `rgba(var(--diverge-rgb), <opacity>)`. light-dark() cannot return a list of numbers. */
+:root { --diverge-rgb: 201, 61, 120; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --diverge-rgb: 221, 99, 150; } }
+:root[data-theme="dark"] { --diverge-rgb: 221, 99, 150; }
+
+@media (min-width: 1720px) { :root { --w-prompts: 296px; --w-xray: 440px; } }
