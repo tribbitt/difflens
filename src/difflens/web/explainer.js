@@ -568,11 +568,12 @@ FL.explain = (() => {
    */
   function failureReason(run) {
     const { error_code: code, message = "", details = {} } = run.error || {};
-    const side = failedSide(run, `${details.raw_error || ""}\n${message}`);
+    const text = `${details.raw_error || ""}\n${message}`;
+    const side = failedSide(run, text);
     const who = side ? `Model ${side.toUpperCase()}` : "a model";
     if (MODEL_FAILURES[code]) return upper(MODEL_FAILURES[code](who));
     if (FAILURES[code]) return FAILURES[code];
-    if (LOAD_ERROR.test(message)) return `${upper(who)} could not be loaded`;
+    if (LOAD_ERROR.test(text)) return `${upper(who)} could not be loaded`;
     return "The run stopped with an error";
   }
 
@@ -584,9 +585,9 @@ FL.explain = (() => {
    * "again" (nothing points at the setup, so run it again).
    */
   function failureKind(run) {
-    const { error_code: code, message = "" } = run.error || {};
+    const { error_code: code, message = "", details = {} } = run.error || {};
     if (MEMORY_FAILURES.has(code)) return "memory";
-    if (MODEL_FAILURES[code] || SETUP_FAILURES.has(code) || LOAD_ERROR.test(message)) return "models";
+    if (MODEL_FAILURES[code] || SETUP_FAILURES.has(code) || LOAD_ERROR.test(`${details.raw_error || ""}\n${message}`)) return "models";
     return "again";
   }
 
