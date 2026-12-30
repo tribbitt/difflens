@@ -547,7 +547,7 @@ FL.RunView = class RunView {
       this.promptBlock(p, format),
       this.checks(p),
       this.answers(p),
-      this.tokens.length ? this.tokenSection(p) : h("p", { class: "hint" }, this.run.mode === "results_diff" ? "Eval files have no token scores. Compare the models to get them." : "No token scores."));
+      this.tokens.length ? this.tokenSection(p) : h("p", { class: "hint tokens-block" }, this.run.mode === "results_diff" ? "Eval files have no token scores. Compare the models to get them." : "No token scores."));
   }
 
   /**
@@ -721,11 +721,11 @@ FL.RunView = class RunView {
   checks(p) {
     const { h, icon, explain, charts } = FL;
     const rows = explain.checkRows(p);
-    if (!rows.length) return h("p", { class: "hint" }, `No checks on this prompt.${this.isLiveHost ? " Pin it to add one." : ""}`);
+    if (!rows.length) return h("p", { class: "hint checks-block" }, `No checks on this prompt.${this.isLiveHost ? " Pin it to add one." : ""}`);
     const cell = (passed) => h("td", null, passed === null ? h("span", { class: "muted" }, "not run")
       : h("span", { class: `check ${passed ? "is-good" : "is-bad"}` }, icon(passed ? "check" : "close"), passed ? "Pass" : "Fail"));
     const head = (key) => h("th", null, h("span", { class: "check" }, charts.side(key), h("span", { class: "sr" }, `Model ${key.toUpperCase()}`)));
-    return h("section", { class: "block" },
+    return h("section", { class: "block checks-block" },
       h("table", { class: "checks" },
         h("thead", null, h("tr", null, h("th", null, h("span", { class: "check" }, "Checks")), head("a"), head("b"))),
         h("tbody", null, rows.map((row) => h("tr", { title: [row.name, row.detail].filter(Boolean).join(": ") }, h("td", null, row.asks), cell(row.a), cell(row.b))))));

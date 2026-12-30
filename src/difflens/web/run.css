@@ -127,13 +127,18 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 
 /* ---- one prompt */
 
-.detail { container: detail / inline-size; position: relative; display: flex; flex-direction: column; gap: 18px; padding: 18px var(--s5) 36px; overflow: auto; background: var(--bg-window); }
+/*
+ * Rhythm: 12px between the parts of the prompt's header, and 24px before each section (Checks, Answers, Token
+ * agreement), so the groups can be seen.
+ */
+.detail { container: detail / inline-size; position: relative; display: flex; flex-direction: column; gap: var(--s3); padding: var(--s4) var(--s5) 32px; overflow: auto; background: var(--bg-window); }
+.detail > :is(.checks-block, .answers-block, .tokens-block) { margin-top: var(--s3); }
 .detail > * { flex: none; }
 .detail > .empty { flex: 1; }
-/* Sticks to the top of the scrolling prompt, over the pane's 18px top padding. It spans the pane. */
+/* Sticks to the top of the scrolling prompt, over the pane's 16px top padding. It spans the pane. */
 .prompt-nav {
-  display: none; position: sticky; z-index: 2; top: -18px; align-items: center; gap: 2px; min-width: 0;
-  margin: -18px calc(-1 * var(--s5)) 0; padding: 6px var(--s5) 6px calc(var(--s5) - 6px);
+  display: none; position: sticky; z-index: 2; top: calc(-1 * var(--s4)); align-items: center; gap: 2px; min-width: 0;
+  margin: calc(-1 * var(--s4)) calc(-1 * var(--s5)) 0; padding: 6px var(--s5) 6px calc(var(--s5) - 6px);
   font-size: var(--fs-small); color: var(--ink-2); background: var(--bg-window); border-bottom: 1px solid var(--line);
 }
 .prompt-nav .btn-icon { width: 24px; height: 24px; }
@@ -143,7 +148,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .detail-title { min-width: 0; padding: 3px 0; font-size: var(--fs-title); line-height: 22px; overflow-wrap: anywhere; }
 .detail-head .btn { padding: 0 var(--s2); }
 .detail-head > .btn:last-child, .stepper { margin-right: calc(-1 * var(--s2)); } /* the icon ends at the edge of the text */
-.detail-tags { margin-top: -10px; }
+.detail-tags { margin-top: calc(-1 * var(--s2)); }
 /* One quiet line. It always shows, because the chat format alone can change every answer. */
 .format-note { display: flex; align-items: flex-start; gap: 6px; font-size: var(--fs-small); line-height: 18px; color: var(--ink-2); }
 .format-note .icon { width: 14px; height: 14px; margin-top: 2px; color: var(--warn); }
