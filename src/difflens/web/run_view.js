@@ -620,8 +620,9 @@ FL.RunView = class RunView {
     const reasoning = insights.reasoningHeadline(p);
     const mean = explain.promptLevel(p, this.run, this.state);
     const [writer, other] = this.side === "a" ? ["A", "B"] : ["B", "A"];
-    // Flat bars would only look like a fault. The text above says that nothing changed.
-    const isFlat = tokens.every((t) => this.levelOf(t).step === 0);
+    const levels = new Set(tokens.map((t) => this.levelOf(t).step));
+    // Flat bars would only look like a fault, and one bar is not a chart. The text above says what changed.
+    const isFlat = tokens.length < 2 || (levels.size === 1 && levels.has(0));
 
     this.trace = isFlat ? null : charts.klTrace(p, {
       selectedPos: this.state.pos, skipThink, levelOf: (t) => this.levelOf(t),
@@ -639,8 +640,9 @@ FL.RunView = class RunView {
 
     // One key for the chart and the text, next to the chart, because both use the same colors.
     const legend = h("div", { class: "legend" },
-      !isFlat && [["is-moderate", "Noticeable"], ["is-large", "Strong"], ["is-extreme", "Different choice"]].map(([cls, text]) => h("span", { class: "legend-item" }, h("i", { class: `swatch tok ${cls}` }), text)),
-      tokens.some((t) => insights.tokenKl(t) === null) && h("span", { class: "legend-item" }, h("i", { class: "swatch tok is-unknown" }), "Not measured"),
+      [[2, "is-moderate", "Noticeable"], [3, "is-large", "Strong"], [4, "is-extreme", "Different choice"]]
+        .filter(([step]) => levels.has(step)).map(([, cls, text]) => h("span", { class: "legend-item" }, h("i", { class: `swatch tok ${cls}` }), text)),
+      levels.has(null) && h("span", { class: "legend-item" }, h("i", { class: "swatch tok is-unknown" }), "Not measured"),
       steps > 0 && [
         !isFlat && h("span", { class: "legend-item", title: "The models put different tokens first" }, h("i", { class: "swatch is-flip-tick" }), "Flip"),
         h("span", { class: "legend-item" }, h("span", { class: "legend-rt" }, "Small text"), ` above: ${other}'s first choice`)]);
@@ -655,7 +657,7 @@ FL.RunView = class RunView {
           h("button", { type: "button", class: "btn btn-icon", title: "Jump to next token where models disagreed (n)", "aria-label": "Next flip", onclick: () => this.stepDisagreement(1) }, icon("chevron")))),
       h("p", { class: "guide-note" }, explain.lockstepContext(p, this.run)),
       reasoning && charts.headline(reasoning),
-      h("div", { class: "trace" }, h("div", { class: "trace-head" }, !isFlat && h("span", { class: "trace-title", title: scale }, "Difference by token"), legend), this.trace),
+      (this.trace || legend.childElementCount > 0) && h("div", { class: "trace" }, h("div", { class: "trace-head" }, this.trace && h("span", { class: "trace-title", title: scale }, "Difference by token"), legend), this.trace),
       this.momentsBox,
       this.stream,
       charts.guideNote("tokens"));
@@ -694,7 +696,7 @@ FL.RunView = class RunView {
     /** What a click does. An icon marks the tokens whose layers are saved. */
     const action = (entry) => (entry.isReady ? "Layer details saved — click to inspect" : this.canCompute ? "Load layers" : "Show the odds");
     FL.fill(this.momentsBox,
-      h("h4", null, "Biggest differences"), FL.charts.guideNote("moments"),
+      h("h4", null, "Biggest differences"), FL.charts.guideNote("moments"), h("span", { class: "hint xray-hint" }, "Click any token to X-ray it"),
       h("div", { class: "moment-list" }, list.map((entry, i) => {
         const { token: t, change } = entry;
         const pair = change === "flip" ? [FL.tokenChip(t.top1_text_a), h("span", { class: "muted" }, "→"), FL.tokenChip(t.top1_text_b)] : [FL.tokenChip(t.top1_text_a), h("span", { class: "tag" }, `${explain.percent(t.top1_prob_a)} → ${explain.percent(t.top1_prob_b)}`)];
