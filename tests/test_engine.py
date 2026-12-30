@@ -1630,3 +1630,41 @@ def test_sequential_mode_minimizes_model_reloads_and_matches_dual(
         assert seq_reb.continuation_b == dual_reb.continuation_b
     finally:
         eng_seq.unload()
+
+
+def test_forward_completion_logits_with_logits_to_keep_matches_full_forward_on_cpu(
+    tiny_checkpoints: dict[str, Path | int],
+) -> None:
+    """Lockstep forward with logits_to_keep is bit-identical to full forward on CPU and falls back cleanly."""
+    from difflens.engine.diff_engine import _forward_completion_logits, _supports_logits_to_keep
+    from difflens.engine.loader import load_model_pair
+
+    ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
+    handle = load_model_pair(ref_a, ref_a, dtype="fp32", device="cpu", sequential=True)
+    try:
+        with handle.use_model("a") as model:
+            prompt_ids = [1, 2, 3, 4, 5, 6]
+            comp_ids = [7, 8, 9, 10]
+            assert _supports_logits_to_keep(model)
+            fast = _forward_completion_logits(model, prompt_ids, comp_ids, torch.device("cpu"))
+            with torch.no_grad():
+                full = model(input_ids=torch.tensor([prompt_ids + comp_ids]), use_cache=False).logits[
+                    0, len(prompt_ids) - 1 : len(prompt_ids) - 1 + len(comp_ids), :
+                ].float()
+            assert torch.equal(fast, full)
+
+            # Fallback for a custom model without logits_to_keep parameter
+            class _NoKeepModel(torch.nn.Module):
+                def __init__(self, inner: torch.nn.Module) -> None:
+                    super().__init__()
+                    self.inner = inner
+
+                def forward(self, input_ids: torch.Tensor, use_cache: bool = False):
+                    return self.inner(input_ids=input_ids, use_cache=use_cache)
+
+            wrapped = _NoKeepModel(model)
+            assert not _supports_logits_to_keep(wrapped)
+            fallback = _forward_completion_logits(wrapped, prompt_ids, comp_ids, torch.device("cpu"))
+            assert torch.equal(fallback, full)
+    finally:
+        handle.unload()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import tempfile
 import time
@@ -472,6 +473,24 @@ def _plan_lockstep(
     return _LockstepPlan("none", ids_b, [])
 
 
+_LOGITS_TO_KEEP_SUPPORT: dict[type[Any], bool] = {}
+
+
+def _supports_logits_to_keep(model: nn.Module) -> bool:
+    """Return True if the underlying model's `forward()` explicitly declares `logits_to_keep`."""
+    base = _unwrap_peft_model(model)
+    cls = type(base)
+    cached = _LOGITS_TO_KEEP_SUPPORT.get(cls)
+    if cached is not None:
+        return cached
+    try:
+        supported = "logits_to_keep" in inspect.signature(base.forward).parameters
+    except (TypeError, ValueError):
+        supported = False
+    _LOGITS_TO_KEEP_SUPPORT[cls] = supported
+    return supported
+
+
 def _forward_completion_logits(
     model: nn.Module,
     prompt_ids: list[int],
@@ -481,22 +500,38 @@ def _forward_completion_logits(
     """Run exact raw-token-ID teacher-forcing and return completion logits `[T, V]` on float32 CPU.
 
     Excludes prompt template prefix positions: index `prompt_len - 1 + pos` predicts
-    `completion_ids[pos]`.
+    `completion_ids[pos]`. Uses `logits_to_keep` when supported to avoid materializing
+    prompt-prefix vocabulary logits on long prompts.
     """
     if not completion_ids or not prompt_ids:
         return torch.empty((0, 0), dtype=torch.float32)
 
     full_ids = prompt_ids + completion_ids
     input_ids = torch.tensor([full_ids], dtype=torch.long, device=device)
+    start = len(prompt_ids) - 1
+    end = start + len(completion_ids)
+    # Skip single-token completions so GEMM does not degrade to a different GEMV kernel,
+    # and skip length-1 prompts where logits_to_keep would keep the entire sequence anyway.
+    keep = len(completion_ids) + 1
+    use_keep = len(prompt_ids) > 1 and len(completion_ids) >= 2 and _supports_logits_to_keep(model)
     with torch.no_grad():
-        try:
-            outputs = model(input_ids=input_ids, use_cache=False)
-        except TypeError:
-            outputs = model(input_ids=input_ids)
+        outputs = None
+        if use_keep:
+            try:
+                outputs = model(input_ids=input_ids, use_cache=False, logits_to_keep=keep)
+            except TypeError:
+                outputs = None
+        if outputs is None:
+            try:
+                outputs = model(input_ids=input_ids, use_cache=False)
+            except TypeError:
+                outputs = model(input_ids=input_ids)
         logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
-        start = len(prompt_ids) - 1
-        end = start + len(completion_ids)
-        return logits[0, start:end, :].detach().to(device="cpu", dtype=torch.float32).clone()
+        if use_keep and int(logits.shape[1]) == keep:
+            sliced = logits[0, :-1, :]
+        else:
+            sliced = logits[0, start:end, :]
+        return sliced.detach().to(device="cpu", dtype=torch.float32).clone()
 
 
 def _estimate_noise_floor(
