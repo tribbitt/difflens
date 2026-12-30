@@ -77,6 +77,7 @@ test("an unfinished run counts against its plan", () => {
   assert.equal(row("failed", 2, 15), "Run failed · 2 of 15 done");
   assert.equal(row("failed", 0, 15, { message: "CUDA out of memory. Tried to allocate 2 GiB" }), "Out of GPU memory");
   assert.equal(row("failed", 0, 15, {}, "MODEL_NOT_FOUND"), "A model was not found");
+  assert.equal(row("failed", 0, 15, {}, "MODEL_ACCESS_DENIED"), "No access to a model");
 });
 
 test("diffText keeps the whole text of both sides", () => {

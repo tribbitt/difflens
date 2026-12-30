@@ -639,7 +639,7 @@ FL.explain = (() => {
   function failedRow(row, done) {
     const { message = "", total_prompts: planned = 0 } = row.progress || {};
     const code = row.error_code || (/out of memory/i.test(message) ? "OUT_OF_MEMORY" : /^model not found/i.test(message) ? "MODEL_NOT_FOUND" : null);
-    const reason = FAILURES[code] || MODEL_FAILURES[code] || (LOAD_ERROR.test(message) ? "A model could not be loaded" : "Run failed");
+    const reason = FAILURES[code] || (MODEL_FAILURES[code] && upper(MODEL_FAILURES[code]("a model"))) || (LOAD_ERROR.test(message) ? "A model could not be loaded" : "Run failed");
     return done ? `${reason} · ${done} of ${Math.max(planned, done)} done` : reason;
   }
 
