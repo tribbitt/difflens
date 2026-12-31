@@ -79,8 +79,9 @@ difflens measure score <run_id> scores.jsonl --json
 
 - `--rule` scores at once: `words`, `characters`, `count:REGEX`, `number:REGEX`, `json`, `no_loop`, `contains:TEXT`, `not_contains:TEXT`, `regex:REGEX`.
 - `--ask` waits for you. `next` gives `questions` and up to 20 `answers`, and does not say which model wrote them. Read each answer, and
-  write one line for each of its `measures`: `{"key": "...", "measure": "polite", "value": 4, "why": "..."}`. Use `true` or `false`
-  for yes or no. After `score`, run `next` again until `answers` is empty.
+  write one line for each of its `measures`: `{"key": "...", "measure": "polite", "value": 4, "why": "..."}`. A label must
+  be exactly one of `choices`. Use `true` or `false` for yes or no. If `remaining` was not 0, run `next` again after `score`.
+- In a `summary`, `a` is Model A and `b` is Model B: the mean, the share of yes from 0 to 1, or the count of each label.
 - Score all answers with the same standard, from the text alone. Do not open the run to see which model wrote one.
 - For your own metric, leave out `--rule` and `--ask`, and give `prompt_id`, `side` (`a` or `b`), `measure`, and `value` on each line.
 - Set `--better` only if the user has a clear preference. Without it, a difference counts as `changed`, not `worse`.

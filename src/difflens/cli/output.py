@@ -104,10 +104,10 @@ def measure_line(measure: Measure) -> str:
     return f"{measure.name}: {', '.join(parts) or 'nothing to compare'}"
 
 
-def measure_summaries(bundle: RunBundle, top_n: int = 5) -> list[dict[str, Any]]:
+def measure_summaries(measures: list[Measure], top_n: int = 5) -> list[dict[str, Any]]:
     """Each measure with its totals, and the prompts to look at first."""
     out = []
-    for m in bundle.measures:
+    for m in measures:
         spec = m.model_dump(exclude={"values", "summary"}, exclude_none=True)
         moved = [pid for change in ("worse", "changed") for pid, v in m.values.items() if v.change == change]
         out.append({**spec, "summary": m.summary.model_dump(), "moved_prompt_ids": moved[:top_n]})
@@ -197,7 +197,7 @@ def format_run_summary_json(
         "model_a": bundle.model_a.raw,
         "model_b": bundle.model_b.raw,
         "verdict": bundle.verdict,
-        "measures": measure_summaries(bundle),
+        "measures": measure_summaries(bundle.measures),
         "coverage": bundle.coverage.model_dump(exclude={"unmatched"}),
         "untested_note": bundle.coverage.untested_note,
         "noise_floor_kl": round(bundle.noise_floor_kl, 5),

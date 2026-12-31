@@ -57,7 +57,9 @@ def test_rule_measure_has_values_at_once(run_id: str) -> None:
 
 
 def test_agent_scores_every_answer_without_seeing_the_model(run_id: str) -> None:
+    _json("measure", "add", run_id, "length", "--rule", "words")
     _, out = _json("measure", "add", run_id, "polite", *POLITE)
+    assert [m["name"] for m in out["measures"]] == ["polite"], "only the measure that changed"
     assert out["next_actions"][0] == f"difflens measure next {run_id} --json"
     assert _json("show", run_id)[1]["next_actions"][0] == out["next_actions"][0]
 

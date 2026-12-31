@@ -40,19 +40,21 @@ def _next_actions(bundle: RunBundle) -> list[str]:
     return actions
 
 
-def _report(bundle: RunBundle, *, json_output: bool, **fields: Any) -> None:
+def _report(bundle: RunBundle, names: set[str] | None = None, *, json_output: bool, **fields: Any) -> None:
+    """Print the measures that a command changed, or all of them."""
+    changed = [m for m in bundle.measures if names is None or m.name.casefold() in names]
     if json_output:
         emit_json(
             {
                 "ok": True,
                 "run_id": bundle.run_id,
                 **fields,
-                "measures": measure_summaries(bundle),
+                "measures": measure_summaries(changed),
                 "next_actions": _next_actions(bundle),
             }
         )
         return
-    for m in bundle.measures:
+    for m in changed:
         console.print(f"  {measure_line(m)}", markup=False, soft_wrap=True)
     if any(m.rule is None and m.summary.missing for m in bundle.measures):
         console.print(f"  Next: {command_line('measure', 'next', bundle.run_id)}", markup=False, soft_wrap=True)
@@ -98,7 +100,7 @@ def cmd_add(
                 json_output=json_output,
                 suggested_command="difflens measure add --help",
             )
-        _report(bundle, json_output=json_output, added=measure.name)
+        _report(bundle, {measure.name.casefold()}, json_output=json_output, added=measure.name)
 
 
 def cmd_next(
@@ -192,7 +194,7 @@ def cmd_score(
                 json_output=json_output,
                 suggested_command=command_line("measure", "next", run_id, "--json"),
             )
-        _report(bundle, json_output=json_output, saved=len(rows))
+        _report(bundle, {row["measure"].strip().casefold() for row in rows}, json_output=json_output, saved=len(rows))
 
 
 def cmd_remove(
