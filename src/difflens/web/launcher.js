@@ -14,6 +14,8 @@ FL.Launcher = class Launcher {
     code_debug: "Debugging", conciseness: "Short answers", planning: "Planning",
   };
   static MAX_PAIRS = 2; // more would cut the names
+  /** Two small open models, for a machine with none: 269 MB each. */
+  static EXAMPLE = ["HuggingFaceTB/SmolLM2-135M", "HuggingFaceTB/SmolLM2-135M-Instruct"];
 
   constructor(root, app) {
     this.root = root;
@@ -444,6 +446,7 @@ FL.Launcher = class Launcher {
     } catch {
       return; // the page works without this list
     }
+    if (!models.length && !this.isEmptyMachine) { this.isEmptyMachine = true; this.renderPairs(); }
     if (JSON.stringify(models) === JSON.stringify(this.models)) return;
     this.models = models;
     for (const model of this.models) this.known.set(model.ref, model);
@@ -458,7 +461,7 @@ FL.Launcher = class Launcher {
     this.renderPairs();
   }
 
-  /** The last pairs of models that still exist. A click fills both models, and Enter then starts. */
+  /** The last pairs of models that still exist, or an example on a machine with no models. A click fills both models, and Enter then starts. */
   renderPairs() {
     const { h } = FL;
     const { el } = this;
@@ -469,6 +472,8 @@ FL.Launcher = class Launcher {
       const ids = [idOf(a), idOf(b)];
       if (mode !== "results_diff" && ids.every((id) => known.has(id)) && !pairs.has(ids.join("\n"))) pairs.set(ids.join("\n"), [a, b]);
     }
+    const isExample = Boolean(this.isEmptyMachine && !this.models.length && !this.runs.length);
+    if (isExample) pairs.set("", FL.Launcher.EXAMPLE);
     const pick = async (a, b) => {
       [el.modelA.value, el.modelB.value] = (await Promise.all([this.fullRef(a), this.fullRef(b)])).map((ref) => this.listed(ref));
       this.changed();
@@ -477,9 +482,10 @@ FL.Launcher = class Launcher {
     const side = (letter) => h("span", { class: `side is-${letter}`, "aria-hidden": "true" }, letter.toUpperCase());
     el.pairs.hidden = pairs.size === 0;
     el.lead.hidden = pairs.size > 0;
-    FL.fill(el.pairs, h("span", { class: "hint" }, "Recent"), h("div", { class: "pair-list" }, [...pairs.values()].slice(0, FL.Launcher.MAX_PAIRS).map(([a, b]) =>
+    FL.fill(el.pairs, h("span", { class: "hint" }, isExample ? "Try" : "Recent"), h("div", { class: "pair-list" }, [...pairs.values()].slice(0, FL.Launcher.MAX_PAIRS).map(([a, b]) =>
       h("button", { type: "button", class: "pick pair-pick", title: `${idOf(a)} → ${idOf(b)}`, onclick: () => pick(a, b) },
-        side("a"), h("span", { class: "truncate" }, FL.modelName(a, b)), side("b"), h("span", { class: "truncate" }, FL.modelName(b, a))))));
+        side("a"), h("span", { class: "truncate" }, FL.modelName(a, b)), side("b"), h("span", { class: "truncate" }, FL.modelName(b, a)))),
+      isExample && h("span", { class: "hint" }, "540 MB download")));
   }
 
   /** True for a Hugging Face model whose files are not all here, so the setup check could not read them. */

@@ -2743,3 +2743,18 @@ def test_remote_doctor_finds_uv_tool_python_with_precedence(tmp_path: Path) -> N
     assert (
         _run_doctor(home_default, {"UV_TOOL_DIR": str(uv_dir)})["python_path"] == "home_dot_venv"
     )
+
+
+def test_model_catalog_finds_the_same_cache_as_huggingface_hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from difflens.model_catalog import _hub_dir
+
+    for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert _hub_dir() == tmp_path / ".cache" / "huggingface" / "hub"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert _hub_dir() == tmp_path / "xdg" / "huggingface" / "hub"
+    monkeypatch.setenv("HF_HOME", "$HOME/hf")
+    assert _hub_dir() == tmp_path / "hf" / "hub"
+    monkeypatch.setenv("HF_HUB_CACHE", "~/hub")
+    assert _hub_dir() == tmp_path / "hub"

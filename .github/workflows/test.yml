@@ -1,0 +1,38 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv venv --python 3.12
+      - run: uv pip install --torch-backend cpu -e ".[ml,dev]"
+      - run: .venv/bin/python -m pytest -q
+
+  # The way a new user does it: a machine without DiffLens, the installer, and a first comparison.
+  install:
+    # A minute on macOS costs ten minutes of a private repository, so that one runs only by hand.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "macos-15"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./install.sh
+      - run: ~/.local/bin/difflens doctor
+      - run: ~/.local/bin/difflens diff HuggingFaceTB/SmolLM2-135M HuggingFaceTB/SmolLM2-135M-Instruct --max-tokens 8 --dtype fp32

@@ -152,6 +152,10 @@ test("live progress of one model at a time is said from its fields, and the bar 
   assert.deepEqual(line({ ...pass2, message: "Could not run prompt 3/15 (p3)" }), { stage: "Step 2 of 2", message: "Could not run a prompt" });
   assert.deepEqual(line({ stage: "loading", message: "Loading Model B...", total_prompts: 15, side: "b" }), { stage: "Loading Model B", message: "" });
   assert.deepEqual(line({ stage: "internals", message: "Capturing X-ray internals (Model B) for 4 token(s)...", completed_prompts: 15, total_prompts: 15, side: "b" }), { stage: "Saving Model B's layers", message: "4 tokens" });
+  const download = { stage: "loading", message: "Downloading Model A...", total_prompts: 15, side: "a", downloaded_bytes: 126e6, download_bytes: 269e6 };
+  assert.deepEqual(line(download), { stage: "Downloading Model A", message: "126 of 269 MB" });
+  assert.equal(line({ ...download, download_bytes: 14.2e9 }).message, "0.1 of 14.2 GB");
+  assert.equal(line({ ...download, download_bytes: null }).message, "126 MB");
 
   // Older and remote workers send none of the fields: as before, and never the raw text of a pass.
   assert.deepEqual(line({ stage: "loading", message: "Loading models and tokenizers..." }), { stage: "Loading the models", message: "" });

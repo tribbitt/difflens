@@ -140,10 +140,16 @@ def _inspect_folder(folder: Path, *, config: Any = _UNSET) -> dict[str, Any]:
 
 
 def _hub_dir() -> Path:
+    """Where huggingface_hub keeps its models. The rules are the same as there."""
+
+    def folder(text: str) -> Path:
+        return Path(os.path.expandvars(text)).expanduser()
+
     cache = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
     if cache:
-        return Path(cache).expanduser()
-    return Path(os.environ.get("HF_HOME") or "~/.cache/huggingface").expanduser() / "hub"
+        return folder(cache)
+    home = os.environ.get("HF_HOME")
+    return (folder(home) if home else folder(os.environ.get("XDG_CACHE_HOME") or "~/.cache") / "huggingface") / "hub"
 
 
 def _snapshot(repo_dir: Path, revision: str | None = None) -> tuple[Path, bool] | None:

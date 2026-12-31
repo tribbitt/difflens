@@ -9,28 +9,24 @@ You can use it as a desktop app, in a browser, or from the command line. Runs st
 
 ## Install
 
-You need macOS or Linux, Python 3.11 or later, and [uv](https://docs.astral.sh/uv/).
+On a Mac with Apple silicon and macOS 14 or later, or on Linux, paste this in a terminal:
 
 ```bash
-git clone https://github.com/tribbitt/difflens.git
-cd difflens
-uv venv --python 3.12
-source .venv/bin/activate
-uv pip install -e ".[ml]"
-difflens doctor
+curl -LsSf https://raw.githubusercontent.com/tribbitt/difflens/main/install.sh | sh
 ```
 
-`difflens doctor` says if torch, transformers, and a GPU are ready. An NVIDIA GPU or Apple silicon is best. The CPU works, but it
-is slow. If you only want to compare saved outputs, `uv pip install -e .` is enough, and leaves out torch.
+It gets everything DiffLens needs: [uv](https://docs.astral.sh/uv/) if you do not have it, and a Python and PyTorch that only DiffLens
+uses. You need about 2 GB of disk space, and
+no admin password. Run the same line again to update.
 
-## First comparison in the app
+Then open **DiffLens** from Spotlight, or from the application menu on Linux.
 
-```bash
-difflens
-```
+To remove it: `uv tool uninstall difflens`, and move DiffLens from the `Applications` folder in your home folder to the Trash. If
+your shell does not find `uv`, it is in `~/.local/bin`. On Linux, also delete `~/.local/share/applications/difflens.desktop`.
 
-This opens a window. On a machine with no screen, it starts a server and prints an address. `difflens --browser` uses your
-browser. On macOS, `difflens install-app` puts DiffLens in `~/Applications`.
+Windows does not work yet. [docs/windows.md](docs/windows.md) lists what is missing.
+
+## First comparison
 
 ![The model picker: Model A is set, and a search shows the models on this machine](docs/picker.png)
 
@@ -40,9 +36,14 @@ browser. On macOS, `difflens install-app` puts DiffLens in `~/Applications`.
    two different chat formats.
 3. Press Compare. The prompts that got worse come first.
 
-To try it with two small models (about 270 MB each), type `HuggingFaceTB/SmolLM2-135M` and `HuggingFaceTB/SmolLM2-135M-Instruct`.
+If you have no models yet, the page offers two small ones to try (540 MB together). Any other model from Hugging Face works, too: type
+its name, such as `HuggingFaceTB/SmolLM2-135M`.
 
-## First comparison in the terminal
+On a machine with no screen, `difflens` starts a server and prints an address to open in a browser.
+
+## In the terminal
+
+The app is enough for all of this page. For scripts, there is also a `difflens` command in `~/.local/bin`:
 
 ```bash
 difflens check HuggingFaceTB/SmolLM2-135M HuggingFaceTB/SmolLM2-135M-Instruct
@@ -103,8 +104,8 @@ difflens doctor gpu-box
 difflens diff gpu-box:runs/base gpu-box:runs/new
 ```
 
-The run happens on that machine, and the results come back to yours. Install DiffLens there too, in `~/.venv`, in `~/venv`, or for
-the `python3` on its PATH. `doctor` shows which Python it found. Both models must be on the same machine: DiffLens does not copy
+The run happens on that machine, and the results come back to yours. Install DiffLens there too, with the same line as above, in
+`~/.venv`, in `~/venv`, or for the `python3` on its PATH. `doctor` shows which Python it found. Both models must be on the same machine: DiffLens does not copy
 weights.
 
 ## Outputs you already have
@@ -164,9 +165,16 @@ The second one saves it as `SKILL.md`. Most commands take `--json`, and their ou
 ## Development
 
 ```bash
+git clone https://github.com/tribbitt/difflens.git
+cd difflens
+uv venv --python 3.12
+source .venv/bin/activate
 uv pip install -e ".[ml,dev]"
 python -m pytest
+difflens
 ```
+
+`./install.sh` in this folder installs your copy as the app.
 
 The tests make their own tiny models and need no GPU. The web page in `src/difflens/web` is plain JavaScript and CSS, with no build
 step.
@@ -174,6 +182,7 @@ step.
 | Path | What it does |
 | --- | --- |
 | `cli.py`, `api.py`, `desktop.py` | The command line, the local server, and the window |
+| `app_install.py`, `../../install.sh` | What makes it an app of the system |
 | `web/` | The page, and the parts that the HTML report shares with it |
 | `preflight.py` | Checks of the model files before weights load |
 | `model_catalog.py`, `input_files.py` | The models, suites, and eval files on this machine, for the pickers |

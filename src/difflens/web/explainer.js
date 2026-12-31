@@ -623,6 +623,13 @@ FL.explain = (() => {
     return Math.min(1, Math.max(0, share));
   }
 
+  /** "126 of 269 MB", or only what is done if the total is not known. */
+  function amount(done, total) {
+    const [unit, name] = Math.max(done, total || 0) >= 1e9 ? [1e9, "GB"] : [1e6, "MB"];
+    const text = (bytes) => (bytes / unit).toFixed(unit === 1e9 ? 1 : 0);
+    return `${text(done)} ${total ? `of ${text(total)} ` : ""}${name}`;
+  }
+
   /**
    * What a live run does, as `{ stage, message }`: the stage in a few words, and the step in plain words or empty.
    * `run` names a prompt by its first words and not by its ID.
@@ -631,7 +638,9 @@ FL.explain = (() => {
     const p = progress || {};
     const model = p.side === "a" || p.side === "b" ? `Model ${p.side.toUpperCase()}` : null;
     const message = p.stage === "completed" ? "" : progressMessage(p.message, run);
-    if (model && p.stage === "loading") return { stage: `Loading ${model}`, message: "" };
+    if (model && p.stage === "loading") {
+      return p.downloaded_bytes > 0 ? { stage: `Downloading ${model}`, message: amount(p.downloaded_bytes, p.download_bytes) } : { stage: `Loading ${model}`, message: "" };
+    }
     if (model && p.stage === "internals") {
       const count = String(p.message ?? "").match(/ for (?:top )?(\d+) /)?.[1];
       return { stage: `Saving ${model}'s layers`, message: count ? plural(Number(count), "token") : "" };

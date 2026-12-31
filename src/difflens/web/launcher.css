@@ -83,7 +83,7 @@
 .pick:hover { color: var(--ink); background: var(--bg-hover); border-color: var(--line-strong); }
 .pairs { display: flex; gap: var(--s2); min-width: 0; }
 .pairs > .hint { flex: none; line-height: 24px; }
-.pair-list { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.pair-list { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .pairs[hidden] { display: none; }
 .pair-pick { display: inline-flex; max-width: 100%; align-items: center; gap: 6px; padding: 0 10px 0 4px; }
 .pair-pick .side:not(:first-child) { margin-left: var(--s1); }
