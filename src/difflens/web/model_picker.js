@@ -115,6 +115,7 @@ FL.ModelPicker = class ModelPicker {
     Object.assign(this, { label, source, placeholder, hint, onPick, onEnter });
     this.id = `picker-${++ModelPicker.count}`;
     this.ref = "";
+    this.facts = { line: [], isBad: false }; // what `show` got for the line under the name
     this.isOpen = false;
     this.isTyped = false; // the text comes from the keyboard or a paste, and not from a click on a folder
     this.view = "models"; // or "hosts"
@@ -237,7 +238,7 @@ FL.ModelPicker = class ModelPicker {
 
   /** Show a model. `line` goes under the name, `more` is only in the hover text, and `isBad` marks a problem. */
   show(ref, line = [], { isBad = false, more = [] } = {}) {
-    const { input, factsLine } = this;
+    const { input } = this;
     this.ref = ref;
     const name = this.nameOf(ref);
     this.field.title = [ref, more.join(" · ")].filter(Boolean).join("\n");
@@ -249,8 +250,16 @@ FL.ModelPicker = class ModelPicker {
     if (this.clearButton) this.clearButton.hidden = !ref;
     input.placeholder = this.isOpen && name ? name : this.placeholder;
     if (!this.isOpen && input.value !== name) input.value = name;
-    FL.fill(factsLine, ref ? line : this.hint);
-    factsLine.classList.toggle("is-bad", isBad);
+    this.facts = { line, isBad };
+    this.showFacts();
+  }
+
+  /** The line under the name is about the chosen model, so with other text in the box it is the hint. */
+  showFacts() {
+    const { line, isBad } = this.facts;
+    const isShown = Boolean(this.ref) && !(this.isOpen && this.input.value);
+    FL.fill(this.factsLine, isShown ? line : this.hint);
+    this.factsLine.classList.toggle("is-bad", isShown && isBad);
   }
 
   async copy() {
@@ -309,6 +318,7 @@ FL.ModelPicker = class ModelPicker {
     this.input.removeAttribute("aria-activedescendant");
     this.input.placeholder = this.placeholder;
     this.input.value = this.nameOf(this.ref);
+    this.showFacts();
   }
 
   /** The user went to another control. A path or a name that was typed in full is a choice. Search words are not. */
@@ -369,6 +379,7 @@ FL.ModelPicker = class ModelPicker {
     const marked = keep ? this.rows[this.at]?.key : undefined;
     this.turn = {};
     clearTimeout(this.timer);
+    this.showFacts();
     const { message = null, isBad = false, groups, first = groups.some((g) => g.rows.length) ? 0 : -1 } = this.view === "hosts" ? this.hostGroups() : isKnown ? this.folderGroups(where) : this.searchGroups(text, where);
     this.say(message, isBad);
     this.render(groups);
