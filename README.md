@@ -190,3 +190,7 @@ step.
 | `prompts.py`, `specs.py`, `schemas.py` | How suites, models, and runs are written and read |
 | `model_catalog.py`, `input_files.py` | The models, suites, and eval files on this machine, for the pickers |
 | `remote/`, `jobs.py`, `storage.py` | SSH, background runs, and saved runs |
+
+## License
+
+[MIT](LICENSE)
