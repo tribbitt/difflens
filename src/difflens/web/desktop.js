@@ -24,9 +24,6 @@ FL.desktop = (() => {
       else window.addEventListener("pywebviewready", () => fn(), { once: true });
     },
 
-    isDesktop: async () => (await call("is_desktop")) === true,
-    /** `{ platform, desktop, version }` */
-    getPlatform: () => call("get_platform"),
     /** Absolute path of a folder. */
     pickDirectory: (title = "Select Checkpoint Folder", startDir = null) => call("pick_directory", title, startDir),
     /** Absolute path of a file. `fileTypes` entries look like "JSON Lines (*.jsonl;*.json)". */
@@ -37,9 +34,5 @@ FL.desktop = (() => {
     setTheme: (theme) => call("set_theme", theme),
     /** What a double click on a title bar does. The bridge follows the macOS setting: zoom, minimize, or nothing. */
     zoomWindow: () => call("titlebar_double_click"),
-    /** Open a web page in the default browser. Resolves to false if the URL is not allowed. */
-    openExternal: (url) => call("open_external", url),
-    /** Resolves to false if the path does not exist or the platform is not macOS. */
-    revealInFinder: (path) => call("reveal_in_finder", path),
   };
 })();

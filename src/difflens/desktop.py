@@ -16,12 +16,11 @@ import threading
 import time
 import traceback
 import urllib.request
-import webbrowser
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode
 
 from difflens import EXIT_OK, EXIT_RUNTIME_ERROR, __version__
 from difflens.api import create_app, unload_active_engine
@@ -227,17 +226,6 @@ class _MacosBounds:
 # ---------------------------------------------------------------------------
 
 
-def _is_web_url(url: Any) -> bool:
-    # urlsplit() drops tabs and newlines, so look for them first.
-    if not isinstance(url, str) or re.search(r"[\s\x00-\x1f\x7f]", url):
-        return False
-    try:
-        parts = urlsplit(url)
-        return parts.scheme in {"http", "https"} and bool(parts.hostname)
-    except ValueError:
-        return False
-
-
 def _dialog_directory(start_dir: str | None) -> str:
     """Return the nearest existing folder for a dialog, or "" for the system default."""
     if not start_dir:
@@ -273,9 +261,6 @@ class DesktopBridge:
 
     def is_desktop(self) -> bool:
         return True
-
-    def get_platform(self) -> dict[str, Any]:
-        return {"platform": sys.platform, "desktop": True, "version": __version__}
 
     def pick_directory(self, title: str = "Select Checkpoint Folder", start_dir: str | None = None) -> str | None:
         """Ask for a folder. pywebview has no dialog title option, so `title` is not shown."""
@@ -338,24 +323,6 @@ class DesktopBridge:
         from PyObjCTools import AppHelper
 
         AppHelper.callAfter(_run_macos_titlebar_double_click, self._window)
-
-    def open_external(self, url: str) -> bool:
-        """Open an `http` or `https` URL in the default browser."""
-        return _is_web_url(url) and bool(webbrowser.open(url))
-
-    def reveal_in_finder(self, path: str) -> bool:
-        """Select an existing absolute path in Finder. Returns False on other platforms."""
-        if sys.platform != "darwin" or not isinstance(path, str):
-            return False
-        try:
-            target = Path(path).expanduser()
-            # An absolute path starts with "/", so `open` can never read it as an option.
-            if not target.is_absolute() or not target.exists():
-                return False
-            result = subprocess.run(["/usr/bin/open", "-R", str(target)], capture_output=True, timeout=10, check=False)
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            return False
-        return result.returncode == 0
 
 
 # ---------------------------------------------------------------------------

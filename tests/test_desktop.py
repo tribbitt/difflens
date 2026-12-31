@@ -273,15 +273,12 @@ def test_macos_screens_are_converted_to_top_left_origin(monkeypatch: pytest.Monk
 def test_bridge_exposes_only_the_contract() -> None:
     public = {name for name in dir(DesktopBridge()) if not name.startswith("_")}
     assert public == {
-        "is_desktop", "get_platform", "pick_directory", "pick_file",
-        "save_file", "set_title", "set_theme", "titlebar_double_click", "open_external", "reveal_in_finder",
+        "is_desktop", "pick_directory", "pick_file", "save_file", "set_title", "set_theme", "titlebar_double_click",
     }  # fmt: skip
 
 
-def test_bridge_platform_and_title() -> None:
+def test_bridge_title() -> None:
     bridge, window = _bridge()
-    assert bridge.is_desktop() is True
-    assert bridge.get_platform() == {"platform": sys.platform, "desktop": True, "version": desktop.__version__}
     bridge.set_title("b vs a - DiffLens")
     bridge.set_title("  ")
     assert window.titles == ["b vs a - DiffLens", "DiffLens"]
@@ -370,47 +367,6 @@ def test_only_one_dialog_at_a_time() -> None:
     window.create_file_dialog = busy_dialog  # type: ignore[method-assign]
     assert bridge.pick_directory() == "/models/a"
     assert inner == [None]
-
-
-@pytest.mark.parametrize("url", ["https://huggingface.co/a?b=c#d", "http://127.0.0.1:8000/"])
-def test_open_external_accepts_web_urls(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
-    opened: list[str] = []
-    monkeypatch.setattr(desktop.webbrowser, "open", lambda u: opened.append(u) or True)
-    assert DesktopBridge().open_external(url) is True
-    assert opened == [url]
-
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        "file:///etc/passwd", "javascript:alert(1)", "java\nscript:alert(1)", "ftp://host/x", "data:text/html,x",
-        "https://", "https:///path", "http://[::1", "//host/x", "example.com", "-a Calculator", "",
-        "https://host/a b", " https://host", "https://host/\n-a", None, 7, ["https://host"],
-    ],
-)  # fmt: skip
-def test_open_external_rejects_other_input(monkeypatch: pytest.MonkeyPatch, url: Any) -> None:
-    monkeypatch.setattr(desktop.webbrowser, "open", lambda u: pytest.fail(f"opened {u!r}"))
-    assert DesktopBridge().open_external(url) is False
-
-
-def test_reveal_in_finder_checks_the_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    commands: list[list[str]] = []
-
-    def fake_run(cmd: list[str], **_: Any) -> SimpleNamespace:
-        commands.append(cmd)
-        return SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(desktop.subprocess, "run", fake_run)
-    monkeypatch.setattr(sys, "platform", "darwin")
-    reveal = DesktopBridge().reveal_in_finder
-    for bad in ("", "relative/x", "-R", "/no/such/path", "/tmp\x00/x", None):
-        assert reveal(bad) is False  # type: ignore[arg-type]
-    assert commands == []
-    assert reveal(str(tmp_path)) is True
-    assert commands == [["/usr/bin/open", "-R", str(tmp_path)]]
-
-    monkeypatch.setattr(sys, "platform", "linux")
-    assert reveal(str(tmp_path)) is False
 
 
 # ---------------------------------------------------------------------------
