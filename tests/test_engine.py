@@ -8,6 +8,7 @@ import shutil
 import warnings
 import weakref
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -1737,7 +1738,7 @@ def test_sequential_mode_minimizes_model_reloads_and_matches_dual(
     try:
         # 1. top_n_internals=0: 2 loads (B, then A)
         loads.clear()
-        b0 = eng_seq.run_diff(prompts, sampling=sampling, top_n_internals=0)
+        eng_seq.run_diff(prompts, sampling=sampling, top_n_internals=0)
         assert len(loads) == 2
 
         # 2. top_n_internals=1: 3 loads (B, A, B) — or 2 if B already loaded (here A was loaded -> B, A, B = 3)

@@ -922,7 +922,7 @@ def _inspect_local_checkpoint_detailed(
         for idx_name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
             idx_data = _read_json_if_exists(p / idx_name)
             if idx_data and isinstance(idx_data.get("weight_map"), dict):
-                referenced = sorted(set(str(v) for v in idx_data["weight_map"].values()))
+                referenced = sorted({str(v) for v in idx_data["weight_map"].values()})
                 for shard_name in referenced:
                     if not (p / shard_name).is_file():
                         extras.missing_shards.append(shard_name)
@@ -1179,7 +1179,7 @@ def _normalize_token_id_set(val: int | list[int] | None) -> list[int] | None:
     if val is None:
         return None
     if isinstance(val, list):
-        return sorted(set(int(x) for x in val))
+        return sorted({int(x) for x in val})
     return [int(val)]
 
 

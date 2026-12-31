@@ -373,7 +373,7 @@ def _acquire_lease_guarded(
                     pass
                 continue
 
-            raise LeaseConflictError(gpu_key, holder)
+            raise LeaseConflictError(gpu_key, holder) from None
 
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:

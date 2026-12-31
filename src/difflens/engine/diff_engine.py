@@ -1017,10 +1017,10 @@ def _summarize_block_dla(block_dla: list[LayerDLAPoint], *, shift: float) -> tup
     if not any(t * direction > 0 for t in totals):
         direction = -direction
     pushes = [t * direction for t in totals]
-    peak = max(range(len(pushes)), key=lambda l: pushes[l])
-    band = [l for l in (peak - 1, peak, peak + 1) if 0 <= l < len(pushes) and pushes[l] >= 0.35 * pushes[peak]]
+    peak = max(range(len(pushes)), key=lambda idx: pushes[idx])
+    band = [idx for idx in (peak - 1, peak, peak + 1) if 0 <= idx < len(pushes) and pushes[idx] >= 0.35 * pushes[peak]]
 
-    points = [block_dla[l] for l in band]
+    points = [block_dla[idx] for idx in band]
     comp = _dla_component_label(
         sum(p.attn_delta_logit or 0.0 for p in points),
         sum(p.mlp_delta_logit or 0.0 for p in points),
@@ -1029,13 +1029,13 @@ def _summarize_block_dla(block_dla: list[LayerDLAPoint], *, shift: float) -> tup
     )
     band_str = f"L{band[0]}" if len(band) == 1 else f"L{band[0]}-L{band[-1]}"
     toward, against = "toward Model B's choice", "against Model B's choice"
-    share_pct = sum(pushes[l] for l in band) / total_abs * 100.0
+    share_pct = sum(pushes[idx] for idx in band) / total_abs * 100.0
     summary = (
         f"Peak: {band_str} {comp} pushes {toward if direction > 0 else against} "
-        f"({sum(totals[l] for l in band):+.2f} logit, {share_pct:.0f}% of all block movement)"
+        f"({sum(totals[idx] for idx in band):+.2f} logit, {share_pct:.0f}% of all block movement)"
     )
 
-    opposing = min(range(len(pushes)), key=lambda l: pushes[l])
+    opposing = min(range(len(pushes)), key=lambda idx: pushes[idx])
     if pushes[opposing] <= -0.35 * pushes[peak]:
         p = block_dla[opposing]
         opp_comp = _dla_component_label(p.attn_delta_logit or 0.0, p.mlp_delta_logit or 0.0, -direction, _seq_label([p]))
@@ -1273,9 +1273,9 @@ def _assemble_token_internals(
 
     delta_logit_lens: list[LayerLensPoint] = []
     if lens_available:
-        for l in range(num_layers):
-            lla = torch.nan_to_num(data_a.layer_logits[l].float(), nan=0.0, posinf=1e4, neginf=-1e4)
-            llb = torch.nan_to_num(data_b.layer_logits[l].float(), nan=0.0, posinf=1e4, neginf=-1e4)
+        for layer_idx in range(num_layers):
+            lla = torch.nan_to_num(data_a.layer_logits[layer_idx].float(), nan=0.0, posinf=1e4, neginf=-1e4)
+            llb = torch.nan_to_num(data_b.layer_logits[layer_idx].float(), nan=0.0, posinf=1e4, neginf=-1e4)
             la_ta = float(lla[token_a_id].item()) if token_a_id < lla.shape[0] else 0.0
             la_tb = float(lla[token_b_id].item()) if token_b_id < lla.shape[0] else 0.0
             lb_ta = float(llb[token_a_id].item()) if token_a_id < llb.shape[0] else 0.0
@@ -1291,7 +1291,7 @@ def _assemble_token_internals(
 
             delta_logit_lens.append(
                 LayerLensPoint(
-                    layer=l,
+                    layer=layer_idx,
                     logit_a_token_a=round(la_ta, 4),
                     logit_a_token_b=round(la_tb, 4),
                     logit_b_token_a=round(lb_ta, 4),
@@ -1329,9 +1329,9 @@ def _assemble_token_internals(
 
     # Residual stream shift (cosine_sim is None when hidden dimensions differ)
     residual_shift: list[LayerResidualPoint] = []
-    for l in range(num_layers):
-        ra_vec = torch.nan_to_num(data_a.layer_residuals[l].float(), nan=0.0, posinf=1e4, neginf=-1e4)
-        rb_vec = torch.nan_to_num(data_b.layer_residuals[l].float(), nan=0.0, posinf=1e4, neginf=-1e4)
+    for layer_idx in range(num_layers):
+        ra_vec = torch.nan_to_num(data_a.layer_residuals[layer_idx].float(), nan=0.0, posinf=1e4, neginf=-1e4)
+        rb_vec = torch.nan_to_num(data_b.layer_residuals[layer_idx].float(), nan=0.0, posinf=1e4, neginf=-1e4)
         na = float(ra_vec.norm().item())
         nb = float(rb_vec.norm().item())
         if ra_vec.shape == rb_vec.shape:
@@ -1343,7 +1343,7 @@ def _assemble_token_internals(
             cos_sim = None
         residual_shift.append(
             LayerResidualPoint(
-                layer=l,
+                layer=layer_idx,
                 norm_a=round(na if math.isfinite(na) else 0.0, 4),
                 norm_b=round(nb if math.isfinite(nb) else 0.0, 4),
                 l2_delta=round(l2_d if math.isfinite(l2_d) else 0.0, 4),
@@ -1399,9 +1399,9 @@ def _assemble_token_internals(
     # P1-2: If a sublayer is missing on ONE side only (e.g. Mamba vs Llama MLP), treat the
     # missing side as 0.0 so the present side's contribution is NOT erased; None only if both missing.
     block_dla: list[LayerDLAPoint] = []
-    for l in range(num_layers):
-        aa = data_a.attn_dla_logits[l]
-        ab = data_b.attn_dla_logits[l]
+    for layer_idx in range(num_layers):
+        aa = data_a.attn_dla_logits[layer_idx]
+        ab = data_b.attn_dla_logits[layer_idx]
         if aa is None and ab is None:
             attn_delta: float | None = None
         else:
@@ -1409,8 +1409,8 @@ def _assemble_token_internals(
             vb = float((ab[1] - ab[0]).item()) if ab is not None else 0.0
             attn_delta = round(vb - va, 4)
 
-        ma = data_a.mlp_dla_logits[l]
-        mb = data_b.mlp_dla_logits[l]
+        ma = data_a.mlp_dla_logits[layer_idx]
+        mb = data_b.mlp_dla_logits[layer_idx]
         if ma is None and mb is None:
             mlp_delta: float | None = None
         else:
@@ -1423,12 +1423,12 @@ def _assemble_token_internals(
         else:
             tot_delta = round((attn_delta or 0.0) + (mlp_delta or 0.0), 4)
 
-        kind_a = data_a.component_kinds[l] if l < len(data_a.component_kinds) else None
-        kind_b = data_b.component_kinds[l] if l < len(data_b.component_kinds) else None
+        kind_a = data_a.component_kinds[layer_idx] if layer_idx < len(data_a.component_kinds) else None
+        kind_b = data_b.component_kinds[layer_idx] if layer_idx < len(data_b.component_kinds) else None
 
         block_dla.append(
             LayerDLAPoint(
-                layer=l,
+                layer=layer_idx,
                 attn_delta_logit=attn_delta,
                 mlp_delta_logit=mlp_delta,
                 total_delta_logit=tot_delta,
