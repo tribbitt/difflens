@@ -1116,10 +1116,10 @@ def test_cli_force_yaml_sampling_preflight_plan_lease_and_remote_restore(tmp_pat
     assert captured_params["thresholds"]["confident_flip_margin"] == 0.25
 
     # Local sync GPU lease conflict -> exit 11 with StructuredError JSON
-    from difflens.api import _resolve_gpu_lease_key
+    from difflens.remote.leases import resolve_gpu_lease_key
 
     held = acquire_lease(
-        _resolve_gpu_lease_key(2),
+        resolve_gpu_lease_key(2),
         run_id="other_run",
         owner="other",
         lease_dir=store.home / "leases",
@@ -2134,7 +2134,7 @@ def test_cli_lens_json_is_bounded_and_full_is_complete(cli_store: RunStore) -> N
 def test_old_runs_get_the_same_inflection_as_new_runs() -> None:
     """Old runs (Gen 1 and Gen 2) upgrade to the exact same split layer and summary as the engine."""
     from difflens.checks import INFLECTION_RULE_VERSION, summarize_inflection
-    from difflens.cli import _describe_inflection
+    from difflens.checks import normalize_token_internals_inflection
 
     rng = random.Random(7)
     for _ in range(300):
@@ -2148,12 +2148,12 @@ def test_old_runs_get_the_same_inflection_as_new_runs() -> None:
             ]
         )
         cached = _make_deep_internals(pairs, summary=old_summary, split=0)
-        assert _describe_inflection(cached) == summarize_inflection(cached.delta_logit_lens)
+        assert normalize_token_internals_inflection(cached) == summarize_inflection(cached.delta_logit_lens)
 
     # Current-version runs keep their stored summary untouched
     cached.inflection_rule_version = INFLECTION_RULE_VERSION
     cached.inflection_summary, cached.largest_step_layer = "Splits at L1 (gap +1.00 logit)", 1
-    assert _describe_inflection(cached)[2] == cached.inflection_summary
+    assert normalize_token_internals_inflection(cached)[2] == cached.inflection_summary
 
 
 def test_cli_uncached_token_says_how_to_compute_layers(cli_store: RunStore) -> None:
@@ -2177,20 +2177,21 @@ def test_cli_from_run_keeps_model_paths_and_lora_base(
     prev = _make_rich_bundle("run_prev")
     prev.model_a = ModelRef(raw="runs/base", kind="local", path=str(base))
     prev.model_b = ModelRef(raw="runs/lora", kind="local", path=str(lora), base_model=str(base), is_lora=True)
+    prev.metadata["dtype"] = "fp32"
     cli_store.save_run(prev)
 
     import difflens.preflight as preflight_mod
 
-    checked: list[tuple[ModelRef, ModelRef]] = []
+    checked: list[tuple[ModelRef, ModelRef, str]] = []
     run_preflight = preflight_mod.run_preflight
 
     def spy(ref_a: ModelRef, ref_b: ModelRef, **kwargs: Any) -> Any:
-        checked.append((ref_a, ref_b))
+        checked.append((ref_a, ref_b, kwargs["dtype"]))
         return run_preflight(ref_a, ref_b, **kwargs)
 
     monkeypatch.setattr(preflight_mod, "run_preflight", spy)
     _invoke_json("diff", "--from-run", "run_prev", "--plan")
-    [(ref_a, ref_b)] = checked
+    ref_a, ref_b, _ = checked[0]
     assert (ref_a.kind, ref_a.path, ref_a.base_model) == ("local", str(base), None)
     assert (ref_b.kind, ref_b.path, ref_b.base_model) == ("local", str(lora), str(base))
 

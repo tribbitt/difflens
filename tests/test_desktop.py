@@ -832,7 +832,7 @@ def launches(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[tuple[Any,
     monkeypatch.setattr(desktop, "desktop_unavailable_reason", lambda: None)
     monkeypatch.setattr(desktop, "run_desktop", lambda run_id, port=0: calls.append(("desktop", run_id, port)) or True)
     monkeypatch.setattr(
-        "difflens.cli._start_server",
+        "difflens.cli.launch.start_server",
         lambda host, port, no_browser=False, initial_hash="": calls.append(("server", host, port, no_browser, initial_hash)),
     )
     return calls
@@ -1076,6 +1076,6 @@ def test_linux_menu_entry_uses_the_browser_without_a_window(monkeypatch: pytest.
     served: list[tuple[Any, ...]] = []
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(desktop, "desktop_unavailable_reason", lambda: "no Qt")
-    monkeypatch.setattr("difflens.cli._start_server", lambda *args, **options: served.append((*args, options)))
+    monkeypatch.setattr("difflens.cli.launch.start_server", lambda *args, **options: served.append((*args, options)))
     assert desktop.main(["run_1"]) == EXIT_OK
     assert served == [("127.0.0.1", 7842, {"initial_hash": "#run/run_1"})]

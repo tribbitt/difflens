@@ -1,0 +1,595 @@
+"""`check` and `diff`."""
+
+from __future__ import annotations
+
+import shlex
+from pathlib import Path
+from typing import Any
+
+import typer
+from click.core import ParameterSource
+from rich.markup import escape as rich_escape
+
+from difflens import (
+    EXIT_INFRA_OR_PREFLIGHT,
+    EXIT_REGRESSION_BREACH,
+    EXIT_RUNTIME_ERROR,
+    EXIT_USAGE_ERROR,
+)
+from difflens.cli.errors import (
+    emit_error,
+    error_payload,
+    fail,
+    is_regression_breach,
+    is_typed,
+    load_run_or_fail,
+    remedy_command,
+    replay_command,
+    reported_errors,
+)
+from difflens.cli.output import (
+    command_line,
+    console,
+    emit_json,
+    format_run_summary_json,
+    print_run_summary,
+    run_next_actions,
+)
+from difflens.errors import classify_exception
+from difflens.prompts import (
+    load_suite_checked,
+    prompt_item_from_result,
+)
+from difflens.schemas import (
+    DiffLensConfig,
+    ModelRef,
+    PreflightReport,
+    PromptItem,
+    RemedyOption,
+    RunBundle,
+    SamplingConfig,
+    StructuredError,
+    ThresholdConfig,
+)
+from difflens.specs import parse_model_ref, validate_same_host
+from difflens.storage import RunStore, get_store
+
+
+def _normalize_dtype(value: str) -> str:
+    """Accept the common spellings of a dtype, and refuse one that the engine cannot load."""
+    key = value.strip().lower().removeprefix("torch.")
+    dtype = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}.get(key, key)
+    if dtype not in {"auto", "bf16", "fp16", "fp32"}:
+        raise typer.BadParameter(f"'{value}' is not supported. Use bf16, fp16, fp32, or auto.")
+    return dtype
+
+
+_UNVERIFIED_CODES = {"HF_HUB_UNVERIFIED_OFFLINE", "AMBIGUOUS_LOCAL_PATH_AS_HUB", "VRAM_ESTIMATE_UNKNOWN"}
+
+
+def _preflight_problem(report: PreflightReport) -> StructuredError | None:
+    """Return why a diff is not known to be safe, or None when it is."""
+    if report.vram_error is not None:
+        return report.vram_error
+    fatal = [f for f in report.findings if f.severity == "fatal"]
+    if fatal or not report.ok:
+        return StructuredError(
+            error_code="PREFLIGHT_FAILED",
+            message="; ".join(f"{f.code}: {f.message}" for f in fatal) or "Preflight failed.",
+            details={
+                "findings": [f.model_dump() for f in report.findings],
+                "fix_hints": [f.fix_hint for f in fatal if f.fix_hint],
+            },
+        )
+    if report.execution_plan is not None and not report.execution_plan.safe:
+        reasons = [f.message for f in report.findings if f.code in _UNVERIFIED_CODES] or [report.execution_plan.note]
+        return StructuredError(
+            error_code="PREFLIGHT_UNVERIFIED",
+            message=" ".join(reasons),
+            remedies=report.execution_plan.remedies,
+        )
+    return None
+
+
+def _preflight_error_payload(
+    ctx: typer.Context, report: PreflightReport, problem: StructuredError, base: dict[str, Any]
+) -> dict[str, Any]:
+    """Put the error envelope before the fields of `base`, so output that is cut off still has the error."""
+    # The small config file proves that a Hub ID exists, and gives preflight what it needs to estimate the size.
+    unverified_hub = [
+        info.ref
+        for info in (report.model_a, report.model_b)
+        if problem.error_code == "PREFLIGHT_UNVERIFIED" and info.ref.kind == "hf_hub" and info.estimated_vram_gb is None
+    ]
+    lookups = [
+        shlex.join(["hf", "download", ref.path, "config.json", *(["--revision", ref.revision] if ref.revision else [])])
+        for ref in unverified_hub
+    ]
+    envelope = error_payload(
+        problem,
+        suggested_command=lookups[0] if lookups else remedy_command(ctx, problem),
+        next_actions=[*lookups, replay_command(ctx, "--json")],
+    )
+    if base.get("execution_plan"):
+        base["execution_plan"]["safe"] = False
+    return {**envelope, **{key: value for key, value in base.items() if key not in envelope}}
+
+
+def cmd_check(
+    ctx: typer.Context,
+    model_a: str = typer.Argument(..., help="Model A path, HF Hub ID, or host:path."),
+    model_b: str = typer.Argument(..., help="Model B path, HF Hub ID, or host:path."),
+    base: str | None = typer.Option(None, "--base", help="Base model for LoRA adapters."),
+    dtype: str = typer.Option("bf16", "--dtype", callback=_normalize_dtype, help="Target dtype (bf16, fp16, fp32, auto)."),
+    gpu: int | None = typer.Option(None, "--gpu", help="Preferred GPU index."),
+    sequential: bool = typer.Option(False, "--sequential", help="Plan sequential loading to save VRAM."),
+    json_output: bool = typer.Option(False, "--json", help="Emit structured JSON output."),
+) -> None:
+    """Run static preflight checks on two checkpoints before loading weights."""
+    from difflens.preflight import run_preflight
+
+    with reported_errors(json_output=json_output):
+        report = run_preflight(
+            model_a,
+            model_b,
+            base_model=base,
+            dtype=dtype,
+            gpu_index=gpu,
+            sequential=sequential,
+        )
+
+        problem = _preflight_problem(report)
+        if json_output:
+            payload = report.model_dump()
+            if problem is not None:
+                payload = _preflight_error_payload(ctx, report, problem, payload)
+            else:
+                payload = {**payload, "next_actions": [replay_command(ctx, "--async", "--json", command="diff")]}
+            emit_json(payload)
+        else:
+            status_str = "[bold green]OK[/bold green]" if problem is None else "[bold red]FAILED[/bold red]"
+            console.print(f"Preflight: {status_str} ({report.elapsed_sec:.2f}s)")
+            for f in report.findings:
+                color = {"fatal": "red", "warning": "yellow", "info": "cyan"}.get(f.severity, "white")
+                console.print(
+                    f"  [{color}][{rich_escape(f.severity.upper())}][/{color}] {rich_escape(f.code)}: {rich_escape(f.message)}"
+                )
+                if f.fix_hint:
+                    console.print(f"    [dim]Fix: {rich_escape(f.fix_hint)}[/dim]")
+            if report.execution_plan:
+                ep = report.execution_plan
+                console.print(
+                    f"  Plan: strategy={rich_escape(ep.strategy)}, device={rich_escape(ep.device)}, dtype={rich_escape(ep.dtype)}, "
+                    f"est_peak={ep.estimated_peak_vram_gb:.1f}GB, safe={problem is None}"
+                )
+            if report.vram_error:
+                emit_error(report.vram_error, json_output=False, suggested_command=remedy_command(ctx, report.vram_error))
+
+        if problem is not None:
+            raise typer.Exit(EXIT_INFRA_OR_PREFLIGHT)
+
+
+def _resolve_sampling_with_cfg(
+    ctx: typer.Context,
+    cfg: Any | None,
+    *,
+    k: int,
+    temp: float,
+    seed: int,
+    max_tokens: int,
+) -> SamplingConfig:
+    """Apply YAML cfg.sampling defaults, honoring any CLI flags explicitly set by the user."""
+    if cfg is None:
+        return SamplingConfig(
+            mode="sampled" if k > 1 else "greedy",
+            k=k,
+            temperature=temp,
+            seed=seed,
+            max_new_tokens=max_tokens,
+        )
+
+    sampling = cfg.sampling.model_copy(deep=True)
+    if is_typed(ctx, "k"):
+        sampling.k = k
+        sampling.mode = "sampled" if k > 1 else "greedy"
+    if is_typed(ctx, "temp"):
+        sampling.temperature = temp
+    if is_typed(ctx, "seed"):
+        sampling.seed = seed
+    if is_typed(ctx, "max_tokens"):
+        sampling.max_new_tokens = max_tokens
+    return sampling
+
+
+def _diff_saved_outputs(paths: tuple[Path, Path], suite: Path | None, *, json_output: bool) -> RunBundle:
+    from difflens.results_diff import run_results_diff
+
+    thresholds = ThresholdConfig()
+    if suite is not None:
+        _, cfg, _ = load_suite_checked(suite)
+        if cfg is not None:
+            thresholds = cfg.thresholds
+    try:
+        return run_results_diff(*paths, suite_path=suite, thresholds=thresholds)
+    except FileNotFoundError as exc:
+        error_code, message = "RESULTS_FILE_NOT_FOUND", str(exc)
+    except Exception as exc:
+        error_code, message = "RESULTS_DIFF_ERROR", str(exc)
+    fail(StructuredError(error_code=error_code, message=message), EXIT_RUNTIME_ERROR, json_output=json_output)
+
+
+def _prompts_of_run(
+    prev: RunBundle, suite: Path | None, *, only_regressions: bool
+) -> tuple[list[PromptItem], DiffLensConfig | None, ThresholdConfig]:
+    """Return the prompts of an earlier run with its settings. A suite replaces the settings, and the prompts that it also has."""
+    suite_map: dict[str, PromptItem] = {}
+    thresholds = prev.thresholds
+    if suite is not None:
+        items, cfg, _ = load_suite_checked(suite)
+        suite_map = {item.id: item for item in items}
+        if cfg is not None:
+            thresholds = cfg.thresholds
+    else:
+        cfg = DiffLensConfig(sampling=prev.sampling.model_copy(deep=True), thresholds=prev.thresholds.model_copy(deep=True))
+    selected = [p for p in prev.prompts if not only_regressions or p.check_delta == "pass->fail"]
+    prompts = [suite_map[p.prompt_id] if p.prompt_id in suite_map else prompt_item_from_result(p) for p in selected]
+    return prompts, cfg, thresholds.model_copy(deep=True)
+
+
+def _show_plan(
+    ctx: typer.Context,
+    report: PreflightReport,
+    problem: StructuredError | None,
+    cached_run: RunBundle | None,
+    *,
+    models: tuple[str, str],
+    prompt_count: int,
+    suite_source: str,
+    json_output: bool,
+) -> None:
+    if not json_output:
+        console.print(f"Plan for {prompt_count} prompt(s) from {rich_escape(suite_source)}:")
+        if report.execution_plan:
+            console.print(report.execution_plan.model_dump())
+        for f in report.findings:
+            console.print(f"  {rich_escape(f'[{f.severity}]')} {rich_escape(f.code)}: {rich_escape(f.message)}")
+        if cached_run is not None:
+            console.print(f"  A finished run has the same inputs: {cached_run.run_id}", markup=False)
+        return
+
+    payload: dict[str, Any] = {
+        "ok": problem is None,
+        "model_a": models[0],
+        "model_b": models[1],
+        "prompt_count": prompt_count,
+        "suite_source": suite_source,
+        "execution_plan": report.execution_plan.model_dump() if report.execution_plan else None,
+        "findings": [f.model_dump() for f in report.findings],
+        "vram_error": report.vram_error.model_dump() if report.vram_error else None,
+        "cached_run_id": cached_run.run_id if cached_run else None,
+    }
+    if problem is not None:
+        payload = _preflight_error_payload(ctx, report, problem, payload)
+    elif cached_run is not None:
+        payload["next_actions"] = [command_line("show", cached_run.run_id, "--json")]
+    else:
+        payload["next_actions"] = [replay_command(ctx, "--async", "--json", drop=("plan",))]
+    emit_json(payload)
+
+
+def _start_in_background(store: RunStore, params: dict[str, Any], problem: StructuredError | None, *, json_output: bool) -> None:
+    from difflens.jobs import start_async_diff_job
+
+    bundle = start_async_diff_job(params, store=store)
+    if json_output:
+        emit_json(
+            {
+                "ok": True,
+                "run_id": bundle.run_id,
+                "status": bundle.status,
+                "eta_sec": bundle.progress.eta_sec,
+                "reused_cache": bundle.status == "completed",
+                "warnings": [problem.message] if problem is not None else [],
+                "next_actions": run_next_actions(bundle.run_id, bundle.status),
+            }
+        )
+        return
+    run_id = rich_escape(bundle.run_id)
+    console.print(f"Started async run [cyan]{run_id}[/cyan] (status={rich_escape(bundle.status)})")
+    console.print(f"  Check: difflens status {run_id} | Wait: difflens wait {run_id}")
+
+
+_REMOTE_PARAMS = (
+    "prompts",
+    "suite_source",
+    "sampling",
+    "thresholds",
+    "dtype",
+    "gpu_index",
+    "sequential",
+    "top_n_internals",
+    "trust_remote_code",
+)
+
+
+def _run_on_host(ctx: typer.Context, host: str, run_id: str, params: dict[str, Any], *, json_output: bool) -> RunBundle:
+    from difflens.remote.ssh import run_remote_diff_job
+
+    ref_a, ref_b = params["model_a"], params["model_b"]
+    payload = {"run_id": run_id, "model_a": ref_a.model_dump(), "model_b": ref_b.model_dump()}
+    payload |= {key: params[key] for key in _REMOTE_PARAMS}
+    try:
+        bundle = run_remote_diff_job(host, payload)
+    except Exception as exc:
+        remote_err = getattr(exc, "structured", None)  # for example OUT_OF_MEMORY with its remedies
+        if not isinstance(remote_err, StructuredError):
+            remote_err = StructuredError(
+                error_code="REMOTE_SSH_FAILED",
+                message=str(exc),
+                remedies=[
+                    RemedyOption(
+                        flag=f"difflens doctor {host}",
+                        preserves_measurement=True,
+                        note="Verify SSH connectivity, Python environment, and GPU availability.",
+                    )
+                ],
+            )
+        fail(
+            remote_err,
+            EXIT_INFRA_OR_PREFLIGHT,
+            json_output=json_output,
+            suggested_command=remedy_command(ctx, remote_err) or command_line("doctor", host, "--json"),
+        )
+    bundle.run_id, bundle.model_a, bundle.model_b = run_id, ref_a, ref_b
+    return bundle
+
+
+def _run_here(
+    store: RunStore,
+    run_id: str,
+    params: dict[str, Any],
+    prompts: list[PromptItem],
+    sampling: SamplingConfig,
+    thresholds: ThresholdConfig,
+    report: PreflightReport,
+) -> RunBundle:
+    from difflens.engine.diff_engine import DiffEngine
+    from difflens.remote.leases import acquire_lease, release_lease, resolve_gpu_lease_key
+
+    lease = acquire_lease(
+        gpu_key=resolve_gpu_lease_key(params["gpu_index"]),
+        run_id=run_id,
+        owner="cli",
+        lease_dir=store.home / "leases",
+    )
+    engine: DiffEngine | None = None
+    try:
+        engine = DiffEngine(
+            params["model_a"],
+            params["model_b"],
+            dtype=params["dtype"],
+            gpu_index=params["gpu_index"],
+            sequential=params["sequential"],
+            trust_remote_code=params["trust_remote_code"],
+        )
+        return engine.run_diff(
+            prompts,
+            sampling=sampling,
+            thresholds=thresholds,
+            preflight=report,
+            suite_source=params["suite_source"],
+            top_n_internals=params["top_n_internals"],
+            run_id=run_id,
+        )
+    finally:
+        try:
+            if engine is not None:
+                engine.unload()
+        except Exception:
+            pass
+        release_lease(lease)
+
+
+def cmd_diff(
+    ctx: typer.Context,
+    model_a: str | None = typer.Argument(None, help="Model A path, HF Hub ID, or host:path."),
+    model_b: str | None = typer.Argument(None, help="Model B path, HF Hub ID, or host:path."),
+    base: str | None = typer.Option(None, "--base", help="Base model for LoRA adapters."),
+    suite: Path | None = typer.Option(None, "--suite", help="Path to difflens.yaml, .jsonl, or .json suite."),
+    results: tuple[Path, Path] | None = typer.Option(
+        None,
+        "--results",
+        metavar="A.jsonl B.jsonl",
+        help="Zero-GPU diff of two eval JSONL files. Separate the two paths with a space.",
+    ),
+    from_run: str | None = typer.Option(None, "--from-run", help="Drill down on prompts from an earlier run ID."),
+    only_regressions: bool = typer.Option(
+        False, "--only-regressions", help="With --from-run, run only regressed (pass->fail) prompts."
+    ),
+    gpu: int | None = typer.Option(None, "--gpu", help="Preferred GPU index."),
+    sequential: bool = typer.Option(False, "--sequential", help="Load models sequentially to fit lower VRAM."),
+    plan: bool = typer.Option(False, "--plan", help="Run preflight and print execution plan without running inference."),
+    run_async: bool = typer.Option(False, "--async", help="Start diff job in background and return run_id immediately."),
+    force: bool = typer.Option(False, "--force", help="Ignore cached runs with the same fingerprint and re-run."),
+    k: int = typer.Option(1, "--k", min=1, help="Number of samples per prompt."),
+    temp: float = typer.Option(0.6, "--temp", help="Sampling temperature when k > 1."),
+    seed: int = typer.Option(42, "--seed", help="Random seed."),
+    max_tokens: int = typer.Option(256, "--max-tokens", min=1, help="Max new tokens per prompt."),
+    dtype: str = typer.Option("bf16", "--dtype", callback=_normalize_dtype, help="Weight precision (bf16, fp16, fp32, auto)."),
+    top_n_internals: int = typer.Option(5, "--top-n-internals", min=0, help="Precompute internals for top-N diverged tokens."),
+    trust_remote_code: bool = typer.Option(False, "--trust-remote-code", help="Allow custom HuggingFace modeling code."),
+    fail_on_regression: bool = typer.Option(False, "--fail-on-regression", help="Exit 10 if regressions breach threshold."),
+    json_output: bool = typer.Option(False, "--json", help="Emit bounded agent-friendly JSON output."),
+) -> None:
+    """Compare two LLM checkpoints or two eval results JSONL files."""
+    if results is not None and any(str(path).startswith("-") for path in results):
+        raise typer.BadParameter("--results needs two paths separated by a space: --results a.jsonl b.jsonl")
+    try:
+        store = get_store()
+
+        if results is not None:
+            bundle = _diff_saved_outputs(results, suite, json_output=json_output)
+            store.save_run(bundle)
+            if json_output:
+                emit_json({"ok": True, **format_run_summary_json(bundle, store)})
+            else:
+                print_run_summary(bundle, store)
+            if fail_on_regression and is_regression_breach(bundle):
+                raise typer.Exit(EXIT_REGRESSION_BREACH)
+            return
+
+        prev_bundle: RunBundle | None = None
+        kept: dict[str, ModelRef] = {}
+        if from_run is not None:
+            from difflens.jobs import apply_from_run_settings
+
+            prev_bundle = load_run_or_fail(store, from_run, json_output=json_output)
+            dtype_explicit = ctx.get_parameter_source("dtype") not in (None, ParameterSource.DEFAULT)
+            inherited = apply_from_run_settings(
+                {
+                    "model_a": model_a,
+                    "model_b": model_b,
+                    "base_model": base,
+                    "dtype": dtype if dtype_explicit else None,
+                },
+                prev_bundle,
+            )
+            if prev_bundle.mode == "gpu_diff":
+                kept = {side: ref for side in ("model_a", "model_b") if isinstance(ref := inherited[side], ModelRef)}
+                model_a = kept["model_a"].raw if "model_a" in kept else model_a
+                model_b = kept["model_b"].raw if "model_b" in kept else model_b
+                if not dtype_explicit and inherited.get("dtype"):
+                    dtype = str(inherited["dtype"])
+
+        if not model_a or not model_b:
+            fail(
+                StructuredError(
+                    error_code="USAGE_ERROR",
+                    message="Provide <model_a> and <model_b>, or use --results <a.jsonl> <b.jsonl>.",
+                ),
+                EXIT_USAGE_ERROR,
+                json_output=json_output,
+                suggested_command="difflens diff --help",
+            )
+
+        ref_a = kept["model_a"] if "model_a" in kept else parse_model_ref(model_a, base_model=base)
+        ref_b = kept["model_b"] if "model_b" in kept else parse_model_ref(model_b, base_model=base)
+        same_host_ok, exec_host, host_err = validate_same_host(ref_a, ref_b)
+        if not same_host_ok:
+            fail(
+                StructuredError(
+                    error_code="CROSS_HOST_REFUSED",
+                    message=host_err or "Cross-host diff refused.",
+                    remedies=[
+                        RemedyOption(
+                            flag="place both models on one host",
+                            preserves_measurement=True,
+                            note="Run on the SSH host holding both checkpoints or pass a Hub ID for the base model.",
+                        )
+                    ],
+                ),
+                EXIT_INFRA_OR_PREFLIGHT,
+                json_output=json_output,
+            )
+
+        if prev_bundle is not None:
+            prompts, cfg, thresholds = _prompts_of_run(prev_bundle, suite, only_regressions=only_regressions)
+            suite_source = f"from_run:{from_run}{':regressions' if only_regressions else ''}"
+        else:
+            prompts, cfg, suite_source = load_suite_checked(suite)
+            thresholds = cfg.thresholds.model_copy(deep=True) if cfg is not None else ThresholdConfig()
+        sampling = _resolve_sampling_with_cfg(ctx, cfg, k=k, temp=temp, seed=seed, max_tokens=max_tokens)
+
+        from difflens.preflight import run_preflight
+
+        report = run_preflight(ref_a, ref_b, base_model=base, dtype=dtype, gpu_index=gpu, sequential=sequential)
+        problem = _preflight_problem(report)
+        # Only a plan must be proven safe. A diff can download a Hub model that is not in the cache yet.
+        if problem is not None and not plan and problem.error_code != "PREFLIGHT_UNVERIFIED":
+            if json_output:
+                emit_json(_preflight_error_payload(ctx, report, problem, {}))
+            else:
+                emit_error(problem, json_output=False, suggested_command=remedy_command(ctx, problem))
+            raise typer.Exit(EXIT_INFRA_OR_PREFLIGHT)
+
+        execution_plan = report.execution_plan
+        params: dict[str, Any] = {
+            "model_a": ref_a,
+            "model_b": ref_b,
+            "base_model": base,
+            "suite": str(suite) if suite else None,
+            "from_run": from_run,
+            "only_regressions": only_regressions,
+            "prompts": [p.model_dump() for p in prompts],
+            "suite_source": suite_source,
+            "dtype": dtype,
+            "gpu_index": gpu if gpu is not None or execution_plan is None else execution_plan.gpu_index,
+            "sequential": sequential or (execution_plan is not None and execution_plan.strategy == "sequential"),
+            "force": force,
+            "top_n_internals": top_n_internals,
+            "trust_remote_code": trust_remote_code,
+            "sampling": sampling.model_dump(),
+            "thresholds": thresholds.model_dump(),
+        }
+        if report.model_a.fingerprint:
+            params["fp_a"] = report.model_a.fingerprint
+        if report.model_b.fingerprint:
+            params["fp_b"] = report.model_b.fingerprint
+
+        cached_run: RunBundle | None = None
+        fingerprint = ""
+        if problem is None or not plan:
+            from difflens.jobs import _compute_job_fingerprint
+
+            # The same fingerprint as a background job, so both kinds of run can reuse each other.
+            fingerprint = _compute_job_fingerprint(params, ref_a, ref_b, prompts, sampling, thresholds=thresholds)
+            if not force:
+                cached_run = store.find_by_fingerprint(fingerprint)
+                if cached_run is not None and cached_run.status != "completed":
+                    cached_run = None
+
+        if plan:
+            _show_plan(
+                ctx,
+                report,
+                problem,
+                cached_run,
+                models=(model_a, model_b),
+                prompt_count=len(prompts),
+                suite_source=suite_source,
+                json_output=json_output,
+            )
+            if problem is not None:
+                raise typer.Exit(EXIT_INFRA_OR_PREFLIGHT)
+            return
+
+        if run_async:
+            _start_in_background(store, params, problem, json_output=json_output)
+            return
+
+        if cached_run is not None:
+            bundle = cached_run
+        else:
+            run_id = store.generate_run_id()
+            if exec_host is not None:
+                bundle = _run_on_host(ctx, exec_host, run_id, params, json_output=json_output)
+                bundle.preflight = report
+            else:
+                bundle = _run_here(store, run_id, params, prompts, sampling, thresholds, report)
+            bundle.fingerprint = fingerprint
+            store.save_run(bundle)
+
+        if json_output:
+            emit_json({"ok": True, "reused_cache": cached_run is not None, **format_run_summary_json(bundle, store)})
+        else:
+            if cached_run is not None:
+                console.print(f"Reused run {bundle.run_id}: same models and settings. Use --force to run again.", markup=False)
+            print_run_summary(bundle, store)
+
+        if fail_on_regression and is_regression_breach(bundle):
+            raise typer.Exit(EXIT_REGRESSION_BREACH)
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        err, code = classify_exception(exc)
+        fail(err, code, json_output=json_output, suggested_command=remedy_command(ctx, err))

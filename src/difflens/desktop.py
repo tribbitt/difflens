@@ -883,10 +883,10 @@ def _show_start_error(message: str) -> None:
 
 def _serve_in_browser(run_id: str | None, reason: str) -> None:
     """For the menu entry of Linux, where the window needs libraries that not every system has."""
-    from difflens.cli import _start_server
+    from difflens.cli.launch import start_server
 
     logger.warning("No desktop window: %s. Using the browser instead.", reason)
-    _start_server(LOOPBACK_HOST, 7842, initial_hash=f"#run/{run_id}" if run_id else "")
+    start_server(LOOPBACK_HOST, 7842, initial_hash=f"#run/{run_id}" if run_id else "")
 
 
 def main(argv: list[str] | None = None) -> int:

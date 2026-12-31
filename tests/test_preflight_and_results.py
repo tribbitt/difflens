@@ -1730,7 +1730,7 @@ def test_execution_plan_usable_and_requested_peak_vram_fields(tmp_path: Path, mo
 
 def test_results_diff_records_bounded_unmatched_prompts_and_keeps_cli_json_bounded(tmp_path: Path) -> None:
     """results_diff keeps unmatched rows bounded per side and length without affecting verdict/outcomes/CLI JSON."""
-    from difflens.cli import format_run_summary_json
+    from difflens.cli.output import format_run_summary_json
     from difflens.results_diff import (
         _MAX_UNMATCHED_ANSWER_CHARS,
         _MAX_UNMATCHED_PER_SIDE,

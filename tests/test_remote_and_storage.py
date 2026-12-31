@@ -2565,7 +2565,7 @@ def test_bundle_summary_includes_error_code_and_preserves_legacy_index(tmp_path:
 def test_model_load_failure_records_side_in_error_details(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Model/tokenizer load failures tag side 'a' or 'b' and surface it in error.details['side']."""
     import difflens.engine.loader as loader_mod
-    from difflens.cli import _classify_exception
+    from difflens.errors import classify_exception
     from difflens.engine.loader import ModelHandle, load_model_pair
     from difflens.jobs import execute_job
     from difflens.specs import classify_model_load_error, exception_load_side
@@ -2588,7 +2588,7 @@ def test_model_load_failure_records_side_in_error_details(tmp_path: Path, monkey
     assert err is not None
     assert err.error_code == "MODEL_NOT_FOUND"
     assert err.details["side"] == "b"
-    cli_err, _ = _classify_exception(exc_info.value)
+    cli_err, _ = classify_exception(exc_info.value)
     assert cli_err.details["side"] == "b"
 
     # 2) Dual weight load OOM on side A -> tagged "a", surfaces in CLI and execute_job
@@ -2603,7 +2603,7 @@ def test_model_load_failure_records_side_in_error_details(tmp_path: Path, monkey
     with pytest.raises(MemoryError) as oom_info:
         load_model_pair(ref_a, ref_b, device="cpu", dtype="fp32", eager=True)
     assert exception_load_side(oom_info.value) == "a"
-    oom_cli, _ = _classify_exception(oom_info.value)
+    oom_cli, _ = classify_exception(oom_info.value)
     assert oom_cli.error_code == "OUT_OF_MEMORY"
     assert oom_cli.details["side"] == "a"
 
