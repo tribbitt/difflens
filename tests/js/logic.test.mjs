@@ -11,7 +11,7 @@ const facts = JSON.parse(process.env.DIFFLENS_FACTS);
 // The files only need a parser to read the SVG namespace, and a page for nothing else that is tested here.
 const DOMParser = class { parseFromString() { return { querySelector: () => ({ namespaceURI: "svg" }) }; } };
 const context = vm.createContext({ DOMParser, console, URLSearchParams });
-const source = ["core.js", "explainer.js", "insights.js", "model_picker.js", "run_view.js", "run_cache.js"].map((name) => fs.readFileSync(new URL(name, WEB), "utf8"));
+const source = ["core.js", "explainer.js", "insights.js", "measures.js", "model_picker.js", "run_view.js", "run_cache.js"].map((name) => fs.readFileSync(new URL(name, WEB), "utf8"));
 const FL = vm.runInContext(`${source.join("\n")}\nFL;`, context);
 const plain = (value) => JSON.parse(JSON.stringify(value)); // objects of the other context have other prototypes
 
@@ -184,4 +184,75 @@ test("the run cache keeps the last large run beside the small ones, and never tw
   assert.deepEqual([held(), cache.get("B") === edited], ["Ba", true], "a changed run keeps its size");
   cache.delete("B");
   assert.equal(held(), "a");
+});
+
+test("a measure says how A and B compare, with a tone only when one side is better", () => {
+  const run = facts.measured_run;
+  const [words, polite] = run.measures;
+  assert.deepEqual(plain(FL.measures.line(words)), {
+    values: "3.25 → 2.25", move: "worse on 2 of 4", tone: "bad", toScore: 0,
+    title: "words: Words in the answer. Higher is better.\nMean over 4 prompts where both answers have a value: worse on 2, better on 1, same on 1.",
+  });
+  const judged = FL.measures.line(polite);
+  assert.deepEqual([judged.values, judged.move, judged.tone, judged.toScore], ["3 → 3.33", "worse on 1, better on 1", "", 2], "a tie has no tone");
+  assert.equal(FL.measures.line({ ...words, better: null, summary: { ...words.summary, worse: 0, improved: 0, changed: 3 } }).tone, "", "no side is better");
+  assert.equal(FL.measures.line({ ...polite, summary: { compared: 0, missing: 8 } }).move, "8 not scored");
+  assert.equal(FL.measures.waitingText(run), "2 answers to score for polite", "p4 has no entry in `values`, and its two answers count");
+  // A prompt without any value has no entry at all.
+  assert.equal(FL.measures.cellOf(polite, "p4"), null);
+  assert.equal(FL.measures.hasMoved(polite, "p4"), false);
+  assert.equal(FL.measures.moveOrder(polite, "p4")[0], 4, "no value comes last");
+  assert.deepEqual(plain(FL.measures.moveOrder(polite, "p3")), [1, -3]);
+});
+
+test("a worse measure is never hidden behind a headline about checks, and it leads a run without checks", () => {
+  const run = structuredClone(facts.measured_run);
+  const say = (r) => FL.explain.summarizeRun(r);
+  const lead = say(run);
+  assert.equal(lead.headline, "b is worse on words in 2 of 4 prompts");
+  assert.equal(lead.tone, "warn");
+  assert.ok(lead.takeaways.some((t) => t.text === "words: 3.25 → 2.25, worse on 2 of 4 prompts." && t.promptId === "p1"), "the takeaway opens the prompt that got worse most");
+  assert.ok(!lead.takeaways.some((t) => /No checks ran/.test(t.text)), "measures say which model is better");
+
+  for (const p of run.prompts) Object.assign(p, { check_delta: "pass->pass", checks_a: [{ name: "c", passed: true }], checks_b: [{ name: "c", passed: true }] });
+  const checked = say(run);
+  assert.equal(checked.headline, "No regressions, but worse on words in 2 of 4 prompts");
+  assert.equal(checked.tone, "warn");
+  assert.doesNotMatch(checked.headline, /regressed|failed/, "only checks regress or fail");
+
+  run.measures[0].better = "lower";
+  run.measures[0].summary = { ...run.measures[0].summary, worse: 1, improved: 2 };
+  const better = structuredClone(facts.measured_run);
+  better.measures = run.measures;
+  assert.equal(say(better).headline, "b is better on words in 2 of 4 prompts");
+  assert.equal(say(better).tone, "good");
+  assert.equal(say({ ...better, measures: [] }).headline, "3 of 4 answers differ", "no measures: the headline of before");
+});
+
+test("the add form escapes typed text, keeps the defaults short, and says what is missing", () => {
+  const build = (fields) => plain(FL.measures.buildSpec({ name: "", text: "", ask: "", low: "1", high: "5", labels: "", better: "", ...fields }));
+  assert.deepEqual(build({ way: "count", name: "dots", text: "a.b (c)*" }), { spec: { name: "dots", rule: "count:a\\.b \\(c\\)\\*" } });
+  assert.equal(FL.measures.howText({ rule: "count:a\\.b \\(c\\)\\*" }), 'Times "a.b (c)*" appears', "the text as it was typed");
+  assert.equal(FL.measures.howText({ rule: "count:\\d+" }), "Matches of the pattern \\d+");
+  assert.equal(FL.measures.howText(build({ way: "number", name: "n", text: "Score:" }).spec), 'The number after "Score:"');
+  assert.equal(FL.measures.howText(build({ way: "number", name: "n" }).spec), "The first number in the answer");
+  assert.deepEqual(build({ way: "words" }), { spec: { name: "words", rule: "words" } }, "a rule without text names itself");
+  assert.deepEqual(build({ way: "ask_scale", name: "polite", ask: "How polite?", better: "higher" }), { spec: { name: "polite", ask: "How polite?", scale: [1, 5], better: "higher" } });
+  assert.deepEqual(build({ way: "ask_labels", name: "tone", ask: "Tone?", labels: "formal, casual, formal", better: "casual" }), { spec: { name: "tone", ask: "Tone?", choices: ["formal", "casual"], better: "casual" } });
+  assert.deepEqual(build({ way: "ask_yes_no", name: "on topic", ask: "On topic?" }), { spec: { name: "on topic", ask: "On topic?", kind: "yes_no" } });
+  assert.equal(build({ way: "ask_scale", ask: "Q?" }).field, "name");
+  assert.equal(build({ way: "ask_scale", name: "q" }).field, "ask");
+  assert.equal(build({ way: "ask_scale", name: "q", ask: "Q?", low: "5", high: "1" }).field, "low");
+  assert.equal(build({ way: "ask_labels", name: "q", ask: "Q?", labels: "one" }).field, "labels");
+  assert.equal(build({ way: "contains", name: "q" }).field, "text");
+  assert.deepEqual(plain(FL.measures.betterOptions({ way: "ask_labels", labels: "a, b" })), [["", "Neither"], ["a", "a"], ["b", "b"]]);
+  assert.deepEqual(plain(FL.measures.specOf({ ...facts.measured_run.measures[1] })), { name: "polite", ask: "How polite?", kind: "number", scale: [1, 5], better: "higher" }, "a spec for a new comparison has no values");
+});
+
+test("the instructions for an agent name the run and the two commands, and loop until nothing remains", () => {
+  const text = FL.measures.agentText({ run_id: "run_x1", measures: [] });
+  assert.match(text, /difflens measure next run_x1 --json/);
+  assert.match(text, /difflens measure score run_x1 scores\.jsonl/);
+  assert.match(text, /\{"key": "\.\.\.", "measure": "\.\.\.", "value": \.\.\., "why": "a short reason"\}/);
+  assert.match(text, /"remaining" is 0/);
 });
