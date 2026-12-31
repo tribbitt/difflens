@@ -24,6 +24,12 @@ const FL = (() => {
   })();
   if (isInset) document.documentElement.dataset.inset = "1";
 
+  const isMac = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform ?? "");
+  /** A shortcut as this system writes it: ⌘K on a Mac, and Ctrl+K on another system. */
+  const shortcut = (key) => (isMac ? `⌘${key}` : `Ctrl+${key}`);
+  /** True if only the command key of this system is down. Control on a Mac edits text, and Alt with Ctrl types a character. */
+  const isCommand = (ev) => (isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey) && !ev.altKey && !ev.shiftKey;
+
   function applyProps(el, props) {
     for (const [key, value] of Object.entries(props || {})) {
       if (value === null || value === undefined || value === false) continue;
@@ -462,6 +468,6 @@ const FL = (() => {
 
   return {
     h, s, fill, icon, ICONS, isNum, num, signed, kl, pct, arrows, plural, tokenText, hubName, modelName, timeAgo, duration,
-    chip, kbd, tokenChip, segmented, diffText, showTip, hideTip, copyText, isTyping, timing, glide, leave, comeBack, prefs,
+    chip, kbd, tokenChip, segmented, diffText, showTip, hideTip, copyText, isTyping, shortcut, isCommand, timing, glide, leave, comeBack, prefs,
   };
 })();

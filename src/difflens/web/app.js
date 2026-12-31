@@ -2,12 +2,11 @@
 
 /* Live app: session, sidebar, top bar, routes, SSE updates, and the command palette. */
 (() => {
-  const { h, icon, fill, timeAgo, kbd, glide, prefs } = FL;
+  const { h, icon, fill, timeAgo, kbd, shortcut, glide, prefs } = FL;
   const byId = (id) => document.getElementById(id);
   const appEl = document.querySelector(".app");
   const workspace = document.querySelector(".workspace");
   const sidebar = document.querySelector(".sidebar");
-  const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
   const LIVE = new Set(["queued", "running"]);
   const FILTER_FROM = 12; // the run list gets a filter above this many runs
 
@@ -758,7 +757,7 @@
     const key = JSON.stringify(page === "run" ? [current.run_id, LIVE.has(current.status), !current.prompts?.length, runtime(current)] : [page, launcher.mode]);
     if (key === drawnTopbar) return;
     drawnTopbar = key;
-    const search = h("button", { type: "button", class: "search", "aria-label": "Search", title: `Search (${isMac ? "⌘" : "Ctrl+"}K)`, onclick: openPalette }, icon("search"), h("span", null, "Search"), kbd(isMac ? "⌘K" : "Ctrl K"));
+    const search = h("button", { type: "button", class: "search", "aria-label": "Search", title: `Search (${shortcut("K")})`, onclick: openPalette }, icon("search"), h("span", null, "Search"), kbd(shortcut("K")));
     if (page !== "run") {
       setTitle("New comparison");
       fill(byId("topbar"), h("span", { class: "topbar-title pywebview-drag-region" }, "New comparison"),
@@ -825,7 +824,7 @@
     add("Go to", "Compare eval files", () => { location.hash = "#new"; launcher.setMode("results"); });
     add("Go to", "Keyboard shortcuts", openShortcuts, "", "?");
     for (const [theme, name] of Object.entries(THEMES)) if (theme !== prefs.get("theme")) add("Settings", `Use the ${name.toLowerCase()} theme`, () => setTheme(theme));
-    add("Settings", "Show or hide the sidebar", toggleSidebar, "", isMac ? "⌘\\" : "Ctrl \\");
+    add("Settings", "Show or hide the sidebar", toggleSidebar, "", shortcut("\\"));
     add("Settings", "Unload models", () => unload(), "Frees GPU memory (VRAM)");
     for (const row of runs) {
       const { names, headline } = FL.explain.summarizeRunRow(row);
@@ -877,8 +876,7 @@
 
   function openShortcuts() {
     const dialog = byId("shortcuts");
-    const command = (key) => (isMac ? `⌘${key}` : `Ctrl+${key}`);
-    const keys = [[command("K"), "Search"], FL.desktop.available && [command("N"), "New comparison"], [command("\\"), "Show or hide the sidebar"], ...FL.RunView.KEYS, ["?", "Show this list"]].filter(Boolean);
+    const keys = [[shortcut("K"), "Search"], FL.desktop.available && [shortcut("N"), "New comparison"], [shortcut("\\"), "Show or hide the sidebar"], ...FL.RunView.KEYS, ["?", "Show this list"]].filter(Boolean);
     fill(dialog,
       h("div", { class: "dialog-head" }, h("h2", null, "Keyboard shortcuts"), h("div", { class: "spacer" }), h("button", { type: "button", class: "btn btn-icon", "aria-label": "Close", onclick: () => dialog.close() }, icon("close"))),
       h("dl", null, keys.map(([key, text]) => [h("dt", null, key.split(" / ").map((k) => [kbd(k), " "])), h("dd", null, text)])));
@@ -901,9 +899,9 @@
   fill(byId("new-tool"), icon("plus"));
   label(byId("new-tool"), "New comparison");
   label(byId("theme"), "Switch between light and dark");
-  label(byId("toggle-sidebar"), `Show or hide the sidebar (${isMac ? "⌘" : "Ctrl+"}\\)`);
-  // The native window takes ⌘N. A browser keeps it for itself.
-  FL.desktop.onReady(() => byId("new-comparison").append(kbd(isMac ? "⌘N" : "Ctrl N")));
+  label(byId("toggle-sidebar"), `Show or hide the sidebar (${shortcut("\\")})`);
+  // The native window takes this key. A browser keeps it for itself.
+  FL.desktop.onReady(() => byId("new-comparison").append(kbd(shortcut("N"))));
   // An empty part of these bars moves the native window. pywebview also starts a move from what is inside, so stop that.
   // A double click does what a title bar does.
   const isControl = (ev) => ev.target.closest("a, button, input, .select");
@@ -953,7 +951,7 @@
   }
 
   document.addEventListener("keydown", (ev) => {
-    const isCommand = (isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey) && !ev.altKey && !ev.shiftKey;
+    const isCommand = FL.isCommand(ev);
     if (isCommand && ev.key.toLowerCase() === "k") { ev.preventDefault(); openPalette(); return; }
     if (document.querySelector("dialog[open]")) return;
     if (isCommand && ev.key === "\\") { ev.preventDefault(); toggleSidebar(); return; }

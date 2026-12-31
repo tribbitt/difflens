@@ -67,6 +67,18 @@ test("a typed model is read like `parse_model_ref`", () => {
   }
 });
 
+test("a shortcut has the name and the key of the system", () => {
+  const on = (platform) => vm.runInContext(`${source[0]}\nFL;`, vm.createContext({ DOMParser, URLSearchParams, navigator: { platform } }));
+  const [meta, ctrl] = [{ metaKey: true }, { ctrlKey: true }].map((held) => ({ metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...held }));
+  for (const [platform, name, own, other] of [["MacIntel", "⌘K", meta, ctrl], ["Linux x86_64", "Ctrl+K", ctrl, meta]]) {
+    const { shortcut, isCommand } = on(platform);
+    assert.equal(shortcut("K"), name, platform);
+    assert.equal(isCommand(own), true, platform);
+    // The other keys belong to the text field, the browser or the desktop. AltGr is Ctrl with Alt on some systems.
+    for (const ev of [other, { ...own, altKey: true }, { ...own, shiftKey: true }, { ...meta, ctrlKey: true }]) assert.equal(isCommand(ev), false, platform);
+  }
+});
+
 test("an unfinished run counts against its plan", () => {
   const row = (status, done, plan, progress = {}, code = undefined) => FL.explain.summarizeRunRow({
     status, model_a: "o/a", model_b: "o/b", total_prompts: done, outcomes: null, error_code: code, progress: { completed_prompts: done, total_prompts: plan, ...progress },
