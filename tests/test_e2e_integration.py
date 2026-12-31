@@ -350,7 +350,7 @@ def test_residual_r1_to_r7_regressions(tmp_path: Path, monkeypatch: pytest.Monke
     key_after = engine_cache_key(bundle)
     assert key_before != key_after
 
-    # P0-3: The old run refuses layers from the new weights and stays unchanged
+    # The old run refuses layers from the new weights and stays unchanged
     store = get_store(tmp_path / "r5_store")
     store.save_run(bundle)
     client = TestClient(create_app(store=store, auth_token="r5-tok"))
@@ -402,14 +402,14 @@ def test_residual_r1_to_r7_regressions(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 def test_final_review_p0_and_p1_regressions(tmp_path: Path) -> None:
-    """Regression tests for P0-1, P1-1, P1-2, P1-5, P1-7, P1-10, P1-11, P1-12, P1-13."""
+    """Problems that were found in real use and must not come back."""
     from concurrent.futures import ThreadPoolExecutor
 
     from difflens.engine.hooks import _apply_final_norm_fp32
     from difflens.preflight import _estimate_params_and_vram
     from difflens.schemas import ModelRef, PromptDiffResult, RunBundle, TokenDiff
 
-    # P0-1: Qwen3.5/Qwen4 style RMSNorm (`1 + w`) must be exact via real module forward()
+    # Qwen3.5/Qwen4 style RMSNorm (`1 + w`) must be exact via real module forward()
     class _Qwen35RMSNorm(torch.nn.Module):
         def __init__(self, dim: int, eps: float = 1e-6) -> None:
             super().__init__()
@@ -426,7 +426,7 @@ def test_final_review_p0_and_p1_regressions(tmp_path: Path) -> None:
     qx = torch.randn(1, 16)
     assert torch.allclose(_apply_final_norm_fp32(qnorm, qx), qnorm(qx), atol=1e-6)
 
-    # P1-5: MoE VRAM estimation (Mixtral-8x7B style) must count experts (>80 GB in bf16, not 15 GB)
+    # MoE VRAM estimation (Mixtral-8x7B style) must count experts (>80 GB in bf16, not 15 GB)
     mixtral_cfg = {
         "model_type": "mixtral",
         "num_hidden_layers": 32,
@@ -441,7 +441,7 @@ def test_final_review_p0_and_p1_regressions(tmp_path: Path) -> None:
     assert params_b is not None and params_b > 40.0
     assert vram_gb is not None and vram_gb > 80.0
 
-    # P1-7: 20 concurrent annotation POSTs via API must save all 20 annotations (zero dropped!)
+    # 20 concurrent annotation POSTs via API must save all 20 annotations (zero dropped!)
     store = get_store(tmp_path / "p1_store")
     slash_pid = "HumanEval/0"
     bundle = RunBundle(
@@ -499,7 +499,7 @@ def test_final_review_p0_and_p1_regressions(tmp_path: Path) -> None:
     reloaded = store.load_run("run_p1test")
     assert len(reloaded.annotations) == 20
 
-    # P1-11: Prompt IDs containing `/` work on prompt and snippet routes
+    # Prompt IDs containing `/` work on prompt and snippet routes
     r_p = client.get("/api/runs/run_p1test/prompts/HumanEval/0", headers=hdrs)
     assert r_p.status_code == 200, r_p.text
     assert r_p.json()["prompt_id"] == slash_pid
@@ -508,7 +508,7 @@ def test_final_review_p0_and_p1_regressions(tmp_path: Path) -> None:
     assert r_s.status_code == 200, r_s.text
     assert "HumanEval/0" in r_s.json()["snippet"]
 
-    # P1-13: /api/runs lists from index cleanly and includes progress
+    # /api/runs lists from index cleanly and includes progress
     r_list = client.get("/api/runs", headers=hdrs)
     assert r_list.status_code == 200
     assert r_list.json()["runs"][0]["run_id"] == "run_p1test"
