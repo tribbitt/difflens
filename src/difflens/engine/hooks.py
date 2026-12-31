@@ -350,10 +350,6 @@ def _slice_position_device(tensor: torch.Tensor, pos: int) -> torch.Tensor:
     return vec.detach().clone()
 
 
-def _slice_position_cpu(tensor: torch.Tensor, pos: int) -> torch.Tensor:
-    return _slice_position_device(tensor, pos).to(device="cpu", dtype=torch.float32)
-
-
 def _transfer_captured_to_cpu(
     slots: list[torch.Tensor | None],
 ) -> list[torch.Tensor | None]:

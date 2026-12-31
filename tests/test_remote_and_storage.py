@@ -20,7 +20,7 @@ import pytest
 from difflens import jobs as jobs_mod
 from difflens import storage as store_mod
 from difflens.jobs import (
-    _coerce_prompts_and_source,
+    _coerce_prompts_source_and_config,
     _compute_job_fingerprint,
     cancel_job,
     execute_job,
@@ -932,7 +932,7 @@ def test_jobs_empty_prompts_from_run_force_and_thresholds_fingerprint(tmp_path: 
     store = RunStore(home=tmp_path / "store")
 
     # 1. Explicit empty prompts=[] must NOT fall back to the 15-prompt smoke pack
-    prompts_empty, src_empty = _coerce_prompts_and_source({"prompts": []}, store=store)
+    prompts_empty, src_empty, _ = _coerce_prompts_source_and_config({"prompts": []}, store=store)
     assert prompts_empty == []
     assert src_empty == "inline"
 
@@ -991,7 +991,7 @@ def test_jobs_empty_prompts_from_run_force_and_thresholds_fingerprint(tmp_path: 
     )
     store.save_run(prev)
 
-    rebuilt, rebuilt_src = _coerce_prompts_and_source(
+    rebuilt, rebuilt_src, _ = _coerce_prompts_source_and_config(
         {"from_run": "run_prev", "only_regressions": True},
         store=store,
     )

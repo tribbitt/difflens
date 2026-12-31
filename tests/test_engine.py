@@ -24,6 +24,7 @@ from transformers import (
     PreTrainedTokenizerFast,
 )
 
+from difflens.checks import summarize_inflection
 from difflens.engine import (
     DiffEngine,
     ModelAccessor,
@@ -39,7 +40,6 @@ from difflens.engine.diff_engine import (
     _build_generation_config,
     _generate_one,
     _summarize_block_dla,
-    _summarize_inflection,
 )
 from difflens.engine.hooks import clamp_token_ids, input_vocab_size
 from difflens.schemas import (
@@ -461,7 +461,7 @@ def test_sampled_mode_k_stats_and_caution(tiny_checkpoints: dict[str, Path | int
 
 def test_vocab_mismatch_and_think_sparkline_mapping(tiny_checkpoints: dict[str, Path | int]) -> None:
     from difflens.checks import segment_completion
-    from difflens.engine.diff_engine import _compute_lockstep_token_diffs, _map_tokens_to_segments
+    from difflens.engine.diff_engine import _compute_lockstep_token_diffs_with_health, _map_tokens_to_segments
 
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
     tok = load_tokenizer(ref_a)
@@ -474,7 +474,7 @@ def test_vocab_mismatch_and_think_sparkline_mapping(tiny_checkpoints: dict[str, 
     logits_b[:, 257] = 7.0  # new vocab token outside shared_v
 
     ids = [9, 9, 9]
-    diffs = _compute_lockstep_token_diffs(
+    diffs, _, _ = _compute_lockstep_token_diffs_with_health(
         lockstep_ids=ids,
         logits_a=logits_a,
         logits_b=logits_b,
@@ -499,7 +499,7 @@ def test_vocab_mismatch_and_think_sparkline_mapping(tiny_checkpoints: dict[str, 
     lb = torch.zeros((len(seq_ids), 256), dtype=torch.float32)
     la[:, alpha_id] = 3.0
     lb[:, beta_id] = 3.0
-    tok_diffs = _compute_lockstep_token_diffs(
+    tok_diffs, _, _ = _compute_lockstep_token_diffs_with_health(
         lockstep_ids=seq_ids,
         logits_a=la,
         logits_b=lb,
@@ -1242,10 +1242,10 @@ def test_clamp_token_ids_prefers_unk_then_eos_then_zero(tiny_checkpoints: dict[s
 
 
 def test_token_outside_a_vocabulary_is_marked(tiny_checkpoints: dict[str, Path | int]) -> None:
-    from difflens.engine.diff_engine import _compute_lockstep_token_diffs
+    from difflens.engine.diff_engine import _compute_lockstep_token_diffs_with_health
 
     tok = load_tokenizer(parse_model_ref(str(tiny_checkpoints["model_a"])))
-    diffs = _compute_lockstep_token_diffs(
+    diffs, _, _ = _compute_lockstep_token_diffs_with_health(
         lockstep_ids=[9, 257],
         logits_a=torch.zeros((2, 256)),
         logits_b=torch.zeros((2, 260)),
@@ -1487,50 +1487,50 @@ def _lens_points(pairs: list[tuple[float, float]]) -> list[LayerLensPoint]:
 def test_inflection_summary_is_true_for_the_layers_it_names() -> None:
     # Real shape (t1.b.t0): both lean to B through L19, A crosses to its token at L20, biggest jump at L26
     pairs = [(3.0, 8.0)] * 19 + [(0.17, 9.65), (-2.80, 9.29), (-1.25, 11.60), (-4.91, 10.62), (-8.12, 12.70), (-5.64, 10.25)]
-    layer, step_layer, summary = _summarize_inflection(_lens_points(pairs))
+    layer, step_layer, summary = summarize_inflection(_lens_points(pairs))
     assert (layer, step_layer) == (20, 23)
     assert summary == "Splits at L20 (gap +12.09 logit, +15.89 at L24, largest step +5.29 at L23)"
 
     # Multiple crossings: brief split at L1 re-converges at L2, permanent split starts at L3
     crossing = _lens_points([(2.0, 5.0), (-0.7, 9.8), (0.6, 11.3), (-8.0, 12.1), (-5.5, 6.5)])
-    layer, step_layer, summary = _summarize_inflection(crossing)
+    layer, step_layer, summary = summarize_inflection(crossing)
     assert (layer, step_layer) == (3, 3)
     assert summary == "Splits at L3 (gap +20.10 logit, +12.00 at L4)"
 
     # Tiny wobble near zero (+0.04) is ignored as noise; split starts once both sides clear 0.1 logit
     wobble = _lens_points([(-12.8, -0.16), (-12.6, 0.04), (-14.5, 0.83), (-8.0, 1.66)])
-    layer, _, summary = _summarize_inflection(wobble)
+    layer, _, summary = summarize_inflection(wobble)
     assert layer == 2 and summary.startswith("Splits at L2")
 
     # Genuine split from L0
-    layer, _, summary = _summarize_inflection(_lens_points([(-2.0, 2.0), (-2.1, 2.1)]))
+    layer, _, summary = summarize_inflection(_lens_points([(-2.0, 2.0), (-2.1, 2.1)]))
     assert layer == 0 and summary.startswith("Splits from L0")
 
     # Uncalibrated early layers with huge same-side logits do not trigger a false L0 split
     early_giant = _lens_points([(-143.8, -5.6), (-120.0, -3.0), (-1.0, 1.6), (-1.6, 3.6)])
-    layer, _, _ = _summarize_inflection(early_giant)
+    layer, _, _ = summarize_inflection(early_giant)
     assert layer == 2
 
 
 def test_inflection_summary_reports_no_split_when_there_is_none() -> None:
     # Both models favor the same token at the final layer (even with a large logit difference)
-    layer, step_layer, summary = _summarize_inflection(_lens_points([(-1.0, -1.0), (-3.5, -4.3)]))
+    layer, step_layer, summary = summarize_inflection(_lens_points([(-1.0, -1.0), (-3.5, -4.3)]))
     assert layer is None and step_layer == 1 and "No split" in summary
 
     # Transient mid-layer crossing that re-converges by the final layer -> no split
-    layer, _, summary = _summarize_inflection(_lens_points([(-1.0, -1.0), (-0.5, 0.6), (-0.2, -0.7)]))
+    layer, _, summary = summarize_inflection(_lens_points([(-1.0, -1.0), (-0.5, 0.6), (-0.2, -0.7)]))
     assert layer is None and "No split" in summary
 
     # Opposite signs at final layer, but within 0.25-logit tie noise -> no clear split
-    layer, _, summary = _summarize_inflection(_lens_points([(0.0, 0.0), (-0.05, 0.05)]))
+    layer, _, summary = summarize_inflection(_lens_points([(0.0, 0.0), (-0.05, 0.05)]))
     assert layer is None and "No clear split" in summary
 
     # Genuine small flip that clears 0.25-logit total gap (even if one side is narrow, e.g. +0.08)
-    layer, _, _ = _summarize_inflection(_lens_points([(-2.0, -1.0), (-2.0, 0.08)]))
+    layer, _, _ = summarize_inflection(_lens_points([(-2.0, -1.0), (-2.0, 0.08)]))
     assert layer == 1
 
     # Different layer counts -> layers are unaligned, so no split layer is reported
-    layer, step_layer, summary = _summarize_inflection(
+    layer, step_layer, summary = summarize_inflection(
         _lens_points([(-2.0, 2.0), (-3.0, 3.0)]),
         num_layers_a=24,
         num_layers_b=32,
@@ -1540,7 +1540,7 @@ def test_inflection_summary_reports_no_split_when_there_is_none() -> None:
     assert "No aligned split" in summary and "24" in summary and "32" in summary
 
     # Identical logits across all layers
-    assert _summarize_inflection(_lens_points([(1.0, 1.0), (-2.0, -2.0)])) == (
+    assert summarize_inflection(_lens_points([(1.0, 1.0), (-2.0, -2.0)])) == (
         None,
         None,
         "Identical logits across all layers (Δ=0.00)",

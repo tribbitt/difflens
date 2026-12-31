@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -14,7 +13,13 @@ from pathlib import Path
 from typing import Any
 
 from difflens.schemas import ModelRef
-from difflens.specs import parse_model_ref, safe_path_is_file
+from difflens.specs import (
+    extract_adapter_base,
+    parse_model_ref,
+    read_json_if_exists,
+    read_weight_map_files,
+    safe_path_is_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -121,20 +126,6 @@ class _DefaultHubClient:
         return str(hf_hub_download(**kwargs))
 
 
-def _read_weight_map_files(index_path: Path) -> list[str] | None:
-    try:
-        data = json.loads(index_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    weight_map = data.get("weight_map")
-    if not isinstance(weight_map, dict) or not weight_map:
-        return None
-    files = sorted({str(v) for v in weight_map.values() if isinstance(v, str) and v})
-    return files or None
-
-
 def _is_snapshot_complete(snapshot_dir: Path, *, is_adapter: bool) -> bool:
     """Return True if a cached snapshot directory already has weights (and tokenizer for full models)."""
     if is_adapter:
@@ -143,7 +134,7 @@ def _is_snapshot_complete(snapshot_dir: Path, *, is_adapter: bool) -> bool:
         for idx_name in ("adapter_model.safetensors.index.json", "adapter_model.bin.index.json"):
             idx_path = snapshot_dir / idx_name
             if idx_path.is_file():
-                shards = _read_weight_map_files(idx_path)
+                shards = read_weight_map_files(idx_path)
                 if shards and all((snapshot_dir / s).is_file() for s in shards):
                     return True
         return False
@@ -153,7 +144,7 @@ def _is_snapshot_complete(snapshot_dir: Path, *, is_adapter: bool) -> bool:
         for idx_name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
             idx_path = snapshot_dir / idx_name
             if idx_path.is_file():
-                shards = _read_weight_map_files(idx_path)
+                shards = read_weight_map_files(idx_path)
                 if shards and all((snapshot_dir / s).is_file() for s in shards):
                     has_weights = True
                     break
@@ -476,7 +467,7 @@ def _plan_repo_downloads(
 
     def _load_weight_map(index_name: str) -> list[str] | None:
         idx_path = _download_small_metadata(index_name)
-        return _read_weight_map_files(idx_path) if idx_path is not None else None
+        return read_weight_map_files(idx_path) if idx_path is not None else None
 
     selected, is_adapter = select_repo_files(
         siblings,
@@ -512,21 +503,14 @@ def _plan_repo_downloads(
 
 
 def _read_adapter_hub_base(adapter_config_path: Path) -> tuple[str, str | None] | None:
-    try:
-        data = json.loads(adapter_config_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    data = read_json_if_exists(adapter_config_path)
+    base, rev = extract_adapter_base(data)
+    if not base:
         return None
-    if not isinstance(data, dict):
-        return None
-    base = data.get("base_model_name_or_path")
-    if not isinstance(base, str) or not base.strip():
-        return None
-    parsed = parse_model_ref(base.strip())
+    parsed = parse_model_ref(base)
     if parsed.kind != "hf_hub":
         return None
-    rev = data.get("revision")
-    base_rev = str(rev).strip() if isinstance(rev, str) and rev.strip() else parsed.revision
-    return parsed.path, base_rev
+    return parsed.path, rev or parsed.revision
 
 
 def ensure_side_downloaded(

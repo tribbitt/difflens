@@ -18,6 +18,15 @@ _HF_HUB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*
 _VALID_SSH_HOST_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*$")
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
+# Shared filenames used by preflight and loader to decide whether a LoRA directory ships its own tokenizer.
+TOKENIZER_FILES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "tokenizer.model",
+    "vocab.json",
+    "spiece.model",
+)
+
 
 def validate_ssh_host(host: str) -> str:
     """Reject empty or option-injecting SSH host names (e.g. starting with '-')."""
@@ -59,6 +68,60 @@ def safe_path_resolve(path: Path) -> Path:
         return path
 
 
+def read_json_with_error(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Read a JSON object from `path`, returning `(data, None)` or `(None, error_message)`."""
+    if not safe_path_is_file(path):
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return None, f"invalid JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}"
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, str(exc)
+    if not isinstance(data, dict):
+        return None, "expected a JSON object"
+    return data, None
+
+
+def read_json_if_exists(path: Path) -> dict[str, Any] | None:
+    """Read a JSON object from `path`, returning `None` if missing, unreadable, or not an object."""
+    data, _ = read_json_with_error(path)
+    return data
+
+
+def read_weight_map_files(index_path: Path) -> list[str] | None:
+    """Return sorted shard filenames referenced by a `*.index.json` `weight_map`, or `None`."""
+    data = read_json_if_exists(index_path)
+    if not data:
+        return None
+    weight_map = data.get("weight_map")
+    if not isinstance(weight_map, dict) or not weight_map:
+        return None
+    files = sorted({str(v) for v in weight_map.values() if isinstance(v, str) and v})
+    return files or None
+
+
+def extract_adapter_base(
+    adapter_cfg: dict[str, Any] | None,
+    *,
+    explicit_base: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return `(base_model_name_or_path, base_revision)` with `explicit_base` taking precedence."""
+    base: str | None = explicit_base
+    if not base and adapter_cfg:
+        raw_base = adapter_cfg.get("base_model_name_or_path")
+        if isinstance(raw_base, str) and raw_base.strip():
+            base = raw_base.strip()
+        elif raw_base:
+            base = str(raw_base)
+    rev: str | None = None
+    if adapter_cfg:
+        raw_rev = adapter_cfg.get("revision")
+        if raw_rev is not None and str(raw_rev).strip():
+            rev = str(raw_rev).strip()
+    return base, rev
+
+
 def absolute_if_local_dir(path_or_id: str | None) -> str | None:
     """Make a relative local directory absolute so a stored run does not depend on the working directory."""
     if not path_or_id:
@@ -95,11 +158,8 @@ def parse_model_ref(raw: str, base_model: str | None = None) -> ModelRef:
         is_lora = safe_path_is_file(p / "adapter_config.json")
         detected_base = local_base
         if is_lora and not detected_base:
-            try:
-                cfg = json.loads((p / "adapter_config.json").read_text(encoding="utf-8"))
-                detected_base = cfg.get("base_model_name_or_path")
-            except Exception:
-                pass
+            cfg = read_json_if_exists(p / "adapter_config.json")
+            detected_base, _ = extract_adapter_base(cfg)
         return ModelRef(
             raw=raw,
             kind="local",

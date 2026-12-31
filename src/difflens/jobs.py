@@ -184,14 +184,6 @@ def _coerce_prompts_source_and_config(
     return prompts, str(params.get("suite_source") or source), cfg
 
 
-def _coerce_prompts_and_source(
-    params: dict[str, Any],
-    store: RunStore | None = None,
-) -> tuple[list[PromptItem], str]:
-    prompts, source, _cfg = _coerce_prompts_source_and_config(params, store=store)
-    return prompts, source
-
-
 def _merge_sampling_config(raw: Any, suite_cfg: DiffLensConfig | None) -> SamplingConfig:
     if isinstance(raw, SamplingConfig):
         return raw

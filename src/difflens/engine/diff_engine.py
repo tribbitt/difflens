@@ -954,31 +954,6 @@ def _compute_lockstep_token_diffs_with_health(
     return diffs, has_non_finite, non_finite_side
 
 
-def _compute_lockstep_token_diffs(
-    lockstep_ids: list[int],
-    logits_a: torch.Tensor,
-    logits_b: torch.Tensor,
-    tokenizer_a: PreTrainedTokenizerBase,
-    tokenizer_b: PreTrainedTokenizerBase,
-    lockstep_source: Literal["a", "b"],
-    thresholds: ThresholdConfig,
-) -> list[TokenDiff]:
-    """Compute exact per-token KL, JS, top-k, rank flips, and confident flips."""
-    diffs, _, _ = _compute_lockstep_token_diffs_with_health(
-        lockstep_ids=lockstep_ids,
-        logits_a=logits_a,
-        logits_b=logits_b,
-        tokenizer_a=tokenizer_a,
-        tokenizer_b=tokenizer_b,
-        lockstep_source=lockstep_source,
-        thresholds=thresholds,
-    )
-    return diffs
-
-
-_summarize_inflection = summarize_inflection
-
-
 def _dla_component_label(attn: float, mlp: float, direction: float, seq_label: str) -> str:
     """Name the sublayer that pushes in `direction` (+1 or -1), given signed contributions."""
     attn_push, mlp_push = attn * direction, mlp * direction
@@ -1860,17 +1835,6 @@ class DiffEngine:
         # The last completion token is never the context of a scored token, so it is not counted
         _, oov_context = clamp_token_ids(model, tok, prompt_ids + completion_ids[:-1])
         return logits, oov_context
-
-    def _single_side_final_logits(self, side: Literal["a", "b"], prefix: list[int]) -> torch.Tensor:
-        h = self.handle
-        with h.use_model(side) as model:
-            safe_prefix, _ = clamp_token_ids(model, h.get_tokenizer(side), prefix)
-            inp = torch.tensor([safe_prefix], dtype=torch.long, device=h.device)
-            try:
-                out = model(input_ids=inp, use_cache=False)
-            except TypeError:
-                out = model(input_ids=inp)
-            return (out.logits if hasattr(out, "logits") else out[0])[0, -1].detach().float().cpu()
 
     def _single_side_internals(
         self,

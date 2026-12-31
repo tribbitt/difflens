@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gc
-import json
 import threading
 import traceback
 from collections.abc import Callable, Iterator
@@ -16,21 +15,18 @@ import torch.nn as nn
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
 
 from difflens.schemas import ModelRef, PromptItem
-from difflens.specs import compare_model_identities
+from difflens.specs import TOKENIZER_FILES as _TOKENIZER_FILES
+from difflens.specs import (
+    compare_model_identities,
+    extract_adapter_base,
+    read_json_if_exists,
+)
 
 Strategy = Literal["lora_hot_swap", "dual", "sequential"]
 
 _ADAPTER_A = "difflens_side_a"
 _ADAPTER_B = "difflens_side_b"
 _ADAPTER_SINGLE = "difflens_single"
-
-_TOKENIZER_FILES = (
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "tokenizer.model",
-    "vocab.json",
-    "spiece.model",
-)
 
 
 def resolve_device(device: str | None = None, gpu_index: int | None = None) -> torch.device:
@@ -125,14 +121,7 @@ def get_vram_stats(device: torch.device) -> tuple[float | None, float | None]:
 def _read_adapter_config(ref: ModelRef) -> dict[str, Any] | None:
     """Read `adapter_config.json` for a local or Hub LoRA reference."""
     if ref.kind == "local":
-        cfg_path = Path(ref.path) / "adapter_config.json"
-        if cfg_path.is_file():
-            try:
-                data = json.loads(cfg_path.read_text(encoding="utf-8"))
-                return data if isinstance(data, dict) else None
-            except Exception:
-                return None
-        return None
+        return read_json_if_exists(Path(ref.path) / "adapter_config.json")
 
     if ref.kind == "hf_hub":
         # Check the local HF cache before importing peft (~0.7s, ~100MB RSS) for non-LoRA Hub repos.
@@ -145,8 +134,7 @@ def _read_adapter_config(ref: ModelRef) -> dict[str, Any] | None:
                 revision=ref.revision,
             )
             if isinstance(cached_adapter, str):
-                data = json.loads(Path(cached_adapter).read_text(encoding="utf-8"))
-                return data if isinstance(data, dict) else None
+                return read_json_if_exists(Path(cached_adapter))
             if cached_adapter is not None:
                 return None  # Cache recorded that this repo has no adapter_config.json
             cached_cfg = try_to_load_from_cache(
@@ -176,24 +164,16 @@ def _resolve_lora_base(ref: ModelRef) -> str | None:
     """Return base model path/ID for a LoRA ref, inspecting adapter_config.json if needed."""
     if ref.base_model:
         return ref.base_model
-    cfg = _read_adapter_config(ref)
-    if cfg:
-        base = cfg.get("base_model_name_or_path")
-        if base:
-            return str(base)
-    return None
+    base, _ = extract_adapter_base(_read_adapter_config(ref))
+    return base
 
 
 def _resolve_lora_base_revision(ref: ModelRef) -> str | None:
     """Return the base model revision associated with `ref`."""
     if not _is_lora_ref(ref):
         return ref.revision or None
-    cfg = _read_adapter_config(ref)
-    if cfg:
-        rev = cfg.get("revision")
-        if rev is not None and str(rev).strip():
-            return str(rev).strip()
-    return None
+    _, rev = extract_adapter_base(_read_adapter_config(ref))
+    return rev
 
 
 def _adapter_hot_swap_incompatible(ref: ModelRef) -> bool:
@@ -222,13 +202,6 @@ def _is_lora_ref(ref: ModelRef) -> bool:
     if ref.kind == "hf_hub":
         return _read_adapter_config(ref) is not None
     return False
-
-
-def _normalize_ref_id(path_or_id: str) -> str:
-    p = Path(path_or_id).expanduser()
-    if p.exists():
-        return str(p.resolve())
-    return path_or_id.strip()
 
 
 def _has_local_tokenizer_files(path: str) -> bool:
@@ -352,8 +325,8 @@ def _read_local_adapter_checkpoint_keys(adapter_dir: Path) -> list[str]:
             return list(f.keys())
 
     idx_path = adapter_dir / "adapter_model.safetensors.index.json"
-    if idx_path.is_file():
-        idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+    idx_data = read_json_if_exists(idx_path)
+    if idx_data:
         weight_map = idx_data.get("weight_map", {})
         if isinstance(weight_map, dict):
             return list(weight_map.keys())

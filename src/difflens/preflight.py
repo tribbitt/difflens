@@ -30,18 +30,23 @@ from difflens.schemas import (
     StructuredError,
     compute_usable_vram_gb,
 )
+from difflens.specs import TOKENIZER_FILES as _TOKENIZER_FILES
 from difflens.specs import (
     absolute_if_local_dir,
     compare_model_identities,
+    extract_adapter_base,
     fingerprint_hub_model,
     fingerprint_local_checkpoint,
     parse_model_ref,
+    read_weight_map_files,
     safe_path_exists,
     safe_path_is_dir,
     safe_path_is_file,
     safe_path_resolve,
     validate_same_host,
 )
+from difflens.specs import read_json_if_exists as _read_json_if_exists
+from difflens.specs import read_json_with_error as _read_json_with_error
 
 _DEEPSPEED_RE = re.compile(r"^(bf16_|fp32_|fp16_)?zero_pp_rank_|^mp_rank_", re.IGNORECASE)
 _FSDP_RE = re.compile(r"fsdp|^model_rank_\d+\.pt$|^optim_states", re.IGNORECASE)
@@ -57,14 +62,6 @@ _LOCAL_DIR_PREFIXES = frozenset(
         "weights",
         "lora",
     }
-)
-# Must match `_TOKENIZER_FILES` in engine/loader.py: these decide which tokenizer a LoRA adapter loads.
-_TOKENIZER_FILES = (
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "tokenizer.model",
-    "vocab.json",
-    "spiece.model",
 )
 _DOUBLE_BOS_TEMPLATE_TOKENS = (
     "<|begin_of_text|>",
@@ -370,25 +367,6 @@ def detect_local_gpus() -> list[GpuInfo]:
 # ---------------------------------------------------------------------------
 # Static checkpoint inspection helpers
 # ---------------------------------------------------------------------------
-
-
-def _read_json_with_error(path: Path) -> tuple[dict[str, Any] | None, str | None]:
-    if not safe_path_is_file(path):
-        return None, None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        return None, f"invalid JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}"
-    except (OSError, UnicodeDecodeError) as exc:
-        return None, str(exc)
-    if not isinstance(data, dict):
-        return None, "expected a JSON object"
-    return data, None
-
-
-def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
-    data, _ = _read_json_with_error(path)
-    return data
 
 
 def _try_read_hf_cached_json(
@@ -920,9 +898,8 @@ def _inspect_local_checkpoint_detailed(
     # Validate shard index files if present
     if p.is_dir():
         for idx_name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
-            idx_data = _read_json_if_exists(p / idx_name)
-            if idx_data and isinstance(idx_data.get("weight_map"), dict):
-                referenced = sorted({str(v) for v in idx_data["weight_map"].values()})
+            referenced = read_weight_map_files(p / idx_name)
+            if referenced:
                 for shard_name in referenced:
                     if not (p / shard_name).is_file():
                         extras.missing_shards.append(shard_name)
@@ -1082,7 +1059,10 @@ def _inspect_local_checkpoint_detailed(
 
     if adapter_cfg:
         # Explicit --base / ref.base_model takes precedence over adapter_config.json (matching loader.py)
-        base_model_name_or_path = ref.base_model or adapter_cfg.get("base_model_name_or_path")
+        base_model_name_or_path, extras.adapter_base_revision = extract_adapter_base(
+            adapter_cfg,
+            explicit_base=ref.base_model,
+        )
         if adapter_cfg.get("r") is not None:
             try:
                 lora_r = int(adapter_cfg["r"])
@@ -1097,8 +1077,6 @@ def _inspect_local_checkpoint_detailed(
         lora_modules_to_save = _normalize_str_list(adapter_cfg.get("modules_to_save"))
         raw_bias = adapter_cfg.get("bias")
         extras.lora_bias = str(raw_bias).strip().lower() if raw_bias is not None else "none"
-        raw_rev = adapter_cfg.get("revision")
-        extras.adapter_base_revision = str(raw_rev).strip() if raw_rev is not None and str(raw_rev).strip() else None
         if valid_sf_headers:
             lora_b_max_abs, lora_b_l2_norm, has_non_finite_lora = _inspect_lora_b_weights(valid_sf_headers)
             if has_non_finite_lora:
