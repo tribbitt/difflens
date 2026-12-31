@@ -2339,7 +2339,7 @@ def test_hub_download_progress_fake_client_xet_throttling_lora_offline_and_error
     assert lora_updates[0] == (0, 24_000_400)
     assert lora_updates[-1] == (24_000_400, 24_000_400)
 
-    # 6) load_model_pair emits Downloading -> Loading (null bytes) and preserves error_code + side on failures
+    # 6) load_model_pair emits Downloading -> Loading (null bytes)
     events: list[tuple[str, str, int | None, int | None]] = []
     monkeypatch.setattr(loader_mod, "load_tokenizer", lambda ref, **kw: object())
     monkeypatch.setattr(loader_mod, "_load_single_model", lambda ref, **kw: object())
@@ -2363,13 +2363,99 @@ def test_hub_download_progress_fake_client_xet_throttling_lora_offline_and_error
     assert events[1] == ("dl", "a", 100, 100)
     assert events[2] == ("load", "a", None, None)
 
-    # Failed download on side B keeps error_code and details.side == "b"
-    def _fail_b(ref: ModelRef, on_progress: Any, **kw: Any) -> bool:
-        if ref.path == "org/missing":
-            raise OSError("404 Client Error: Repository Not Found for url: org/missing")
-        return False
+    # 7) Planning failure (offline unrecognized cache or mirror without repo_info) never fails load
+    unrecognized_dir = tmp_path / "hub_cache" / "org--qwen_custom"
+    unrecognized_dir.mkdir(parents=True, exist_ok=True)
+    (unrecognized_dir / "config.json").write_text("{}", encoding="utf-8")
+    (unrecognized_dir / "model.safetensors").write_text("x", encoding="utf-8")
+    (unrecognized_dir / "qwen.tiktoken").write_text("x", encoding="utf-8")
 
-    monkeypatch.setattr(hd_mod, "ensure_side_downloaded", _fail_b)
+    client_plan_fail = _FakeHubClient(
+        {"org/qwen_custom": {"error": ConnectionError("no network")}},
+        offline=False,
+    )
+    client_plan_fail.cache[("org/qwen_custom", "config.json", None)] = unrecognized_dir / "config.json"
+    plan_updates: list[tuple[int, int | None]] = []
+    assert (
+        ensure_side_downloaded(
+            ModelRef(raw="org/qwen_custom", kind="hf_hub", path="org/qwen_custom"),
+            on_progress=lambda dl, tot: plan_updates.append((dl, tot)),
+            hub_client=client_plan_fail,
+        )
+        is False
+    )
+    assert plan_updates == []
+
+    # 8) Download failure falls back to from_pretrained and returns True so loader clears download bar
+    class _FailingDownloadClient(_FakeHubClient):
+        def __init__(self, repos: dict[str, dict[str, Any]], dl_error: BaseException) -> None:
+            super().__init__(repos)
+            self._dl_error = dl_error
+
+        def hf_hub_download(self, repo_id: str, filename: str, *, revision: str | None = None, tqdm_class: type[Any] | None = None) -> str:
+            raise self._dl_error
+
+    client_dl_fail = _FailingDownloadClient(repos_xet, RuntimeError("mirror file error"))
+    dl_fail_updates: list[tuple[int, int | None]] = []
+    assert (
+        ensure_side_downloaded(
+            ModelRef(raw="org/m1", kind="hf_hub", path="org/m1"),
+            on_progress=lambda dl, tot: dl_fail_updates.append((dl, tot)),
+            hub_client=client_dl_fail,
+        )
+        is True
+    )
+    assert dl_fail_updates == [(0, 12_001_000)]
+
+    # End-to-end through load_model_pair: download failure resets to Loading and still succeeds via from_pretrained
+    fallback_events: list[tuple[str, str, int | None, int | None]] = []
+    monkeypatch.setattr(hd_mod, "_DefaultHubClient", lambda: _FailingDownloadClient(repos_xet, RuntimeError("transient")))
+    monkeypatch.setattr(hd_mod, "ensure_side_downloaded", ensure_side_downloaded)
+    loader_mod.load_model_pair(
+        ModelRef(raw="org/m1", kind="hf_hub", path="org/m1"),
+        ModelRef(raw="org/m1", kind="hf_hub", path="org/m1"),
+        device="cpu",
+        dtype="fp32",
+        eager=True,
+        on_load_side=lambda s: fallback_events.append(("load", s, None, None)),
+        on_download_progress=lambda s, dl, tot: fallback_events.append(("dl", s, dl, tot)),
+    )
+    assert ("dl", "a", 0, 12_001_000) in fallback_events
+    assert ("load", "a", None, None) in fallback_events
+
+    # 9) Cancel (SystemExit / KeyboardInterrupt) passes straight through planning and file download
+    for cancel_exc in (SystemExit(143), KeyboardInterrupt()):
+        client_cancel_plan = _FakeHubClient({"org/m1": {"error": cancel_exc}})
+        with pytest.raises(type(cancel_exc)):
+            ensure_side_downloaded(
+                ModelRef(raw="org/m1", kind="hf_hub", path="org/m1"),
+                on_progress=lambda dl, tot: None,
+                hub_client=client_cancel_plan,
+            )
+        client_cancel_dl = _FailingDownloadClient(repos_xet, cancel_exc)
+        with pytest.raises(type(cancel_exc)):
+            ensure_side_downloaded(
+                ModelRef(raw="org/m1", kind="hf_hub", path="org/m1"),
+                on_progress=lambda dl, tot: None,
+                hub_client=client_cancel_dl,
+            )
+
+    # 10) Nonexistent repo on side B: pre-download skips, from_pretrained raises MODEL_NOT_FOUND with side == "b"
+    missing_err = OSError("404 Client Error: Repository Not Found for url: org/missing")
+    client_missing = _FakeHubClient(
+        {
+            "org/a": {"sha": "5" * 40, "siblings": [RepoFileEntry("config.json", 10)]},
+            "org/missing": {"error": missing_err},
+        }
+    )
+    monkeypatch.setattr(hd_mod, "_DefaultHubClient", lambda: client_missing)
+
+    def _tok_missing_b(ref: ModelRef, **kw: Any) -> object:
+        if ref.path == "org/missing":
+            raise missing_err
+        return object()
+
+    monkeypatch.setattr(loader_mod, "load_tokenizer", _tok_missing_b)
     with pytest.raises(OSError) as err_info:
         loader_mod.load_model_pair(
             ModelRef(raw="org/a", kind="hf_hub", path="org/a"),

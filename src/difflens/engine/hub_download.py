@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -13,6 +14,8 @@ from typing import Any, Callable, Iterable, Literal
 
 from difflens.schemas import ModelRef
 from difflens.specs import parse_model_ref, safe_path_is_file
+
+logger = logging.getLogger(__name__)
 
 DownloadProgressCallback = Callable[[int, int | None], None]
 
@@ -555,26 +558,51 @@ def ensure_side_downloaded(
     planned_repos: set[tuple[str, str | None]] = set()
     planned_files: list[_PlannedFile] = []
 
-    if ref.kind == "hf_hub":
-        files, adapter_base = _plan_repo_downloads(
-            client,
-            ref.path,
-            ref.revision,
-            trust_remote_code=trust_remote_code,
-            planned_repos=planned_repos,
-        )
-        planned_files.extend(files)
+    try:
+        if ref.kind == "hf_hub":
+            files, adapter_base = _plan_repo_downloads(
+                client,
+                ref.path,
+                ref.revision,
+                trust_remote_code=trust_remote_code,
+                planned_repos=planned_repos,
+            )
+            planned_files.extend(files)
 
-        # Explicit --base overrides adapter_config's base_model_name_or_path
-        effective_base: tuple[str, str | None] | None = None
-        if ref.base_model:
-            parsed_base = parse_model_ref(ref.base_model)
-            if parsed_base.kind == "hf_hub":
-                effective_base = (parsed_base.path, parsed_base.revision)
-        elif adapter_base is not None:
-            effective_base = adapter_base
+            # Explicit --base overrides adapter_config's base_model_name_or_path
+            effective_base: tuple[str, str | None] | None = None
+            if ref.base_model:
+                parsed_base = parse_model_ref(ref.base_model)
+                if parsed_base.kind == "hf_hub":
+                    effective_base = (parsed_base.path, parsed_base.revision)
+            elif adapter_base is not None:
+                effective_base = adapter_base
 
-        if effective_base is not None:
+            if effective_base is not None:
+                base_files, _ = _plan_repo_downloads(
+                    client,
+                    effective_base[0],
+                    effective_base[1],
+                    trust_remote_code=trust_remote_code,
+                    planned_repos=planned_repos,
+                )
+                planned_files.extend(base_files)
+
+        elif ref.kind == "local":
+            # A local LoRA adapter may reference an uncached Hugging Face Hub base model
+            p = Path(os.path.expanduser(ref.path))
+            acfg_path = p / "adapter_config.json"
+            if not safe_path_is_file(acfg_path):
+                return False
+            effective_base = None
+            if ref.base_model:
+                parsed_base = parse_model_ref(ref.base_model)
+                if parsed_base.kind == "hf_hub":
+                    effective_base = (parsed_base.path, parsed_base.revision)
+            else:
+                effective_base = _read_adapter_hub_base(acfg_path)
+            if effective_base is None:
+                return False
             base_files, _ = _plan_repo_downloads(
                 client,
                 effective_base[0],
@@ -583,31 +611,13 @@ def ensure_side_downloaded(
                 planned_repos=planned_repos,
             )
             planned_files.extend(base_files)
-
-    elif ref.kind == "local":
-        # A local LoRA adapter may reference an uncached Hugging Face Hub base model
-        p = Path(os.path.expanduser(ref.path))
-        acfg_path = p / "adapter_config.json"
-        if not safe_path_is_file(acfg_path):
-            return False
-        effective_base = None
-        if ref.base_model:
-            parsed_base = parse_model_ref(ref.base_model)
-            if parsed_base.kind == "hf_hub":
-                effective_base = (parsed_base.path, parsed_base.revision)
         else:
-            effective_base = _read_adapter_hub_base(acfg_path)
-        if effective_base is None:
             return False
-        base_files, _ = _plan_repo_downloads(
-            client,
-            effective_base[0],
-            effective_base[1],
-            trust_remote_code=trust_remote_code,
-            planned_repos=planned_repos,
-        )
-        planned_files.extend(base_files)
-    else:
+    except Exception as exc:
+        # Never break loads that from_pretrained can satisfy (e.g. offline cache fallback for
+        # non-standard filenames, mirrors without repo_info, or letting from_pretrained raise
+        # its own canonical error). BaseException (KeyboardInterrupt/SystemExit) passes through.
+        logger.debug("Skipping pre-download planning for %s: %s", ref.path, exc)
         return False
 
     if not planned_files:
@@ -628,12 +638,19 @@ def ensure_side_downloaded(
         bar_ids: list[int] = []
         bar_cls = tracker.make_tqdm_class(pf.size, bar_ids)
         dl_rev = pf.requested_revision if pf.use_requested_revision else (pf.commit_sha or pf.requested_revision)
-        local_path = client.hf_hub_download(
-            pf.repo_id,
-            pf.filename,
-            revision=dl_rev,
-            tqdm_class=bar_cls,
-        )
+        try:
+            local_path = client.hf_hub_download(
+                pf.repo_id,
+                pf.filename,
+                revision=dl_rev,
+                tqdm_class=bar_cls,
+            )
+        except Exception as exc:
+            # Let from_pretrained decide: it may recover from cache, skip an optional file,
+            # resume via .incomplete/xet cache, or raise the canonical error. Return True so
+            # loader resets the UI from "Downloading..." back to "Loading...".
+            logger.debug("Pre-download failed for %s/%s; falling back to from_pretrained: %s", pf.repo_id, pf.filename, exc)
+            return True
         fallback_size = 0
         if pf.size is None:
             try:
