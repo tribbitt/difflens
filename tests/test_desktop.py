@@ -23,7 +23,7 @@ import pytest
 import webview
 from typer.testing import CliRunner
 
-from difflens import EXIT_RUNTIME_ERROR, EXIT_USAGE_ERROR, desktop, jobs
+from difflens import EXIT_OK, EXIT_RUNTIME_ERROR, EXIT_USAGE_ERROR, app_install, desktop, jobs
 from difflens.api import create_app
 from difflens.cli import app as cli_app
 from difflens.desktop import DesktopBridge, DesktopServer, ScreenRect, WindowBounds
@@ -931,26 +931,26 @@ def _png_pixels(data: bytes) -> tuple[int, list[bytes]]:
 
 
 def test_icon_has_transparent_corners_and_an_orange_lens() -> None:
-    size, rows = _png_pixels(desktop.render_icon_png(64))
+    size, rows = _png_pixels(app_install.render_icon_png(64))
     assert size == 64
     assert rows[0][:4] == b"\x00\x00\x00\x00"
     assert rows[32][32 * 4 : 33 * 4] == bytes([217, 119, 58, 255])
 
 
 def test_icns_entries_match_their_sizes() -> None:
-    data = desktop.render_icon_icns()
+    data = app_install.render_icon_icns()
     assert data[:4] == b"icns" and struct.unpack(">I", data[4:8])[0] == len(data)
     pos, found = 8, {}
     while pos < len(data):
         kind, length = struct.unpack(">4sI", data[pos : pos + 8])
         found[kind] = struct.unpack(">I", data[pos + 24 : pos + 28])[0]
         pos += length
-    assert found == desktop._ICNS_TYPES
+    assert found == app_install._ICNS_TYPES
 
 
 @pytest.fixture
 def trusted_python(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(desktop, "_check_bundle_python", lambda python: None)
+    monkeypatch.setattr(app_install, "_check_bundle_python", lambda python: None)
 
 
 def test_install_app_builds_a_complete_bundle(
@@ -961,13 +961,13 @@ def test_install_app_builds_a_complete_bundle(
     venv_python = tmp_path / "my venv" / "bin" / "python"
     venv_python.parent.mkdir(parents=True)
     venv_python.symlink_to(sys.executable)
-    result = desktop.install_app(tmp_path / "Apps", python=venv_python)
+    result = app_install.install_app(tmp_path / "Apps", python=venv_python)
 
     bundle = tmp_path / "Apps" / "DiffLens.app"
     assert result["app_path"] == str(bundle)
     assert [p.name for p in (tmp_path / "Apps").iterdir()] == ["DiffLens.app"]
     info = plistlib.loads((bundle / "Contents" / "Info.plist").read_bytes())
-    assert info["CFBundleIdentifier"] == desktop.BUNDLE_ID
+    assert info["CFBundleIdentifier"] == app_install.BUNDLE_ID
     assert (bundle / "Contents" / "MacOS" / info["CFBundleExecutable"]) == Path(result["executable"])
     assert (bundle / "Contents" / "Resources" / f"{info['CFBundleIconFile']}.icns").read_bytes()[:4] == b"icns"
     assert os.access(result["executable"], os.X_OK)
@@ -984,7 +984,7 @@ def test_launcher_starts_the_desktop_module_with_a_clean_environment(tmp_path: P
     fake_python.parent.mkdir()
     fake_python.write_text('#!/bin/bash\necho "args: $*"\necho "pythonpath: ${PYTHONPATH-unset}"\necho "path: $PATH"\npwd\n')
     fake_python.chmod(0o755)
-    result = desktop.install_app(tmp_path / "Apps", python=fake_python)
+    result = app_install.install_app(tmp_path / "Apps", python=fake_python)
 
     home = tmp_path / "user"
     home.mkdir()
@@ -998,23 +998,23 @@ def test_launcher_starts_the_desktop_module_with_a_clean_environment(tmp_path: P
 
 
 def test_install_app_replaces_only_its_own_bundle(tmp_path: Path, trusted_python: None) -> None:
-    first = desktop.install_app(tmp_path)
+    first = app_install.install_app(tmp_path)
     leftover = Path(first["app_path"]) / "Contents" / "old"
     leftover.touch()
-    desktop.install_app(tmp_path)
+    app_install.install_app(tmp_path)
     assert not leftover.exists()
 
     other = tmp_path / "other" / "DiffLens.app" / "Contents"
     other.mkdir(parents=True)
     (other / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.example.other"}))
     with pytest.raises(FileExistsError):
-        desktop.install_app(tmp_path / "other")
+        app_install.install_app(tmp_path / "other")
     assert [p.name for p in other.iterdir()] == ["Info.plist"]
 
 
 def test_install_app_checks_python_before_it_writes(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="Could not run"):
-        desktop.install_app(tmp_path / "Apps", python=tmp_path / "missing")
+        app_install.install_app(tmp_path / "Apps", python=tmp_path / "missing")
     assert not (tmp_path / "Apps").exists()
 
 
@@ -1038,7 +1038,30 @@ def test_cli_install_app_errors(tmp_path: Path, trusted_python: None, monkeypatc
     assert result.exit_code == EXIT_RUNTIME_ERROR
     assert json.loads(result.stdout)["error"]["error_code"] == "APP_INSTALL_FAILED"
 
-    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", "win32")
     result = runner.invoke(cli_app, ["install-app", "--json"])
     assert result.exit_code == EXIT_USAGE_ERROR
     assert json.loads(result.stdout)["error"]["error_code"] == "UNSUPPORTED_PLATFORM"
+
+
+def test_linux_menu_entry(tmp_path: Path, trusted_python: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "share"))
+    monkeypatch.setenv("DIFFLENS_HOME", str(tmp_path / "100% mine"))
+    monkeypatch.delenv("HF_HOME", raising=False)
+    result = app_install.install_app(python=tmp_path / "my venv" / "python")
+    assert result["app_path"] == str(tmp_path / "share" / "applications" / "difflens.desktop")
+    entry = dict(line.split("=", 1) for line in Path(result["app_path"]).read_text(encoding="utf-8").splitlines()[1:])
+    python = tmp_path / "my venv" / "python"
+    assert entry["Exec"] == f'"env" "DIFFLENS_HOME={tmp_path}/100%% mine" "{python}" "-m" "difflens.desktop"'
+    assert Path(entry["Icon"]).read_bytes()[:4] == b"\x89PNG"
+    assert app_install._desktop_entry_argument('a$b"c') == r'"a\\$b\\"c"'
+
+
+def test_linux_menu_entry_uses_the_browser_without_a_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    served: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(desktop, "desktop_unavailable_reason", lambda: "no Qt")
+    monkeypatch.setattr("difflens.cli._start_server", lambda *args, **options: served.append((*args, options)))
+    assert desktop.main(["run_1"]) == EXIT_OK
+    assert served == [("127.0.0.1", 7842, {"initial_hash": "#run/run_1"})]

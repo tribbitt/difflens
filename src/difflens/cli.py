@@ -881,21 +881,23 @@ def cmd_open(
 
 @app.command("install-app")
 def cmd_install_app(
-    dest: Optional[Path] = typer.Option(None, "--dest", help="Folder for DiffLens.app (default: ~/Applications)."),
+    dest: Optional[Path] = typer.Option(
+        None, "--dest", help="Folder for the app (default: ~/Applications, or the application menu on Linux)."
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
-    """Create a clickable DiffLens.app for this Python environment (macOS)."""
-    if sys.platform != "darwin":
+    """Make DiffLens an app that you can open without a terminal (macOS and Linux)."""
+    if sys.platform != "darwin" and not sys.platform.startswith("linux"):
         _emit_error(
             StructuredError(
                 error_code="UNSUPPORTED_PLATFORM",
-                message="install-app creates a macOS app bundle. On this platform, run `difflens` to open the desktop window.",
+                message="install-app works on macOS and Linux.",
             ),
             json_output=json_output,
         )
         raise typer.Exit(EXIT_USAGE_ERROR)
 
-    from difflens.desktop import install_app
+    from difflens.app_install import install_app
 
     try:
         result = install_app(dest)
@@ -904,9 +906,10 @@ def cmd_install_app(
         raise typer.Exit(EXIT_RUNTIME_ERROR)
     if json_output:
         _emit_json({"ok": True, **result})
-    else:
-        console.print(f"Installed [green]{rich_escape(result['app_path'])}[/green]")
-        console.print(f"  Start it from Finder or Spotlight. Log: {result['log_path']}", markup=False)
+        return
+    console.print(f"Installed [green]{rich_escape(result['app_path'])}[/green]")
+    where = f"Finder or Spotlight. Log: {result['log_path']}" if sys.platform == "darwin" else "the application menu."
+    console.print(f"  Start it from {where}", markup=False)
 
 
 # ---------------------------------------------------------------------------

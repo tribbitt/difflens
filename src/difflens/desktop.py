@@ -1,28 +1,22 @@
-"""Native desktop window for DiffLens (pywebview) and the macOS `DiffLens.app` bundle."""
+"""Native desktop window for DiffLens (pywebview)."""
 
 from __future__ import annotations
 
 import argparse
+import ctypes.util
 import importlib.util
 import json
 import logging
 import os
-import platform
-import plistlib
 import re
-import shlex
-import shutil
 import socket
-import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import traceback
 import urllib.request
 import webbrowser
-import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -30,12 +24,11 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from difflens import EXIT_OK, EXIT_RUNTIME_ERROR, __version__
 from difflens.api import WEB_DIR, create_app, unload_active_engine
+from difflens.app_install import APP_NAME, render_icon_png
 from difflens.storage import _atomic_write_json, get_difflens_home, load_prefs
 
 logger = logging.getLogger(__name__)
 
-APP_NAME = "DiffLens"
-BUNDLE_ID = "local.difflens.desktop"
 LOOPBACK_HOST = "127.0.0.1"
 DEFAULT_WIDTH, DEFAULT_HEIGHT = 1440, 960
 # Small, because a window that cannot get as small as the tile of a tiling manager covers the window next to it.
@@ -67,6 +60,13 @@ def desktop_unavailable_reason() -> str | None:
             return "no display was found (DISPLAY and WAYLAND_DISPLAY are not set)"
         if not any(importlib.util.find_spec(name) for name in ("gi", "PyQt6", "PySide6", "PyQt5", "PySide2")):
             return "pywebview needs GTK (PyGObject) or Qt on Linux"
+        # Without this library Qt ends the whole process on X11, and there is no error to catch.
+        if (
+            not os.environ.get("WAYLAND_DISPLAY")
+            and not importlib.util.find_spec("gi")
+            and ctypes.util.find_library("xcb-cursor") is None
+        ):
+            return "Qt needs the library libxcb-cursor (on Debian and Ubuntu: sudo apt install libxcb-cursor0)"
     elif os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
         # macOS and Windows would open the window on the screen of the remote machine.
         return "this is an SSH session"
@@ -797,6 +797,8 @@ def run_desktop(run_id: str | None = None, *, port: int = 0, store: Any | None =
     try:
         if is_macos:
             _set_macos_app_name()
+        if sys.platform.startswith("linux") and not importlib.util.find_spec("gi"):
+            os.environ.setdefault("PYWEBVIEW_GUI", "qt")  # else pywebview logs a long error about GTK first
         import webview
 
         screens = list(webview.screens)  # Loads the GUI toolkit.
@@ -867,214 +869,7 @@ def run_desktop(run_id: str | None = None, *, port: int = 0, store: Any | None =
 
 
 # ---------------------------------------------------------------------------
-# App icon
-# ---------------------------------------------------------------------------
-
-
-def _encode_png(rgba: Any) -> bytes:
-    height, width, _ = rgba.shape
-
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-
-    rows = b"".join(b"\x00" + rgba[y].tobytes() for y in range(height))
-    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b"")
-
-
-def render_icon_png(size: int) -> bytes:
-    """Draw the icon: circle A and circle B overlap, and the lens between them is the diff."""
-    import numpy as np
-
-    axis = (np.arange(size) + 0.5) / size * 2 - 1
-    x, y = np.meshgrid(axis, axis)
-    pixel = 2 / size
-    canvas = np.zeros((size, size, 4))
-
-    def paint(distance: Any, color: Any) -> None:
-        """Blend a shape. `distance` is negative inside it, and the edge is one pixel wide."""
-        alpha = np.clip(0.5 - distance / pixel, 0, 1)[..., None]
-        canvas[..., :3] = canvas[..., :3] * (1 - alpha) + np.asarray(color) / 255 * alpha
-        canvas[..., 3:] = canvas[..., 3:] * (1 - alpha) + alpha
-
-    # macOS icon grid: an 824 px rounded square on a 1024 px canvas.
-    half, corner = 824 / 1024, 0.36
-    qx, qy = np.abs(x) - half + corner, np.abs(y) - half + corner
-    tile = np.hypot(np.maximum(qx, 0), np.maximum(qy, 0)) + np.minimum(np.maximum(qx, qy), 0) - corner
-    shade = np.clip((y + half) / (2 * half), 0, 1)[..., None]
-    paint(tile, np.array([44, 50, 60]) * (1 - shade) + np.array([14, 16, 19]) * shade)
-
-    offset, radius, stroke = 0.2, 0.36, 0.034
-    circle_a = np.hypot(x + offset, y) - radius
-    circle_b = np.hypot(x - offset, y) - radius
-    paint(np.maximum(circle_a, circle_b), [217, 119, 58])
-    paint(np.abs(circle_a) - stroke, [176, 184, 196])
-    paint(np.abs(circle_b) - stroke, [79, 143, 232])
-
-    # The canvas started transparent black, so undo that blend on the edge of the tile.
-    alpha = canvas[..., 3:]
-    canvas[..., :3] = np.where(alpha > 0, canvas[..., :3] / np.maximum(alpha, 1e-6), 0)
-    return _encode_png((np.clip(canvas, 0, 1) * 255 + 0.5).astype(np.uint8))
-
-
-# ICNS entry types that hold PNG data, with their pixel sizes. The `@2x` types share a size with a 1x type.
-_ICNS_TYPES = {
-    b"ic11": 32,
-    b"ic12": 64,
-    b"ic07": 128,
-    b"ic13": 256,
-    b"ic08": 256,
-    b"ic14": 512,
-    b"ic09": 512,
-    b"ic10": 1024,
-}
-
-
-def render_icon_icns() -> bytes:
-    images = {size: render_icon_png(size) for size in set(_ICNS_TYPES.values())}
-    entries = b"".join(kind + struct.pack(">I", len(images[size]) + 8) + images[size] for kind, size in _ICNS_TYPES.items())
-    return b"icns" + struct.pack(">I", len(entries) + 8) + entries
-
-
-# ---------------------------------------------------------------------------
-# macOS app bundle
-# ---------------------------------------------------------------------------
-
-_LAUNCHER_TEMPLATE = """\
-#!/bin/bash
-# Generated by `difflens install-app`. Run that command again to update this file.
-PYTHON={python}
-LOG_DIR="$HOME/Library/Logs/DiffLens"
-
-unset PYTHONHOME PYTHONPATH PYTHONSTARTUP
-export PATH={path}
-export LANG="${{LANG:-en_US.UTF-8}}"
-export PYTHONUTF8=1
-export PYTHONUNBUFFERED=1
-export DIFFLENS_APP_LOG="$LOG_DIR/desktop.log"
-{exports}
-cd "$HOME" || exit 1
-mkdir -p "$LOG_DIR"
-
-if [ ! -x "$PYTHON" ]; then
-  echo "Python was not found at $PYTHON" > "$DIFFLENS_APP_LOG"
-  /usr/bin/osascript -e 'display alert "DiffLens could not start" message "Its Python environment was moved or deleted. Run difflens install-app again." as critical'
-  exit 1
-fi
-
-exec "$PYTHON" -m difflens.desktop "$@" > "$DIFFLENS_APP_LOG" 2>&1
-"""
-
-
-def _launcher_script(python: Path) -> str:
-    # Finder starts apps with a minimal PATH and without the variables from the shell profile.
-    path = [str(python.parent), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-    exports = [
-        f"export {name}={shlex.quote(str(Path(os.environ[name]).expanduser().absolute()))}"
-        for name in ("DIFFLENS_HOME", "HF_HOME")
-        if os.environ.get(name)
-    ]
-    return _LAUNCHER_TEMPLATE.format(
-        python=shlex.quote(str(python)), path=shlex.quote(":".join(path)), exports="\n".join(exports)
-    )
-
-
-def _info_plist() -> dict[str, Any]:
-    return {
-        "CFBundleDevelopmentRegion": "en",
-        "CFBundleDisplayName": APP_NAME,
-        "CFBundleExecutable": APP_NAME,
-        "CFBundleIconFile": APP_NAME,
-        "CFBundleIdentifier": BUNDLE_ID,
-        "CFBundleInfoDictionaryVersion": "6.0",
-        "CFBundleName": APP_NAME,
-        "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": __version__,
-        "CFBundleVersion": __version__,
-        "LSApplicationCategoryType": "public.app-category.developer-tools",
-        # macOS cannot read an architecture from a script, and would start it with Rosetta.
-        "LSArchitecturePriority": [platform.machine()],
-        "LSMinimumSystemVersion": "11.0",
-        "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
-        "NSHighResolutionCapable": True,
-    }
-
-
-def _check_bundle_python(python: Path) -> None:
-    """Check that `python` can start DiffLens with the clean environment that the launcher uses."""
-    try:
-        result = subprocess.run(
-            [str(python), "-I", "-c", "import difflens.desktop, webview"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"Could not run {python}: {exc}") from exc
-    if result.returncode != 0:
-        detail = (result.stderr.strip().splitlines() or ["unknown error"])[-1]
-        raise RuntimeError(f"{python} cannot start the DiffLens desktop app: {detail}")
-
-
-def _is_difflens_bundle(path: Path) -> bool:
-    try:
-        with (path / "Contents" / "Info.plist").open("rb") as f:
-            return plistlib.load(f).get("CFBundleIdentifier") == BUNDLE_ID
-    except (OSError, ValueError, plistlib.InvalidFileException):
-        return False
-
-
-def install_app(dest_dir: Path | None = None, *, python: Path | None = None) -> dict[str, str]:
-    """Create `DiffLens.app` in `dest_dir` (default `~/Applications`), or replace an earlier one."""
-    # Keep the symlink of the virtualenv: the resolved interpreter does not see its packages.
-    python_path = Path(os.path.abspath(python or sys.executable))
-    _check_bundle_python(python_path)
-
-    dest = (dest_dir or Path("~/Applications")).expanduser().absolute()
-    dest.mkdir(parents=True, exist_ok=True)
-    bundle = dest / f"{APP_NAME}.app"
-    if os.path.lexists(bundle) and not _is_difflens_bundle(bundle):
-        raise FileExistsError(f"{bundle} exists and was not created by DiffLens. Move it, or choose another --dest.")
-
-    # Build beside the target and then rename, so a failure never leaves a partial app.
-    staging = Path(tempfile.mkdtemp(prefix=".difflens-app-", dir=dest))
-    try:
-        contents = staging / "new.app" / "Contents"
-        (contents / "MacOS").mkdir(parents=True)
-        (contents / "Resources").mkdir()
-        with (contents / "Info.plist").open("wb") as f:
-            plistlib.dump(_info_plist(), f)
-        (contents / "Resources" / f"{APP_NAME}.icns").write_bytes(render_icon_icns())
-        launcher = contents / "MacOS" / APP_NAME
-        launcher.write_text(_launcher_script(python_path), encoding="utf-8")
-        launcher.chmod(0o755)
-
-        previous = staging / "previous.app"
-        if bundle.exists():
-            bundle.rename(previous)
-        try:
-            (staging / "new.app").rename(bundle)
-        except OSError:
-            if previous.exists():
-                previous.rename(bundle)
-            raise
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
-
-    return {
-        "app_path": str(bundle),
-        "executable": str(bundle / "Contents" / "MacOS" / APP_NAME),
-        "icon_path": str(bundle / "Contents" / "Resources" / f"{APP_NAME}.icns"),
-        "python": str(python_path),
-        "log_path": str(Path("~/Library/Logs/DiffLens/desktop.log").expanduser()),
-        "bundle_id": BUNDLE_ID,
-        "version": __version__,
-    }
-
-
-# ---------------------------------------------------------------------------
-# `python -m difflens.desktop` (used by DiffLens.app)
+# `python -m difflens.desktop` (used by DiffLens.app and the menu entry of Linux)
 # ---------------------------------------------------------------------------
 
 
@@ -1087,6 +882,14 @@ def _show_start_error(message: str) -> None:
     subprocess.run(["/usr/bin/osascript", "-e", script, f"{message}\n\nLog: {log_path}"], check=False)
 
 
+def _serve_in_browser(run_id: str | None, reason: str) -> None:
+    """For the menu entry of Linux, where the window needs libraries that not every system has."""
+    from difflens.cli import _start_server
+
+    logger.warning("No desktop window: %s. Using the browser instead.", reason)
+    _start_server(LOOPBACK_HOST, 7842, initial_hash=f"#run/{run_id}" if run_id else "")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m difflens.desktop", description="Open the DiffLens desktop window.")
     parser.add_argument("run_id", nargs="?", help="Run ID to open.")
@@ -1095,7 +898,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         reason = desktop_unavailable_reason()
         if reason is not None:
-            raise DesktopUnavailableError(reason)
+            if sys.platform == "darwin":
+                raise DesktopUnavailableError(reason)
+            _serve_in_browser(args.run_id, reason)
+            return EXIT_OK
         clean = run_desktop(args.run_id, port=args.port)
     except Exception as exc:
         traceback.print_exc()
