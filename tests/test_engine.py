@@ -34,9 +34,7 @@ from difflens.engine import (
     resolve_device,
     resolve_dtype,
 )
-from difflens.engine.diff_engine import (
-    _generate_one,
-)
+from difflens.engine.generation import _generate_one
 from difflens.engine.hooks import clamp_token_ids, input_vocab_size
 from difflens.schemas import (
     CheckSpec,
@@ -455,7 +453,7 @@ def test_sampled_mode_k_stats_and_caution(tiny_checkpoints: dict[str, Path | int
 
 def test_vocab_mismatch_and_think_sparkline_mapping(tiny_checkpoints: dict[str, Path | int]) -> None:
     from difflens.checks import segment_completion
-    from difflens.engine.diff_engine import _compute_lockstep_token_diffs_with_health, _map_tokens_to_segments
+    from difflens.engine.lockstep import _compute_lockstep_token_diffs_with_health, _map_tokens_to_segments
 
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
     tok = load_tokenizer(ref_a)
@@ -1066,7 +1064,7 @@ def test_clamp_token_ids_prefers_unk_then_eos_then_zero(tiny_checkpoints: dict[s
 
 
 def test_token_outside_a_vocabulary_is_marked(tiny_checkpoints: dict[str, Path | int]) -> None:
-    from difflens.engine.diff_engine import _compute_lockstep_token_diffs_with_health
+    from difflens.engine.lockstep import _compute_lockstep_token_diffs_with_health
 
     tok = load_tokenizer(parse_model_ref(str(tiny_checkpoints["model_a"])))
     diffs, _, _ = _compute_lockstep_token_diffs_with_health(
@@ -1290,7 +1288,6 @@ def test_one_bad_prompt_does_not_stop_the_run(tiny_checkpoints: dict[str, Path |
 
 def test_batched_projection_and_two_row_dla_match_per_row(tiny_checkpoints: dict[str, Path | int]) -> None:
     """Batched residual projection and 2-row DLA match per-row projection across edge cases."""
-    from difflens.engine.diff_engine import _project_trace_data
     from difflens.engine.hooks import (
         ModelAccessor,
         capture_position_trace,
@@ -1298,6 +1295,7 @@ def test_batched_projection_and_two_row_dla_match_per_row(tiny_checkpoints: dict
         project_linear_deltas_for_tokens,
         project_to_vocab,
     )
+    from difflens.engine.internals import _project_trace_data
     from difflens.engine.loader import load_model_pair
 
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
@@ -1424,12 +1422,12 @@ def test_forward_completion_logits_with_logits_to_keep_matches_full_forward_on_c
     tiny_checkpoints: dict[str, Path | int],
 ) -> None:
     """Lockstep forward gates logits_to_keep to long prompts on verified backends and matches full forward bit-for-bit."""
-    from difflens.engine.diff_engine import (
+    from difflens.engine.loader import load_model_pair
+    from difflens.engine.lockstep import (
         _forward_completion_logits,
         _should_use_logits_to_keep,
         _supports_logits_to_keep,
     )
-    from difflens.engine.loader import load_model_pair
 
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
     handle = load_model_pair(ref_a, ref_a, dtype="fp32", device="cpu", sequential=True)
@@ -1509,7 +1507,7 @@ def test_chunked_token_diffs_rounding_and_binary_search_segment_mapping(
 ) -> None:
     """Chunked token diffs handle >1 chunk, NaN/Inf, vocab mismatch, 6-decimal top-k probs, and exact segment boundaries."""
     from difflens.checks import segment_completion
-    from difflens.engine.diff_engine import _compute_lockstep_token_diffs_with_health, _map_tokens_to_segments
+    from difflens.engine.lockstep import _compute_lockstep_token_diffs_with_health, _map_tokens_to_segments
     from difflens.schemas import ThresholdConfig, TokenDiff
 
     tok = PreTrainedTokenizerFast.from_pretrained(str(tiny_checkpoints["model_a"]))
@@ -1592,7 +1590,7 @@ def test_sequential_deferred_empty_b_progress_counts_are_monotonic(
 ) -> None:
     """When middle prompts produce empty Model B completions and defer to Phase 3, completed_prompts is 1..N."""
     from difflens.engine import diff_engine as de_mod
-    from difflens.engine.diff_engine import _GenOutput, _PromptSideGen
+    from difflens.engine.generation import _GenOutput, _PromptSideGen
 
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
     ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))

@@ -20,9 +20,7 @@ from difflens.checks import (
     pin_prompt_to_suite,
     summarize_coverage_and_verdict,
 )
-from difflens.preflight import (
-    _inspect_local_checkpoint_detailed,
-)
+from difflens.preflight.inspect import _inspect_local_checkpoint_detailed
 from difflens.results_diff import load_results_jsonl, run_results_diff
 from difflens.schemas import (
     CheckSpec,

@@ -16,10 +16,8 @@ from difflens.engine import (
     capture_position_trace,
     project_to_vocab,
 )
-from difflens.engine.diff_engine import (
-    _build_generation_config,
-    _summarize_block_dla,
-)
+from difflens.engine.generation import _build_generation_config
+from difflens.engine.internals import _summarize_block_dla
 from difflens.schemas import (
     LayerDLAPoint,
     LayerLensPoint,
@@ -334,8 +332,8 @@ def test_read_adapter_config_checks_hf_cache_without_importing_peft(tmp_path: Pa
 
 def test_project_trace_keeps_fp32_layer_logits_for_large_vocab() -> None:
     """Layer logits stay float32 for vocab > 16,384 so large logits do not lose ~0.031 precision to fp16."""
-    from difflens.engine.diff_engine import _project_trace_data
     from difflens.engine.hooks import ModelAccessor, PositionTrace
+    from difflens.engine.internals import _project_trace_data
 
     vocab_size, hidden = 20000, 4
 
@@ -379,7 +377,7 @@ def test_segment_mapping_fuzz_exact_for_byte_level_and_byte_fallback_tokenizers(
     from tokenizers import decoders, models, pre_tokenizers
 
     from difflens.checks import segment_completion
-    from difflens.engine.diff_engine import (
+    from difflens.engine.lockstep import (
         _is_monotonic_byte_level_tokenizer,
         _map_tokens_to_segments,
         _map_tokens_to_segments_exact,

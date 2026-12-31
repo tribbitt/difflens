@@ -15,19 +15,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from difflens.remote.hosts_config import (  # noqa: F401
-    _dump_hosts_toml,
-    _is_wildcard_host,
-    _load_all_hosts_toml,
-    _parse_ssh_config_file,
-    _split_ssh_directive,
-    _toml_escape_str,
-    _toml_format_key,
-    _toml_format_value,
+from difflens.remote.hosts_config import (
     get_host_config,
-    get_hosts_config_path,
-    list_ssh_hosts,
     save_host_config,
+)
+from difflens.remote.hosts_config import (
+    list_ssh_hosts as list_ssh_hosts,
 )
 from difflens.remote.scripts import (
     _REMOTE_BROWSE_SCRIPT,

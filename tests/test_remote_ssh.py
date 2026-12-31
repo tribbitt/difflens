@@ -14,17 +14,19 @@ from typing import Any
 
 import pytest
 
+from difflens.remote.hosts_config import (
+    get_host_config,
+    list_ssh_hosts,
+    save_host_config,
+)
 from difflens.remote.ssh import (
     RemoteWorkerError,
     browse_remote_dir,
     doctor_host,
-    get_host_config,
-    list_ssh_hosts,
     probe_remote_checkpoint,
     probe_remote_gpus,
     run_remote_diff_job,
     run_ssh_command,
-    save_host_config,
 )
 from difflens.schemas import (
     GpuInfo,
@@ -683,9 +685,9 @@ def test_remote_scripts_parse_on_python_36() -> None:
     """All inline SSH scripts must parse on Python 3.6 (system python3 on older Linux hosts)."""
     import ast
 
-    from difflens.remote import ssh as ssh_mod
+    from difflens.remote import scripts as scripts_mod
 
-    scripts = [(name, val) for name, val in vars(ssh_mod).items() if name.endswith("_SCRIPT") and isinstance(val, str)]
+    scripts = [(name, val) for name, val in vars(scripts_mod).items() if name.endswith("_SCRIPT") and isinstance(val, str)]
     assert len(scripts) >= 3
     for name, src in scripts:
         ast.parse(src, filename=name, feature_version=(3, 6))
@@ -763,7 +765,7 @@ def test_browse_local_config_size_limit_and_single_read(tmp_path: Path, monkeypa
 
 def test_remote_doctor_finds_uv_tool_python_with_precedence(tmp_path: Path) -> None:
     """_REMOTE_DOCTOR_SCRIPT finds uv tool installs (UV_TOOL_DIR > XDG_DATA_HOME > ~/.local/share) after ~/.venv and ~/venv."""
-    from difflens.remote.ssh import _REMOTE_DOCTOR_SCRIPT
+    from difflens.remote.scripts import _REMOTE_DOCTOR_SCRIPT
 
     def _make_fake_python(path: Path, tag: str) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)

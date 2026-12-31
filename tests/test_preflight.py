@@ -16,10 +16,10 @@ import pytest
 from safetensors.numpy import save_file
 
 from difflens.preflight import (
-    _inspect_local_checkpoint_detailed,
     detect_local_gpus,
     run_preflight,
 )
+from difflens.preflight.inspect import _inspect_local_checkpoint_detailed
 from difflens.schemas import (
     GpuInfo,
 )
@@ -891,7 +891,7 @@ def test_preflight_handles_long_names_null_bytes_and_symlink_loops_without_500(
 def test_ssh_remote_probe_collects_v5_added_tokens_and_tokenizer_inspected(tmp_path: Path) -> None:
     """The SSH remote probe script collects transformers 5.x added tokens and reports tokenizer_inspected."""
 
-    from difflens.remote.ssh import _REMOTE_CHECKPOINT_PROBE_SCRIPT
+    from difflens.remote.scripts import _REMOTE_CHECKPOINT_PROBE_SCRIPT
 
     ckpt = _make_hf_safetensors_ckpt(tmp_path / "v5_ckpt")
     # Remove v4 tokenizer_config.json decoder and write v5 format (extra_special_tokens + tokenizer.json)

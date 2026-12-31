@@ -20,7 +20,6 @@ from difflens.checks import (
     summarize_coverage_and_verdict,
 )
 from difflens.engine.generation import (
-    _build_generation_config,  # noqa: F401
     _decode_single_token,
     _ensure_nonempty_prompt_ids,
     _generate_for_prompt,
@@ -43,7 +42,6 @@ from difflens.engine.internals import (
     _project_trace_data,
     _project_trace_full_vocab_dla,
     _SideInternalsData,
-    _summarize_block_dla,  # noqa: F401
 )
 from difflens.engine.loader import (
     ModelHandle,
@@ -57,18 +55,11 @@ from difflens.engine.lockstep import (
     _compute_lockstep_token_diffs_with_health,
     _estimate_noise_floor,
     _forward_completion_logits,
-    _is_monotonic_byte_level_tokenizer,  # noqa: F401
     _LockstepPlan,
     _map_tokens_to_segments,
-    _map_tokens_to_segments_exact,  # noqa: F401
     _plan_lockstep,
-    _should_use_logits_to_keep,  # noqa: F401
-    _supports_logits_to_keep,  # noqa: F401
 )
-from difflens.engine.logits_store import (
-    _SEQ_LOGITS_RAM_BUDGET_BYTES,  # noqa: F401
-    _SequentialLogitsStore,
-)
+from difflens.engine.logits_store import _SequentialLogitsStore
 from difflens.errors import is_out_of_memory
 from difflens.schemas import (
     ModelRef,

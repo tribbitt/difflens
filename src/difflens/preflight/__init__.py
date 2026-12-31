@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import shutil  # noqa: F401
-import subprocess  # noqa: F401
 import time
 from typing import Literal
 
 from difflens.preflight.checks import (
-    _build_vram_remedies,  # noqa: F401
     _check_cross_side_chat_template,
     _check_cross_side_eos_drift,
     _check_cross_side_lora_compatibility,
@@ -20,30 +17,10 @@ from difflens.preflight.checks import (
     _check_side_weight_integrity,
     _plan_execution_and_vram,
 )
-from difflens.preflight.gpus import (
-    _detect_cuda_via_nvidia_smi,  # noqa: F401
-    _detect_cuda_via_torch,  # noqa: F401
-    _detect_mps_via_torch,  # noqa: F401
-    _estimate_macos_unified_memory_gb,  # noqa: F401
-    _usable_vram_gb,  # noqa: F401
-    detect_local_gpus,
-)
+from difflens.preflight.gpus import detect_local_gpus
 from difflens.preflight.inspect import (
-    _collect_added_tokens,  # noqa: F401
-    _estimate_params_and_vram,  # noqa: F401
-    _extract_attached_integrity_issues,  # noqa: F401
-    _extract_token_str,  # noqa: F401
-    _has_double_bos_hazard,  # noqa: F401
     _inspect_local_checkpoint_detailed,
-    _inspect_lora_b_weights,  # noqa: F401
-    _is_tokenizer_inspected,  # noqa: F401
     _LocalInspectExtras,
-    _normalize_str_list,  # noqa: F401
-    _normalize_token_id_set,  # noqa: F401
-    _read_hf_cached_chat_template,  # noqa: F401
-    _resolve_local_base_dir,  # noqa: F401
-    _try_read_hf_cached_json,  # noqa: F401
-    _validate_safetensors_file,  # noqa: F401
 )
 from difflens.schemas import (
     CheckpointInspectInfo,
@@ -57,6 +34,8 @@ from difflens.specs import (
     parse_model_ref,
     validate_same_host,
 )
+
+__all__ = ["detect_local_gpus", "run_preflight"]
 
 
 def _with_explicit_base(ref: ModelRef, base_model: str | None) -> ModelRef:

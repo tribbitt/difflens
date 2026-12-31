@@ -405,7 +405,7 @@ def test_problems_that_must_not_come_back(tmp_path: Path) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     from difflens.engine.hooks import _apply_final_norm_fp32
-    from difflens.preflight import _estimate_params_and_vram
+    from difflens.preflight.inspect import _estimate_params_and_vram
     from difflens.schemas import ModelRef, PromptDiffResult, RunBundle, TokenDiff
 
     # Qwen3.5/Qwen4 style RMSNorm (`1 + w`) must be exact via real module forward()
