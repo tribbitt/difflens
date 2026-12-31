@@ -457,7 +457,7 @@ def test_api_run_summary_outcomes_prefs_and_recent_models(tmp_path: Path, monkey
 
     r_get = client.get("/api/prefs", headers=headers)
     assert r_get.status_code == 200
-    assert r_get.json() == {"theme": "system", "sidebar": "full"}
+    assert r_get.json() == {"theme": "system", "sidebar": "full", "measures": []}
 
     r_put = client.put(
         "/api/prefs",
@@ -465,7 +465,7 @@ def test_api_run_summary_outcomes_prefs_and_recent_models(tmp_path: Path, monkey
         json={"theme": "light", "sidebar": "hidden", "unknown_key": "ignored"},
     )
     assert r_put.status_code == 200
-    assert r_put.json() == {"theme": "light", "sidebar": "hidden"}
+    assert r_put.json() == {"theme": "light", "sidebar": "hidden", "measures": []}
 
     r_idx = client.get(f"/?token={token}")
     assert r_idx.status_code == 200

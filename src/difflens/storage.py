@@ -9,7 +9,7 @@ import os
 import shutil
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 from difflens.schemas import (
     Annotation,
+    Measure,
     PromptDiffResult,
     RunBundle,
     RunProgress,
@@ -150,6 +151,9 @@ class RunStore:
 
     def annotations_file(self, run_id: str) -> Path:
         return self.run_dir(run_id) / "annotations.json"
+
+    def measures_file(self, run_id: str) -> Path:
+        return self.run_dir(run_id) / "measures.json"
 
     def live_file(self, run_id: str) -> Path:
         return self.run_dir(run_id) / "live.json"
@@ -339,6 +343,28 @@ class RunStore:
         _validate_run_id(run_id)
         return self._read_annotations_unlocked(run_id)
 
+    def _read_measures_unlocked(self, run_id: str) -> list[Measure]:
+        mfile = self.measures_file(run_id)
+        if mfile.is_file():
+            try:
+                raw_measures = json.loads(mfile.read_text(encoding="utf-8"))
+                if isinstance(raw_measures, list):
+                    parsed: list[Measure] = []
+                    for item in raw_measures:
+                        try:
+                            parsed.append(Measure.model_validate(item))
+                        except Exception:
+                            continue
+                    return parsed
+            except Exception:
+                return []
+        return []
+
+    def read_measures(self, run_id: str) -> list[Measure]:
+        """Read persisted measures from `measures.json` without parsing `run.json`."""
+        _validate_run_id(run_id)
+        return self._read_measures_unlocked(run_id)
+
     @staticmethod
     def _status_payload(bundle: RunBundle, run_version: tuple[int, int]) -> dict[str, Any]:
         return {
@@ -371,11 +397,12 @@ class RunStore:
         rdir.mkdir(parents=True, exist_ok=True)
         rfile = self.run_file(bundle.run_id)
         afile = self.annotations_file(bundle.run_id)
+        mfile = self.measures_file(bundle.run_id)
 
         with self._run_lock(bundle.run_id):
-            # annotations.json is the authoritative source of truth once it exists: a stale
+            # annotations.json and measures.json are authoritative once they exist: a stale
             # save_run (e.g. from a finishing/cancelling job) must never resurrect deleted
-            # annotations or duplicate edited ones under the same ID.
+            # entries or overwrite scores/edits.
             if afile.is_file():
                 bundle.annotations = self._read_annotations_unlocked(bundle.run_id)
             else:
@@ -386,9 +413,23 @@ class RunStore:
                         deduped.append(a)
                         seen_ids.add(a.id)
                 bundle.annotations = deduped
+
+            if mfile.is_file():
+                bundle.measures = self._read_measures_unlocked(bundle.run_id)
+            else:
+                deduped_m: list[Measure] = []
+                seen_names: set[str] = set()
+                for m in bundle.measures:
+                    key = m.name.lower()
+                    if key not in seen_names:
+                        deduped_m.append(m)
+                        seen_names.add(key)
+                bundle.measures = deduped_m
+
             from difflens.checks import bundle_dump_preserving_legacy
 
             _atomic_write_json(afile, [a.model_dump(mode="json") for a in bundle.annotations])
+            _atomic_write_json(mfile, [m.model_dump(mode="json") for m in bundle.measures])
             _atomic_write_json(rfile, bundle_dump_preserving_legacy(bundle), compact=True)
             self._write_status_unlocked(bundle, rfile)
             self._clear_live_unlocked(bundle.run_id)
@@ -441,18 +482,21 @@ class RunStore:
     def _bundle_with_annotations(self, run_id: str, raw: dict[str, Any]) -> RunBundle:
         from difflens.checks import normalize_bundle_inflection
 
-        if self.annotations_file(run_id).is_file():
-            patched_raw = dict(raw)
+        patched_raw = dict(raw)
+        has_afile = self.annotations_file(run_id).is_file()
+        has_mfile = self.measures_file(run_id).is_file()
+        if has_afile:
             patched_raw["annotations"] = []
-            bundle = RunBundle.model_validate(patched_raw)
+        elif isinstance(raw.get("annotations"), list):
+            patched_raw["annotations"] = [a.model_dump(mode="json") for a in _parse_annotations(raw["annotations"])]
+        if has_mfile:
+            patched_raw["measures"] = []
+
+        bundle = RunBundle.model_validate(patched_raw)
+        if has_afile:
             bundle.annotations = self._read_annotations_unlocked(run_id)
-        else:
-            if isinstance(raw.get("annotations"), list):
-                patched_raw = dict(raw)
-                patched_raw["annotations"] = [a.model_dump(mode="json") for a in _parse_annotations(raw["annotations"])]
-                bundle = RunBundle.model_validate(patched_raw)
-            else:
-                bundle = RunBundle.model_validate(raw)
+        if has_mfile:
+            bundle.measures = self._read_measures_unlocked(run_id)
         return normalize_bundle_inflection(bundle)
 
     def read_status(self, run_id: str) -> dict[str, Any]:
@@ -839,6 +883,199 @@ class RunStore:
             )
             return True
 
+    def _load_measures_for_write_unlocked(self, run_id: str) -> list[Measure]:
+        if not self.run_file(run_id).is_file():
+            raise FileNotFoundError(f"Run '{run_id}' not found in {self.runs_dir}")
+        if self.measures_file(run_id).is_file():
+            return self._read_measures_unlocked(run_id)
+        raw, _ = self._read_run_json(run_id)
+        raw_measures = raw.get("measures")
+        if isinstance(raw_measures, list):
+            out: list[Measure] = []
+            for item in raw_measures:
+                try:
+                    out.append(Measure.model_validate(item))
+                except Exception:
+                    continue
+            return out
+        return []
+
+    def add_measures(
+        self,
+        run_id: str,
+        measures: Sequence[Measure | dict[str, Any]],
+        *,
+        replace: bool = False,
+    ) -> RunBundle:
+        """Add validated measure specs to a run under per-run lock, scoring rules immediately."""
+        from difflens.measures import (
+            coerce_measure_spec,
+            measure_specs_equal,
+            recompute_measure_summary,
+            score_rule_measure,
+        )
+
+        incoming: list[Measure] = []
+        seen_batch: set[str] = set()
+        for raw_m in measures:
+            m = coerce_measure_spec(raw_m)
+            key = m.name.lower()
+            if key in seen_batch:
+                raise ValueError(f"Duplicate measure name '{m.name}' (names are unique without regard to case).")
+            seen_batch.add(key)
+            incoming.append(m)
+
+        with self._run_lock(run_id):
+            bundle = self._load_run_unlocked(run_id)
+            existing = list(bundle.measures)
+            idx_by_lower = {m.name.lower(): idx for idx, m in enumerate(existing)}
+
+            # Validate all conflicts before mutating anything
+            ops: list[tuple[str, int | None, Measure]] = []
+            for m in incoming:
+                key = m.name.lower()
+                if key in idx_by_lower:
+                    idx = idx_by_lower[key]
+                    if measure_specs_equal(existing[idx], m):
+                        continue
+                    if not replace:
+                        raise ValueError(f"Measure '{m.name}' already exists in run '{run_id}' with a different spec.")
+                    ops.append(("replace", idx, m))
+                else:
+                    ops.append(("append", None, m))
+
+            if ops:
+                for op, idx, m in ops:
+                    scored = score_rule_measure(m, bundle.prompts) if m.rule is not None else m.model_copy(deep=True)
+                    if scored.rule is None:
+                        recompute_measure_summary(scored, bundle.prompts)
+                    if op == "replace" and idx is not None:
+                        existing[idx] = scored
+                    else:
+                        existing.append(scored)
+                _atomic_write_json(
+                    self.measures_file(run_id),
+                    [m.model_dump(mode="json") for m in existing],
+                )
+            bundle.measures = existing
+        return bundle
+
+    def remove_measure(self, run_id: str, name: str) -> bool:
+        """Remove a measure by name (case-insensitive) under the per-run lock. Returns True if removed."""
+        target = name.strip().lower()
+        with self._run_lock(run_id):
+            existing = self._load_measures_for_write_unlocked(run_id)
+            kept = [m for m in existing if m.name.lower() != target]
+            if len(kept) == len(existing):
+                return False
+            _atomic_write_json(
+                self.measures_file(run_id),
+                [m.model_dump(mode="json") for m in kept],
+            )
+            return True
+
+    def score_measures(self, run_id: str, rows: Sequence[dict[str, Any]]) -> RunBundle:
+        """Validate and persist a batch of measure score rows atomically under the per-run lock."""
+        from difflens.measures import apply_measure_scores
+
+        with self._run_lock(run_id):
+            bundle = self._load_run_unlocked(run_id)
+            updated = apply_measure_scores(bundle, rows)
+            _atomic_write_json(
+                self.measures_file(run_id),
+                [m.model_dump(mode="json") for m in updated],
+            )
+            bundle.measures = updated
+        return bundle
+
+    def score_rule_measures(self, run_id: str) -> RunBundle:
+        """Score all rule measures once on a finished run under the per-run lock, keeping hand scores."""
+        from difflens.measures import recompute_measure_summary, score_rule_measure
+
+        with self._run_lock(run_id):
+            bundle = self._load_run_unlocked(run_id)
+            if not bundle.measures:
+                return bundle
+            updated: list[Measure] = []
+            for m in bundle.measures:
+                try:
+                    if m.rule is not None:
+                        updated.append(score_rule_measure(m, bundle.prompts))
+                    else:
+                        copy_m = m.model_copy(deep=True)
+                        recompute_measure_summary(copy_m, bundle.prompts)
+                        updated.append(copy_m)
+                except Exception:
+                    copy_m = m.model_copy(deep=True)
+                    recompute_measure_summary(copy_m, bundle.prompts)
+                    updated.append(copy_m)
+            _atomic_write_json(
+                self.measures_file(run_id),
+                [m.model_dump(mode="json") for m in updated],
+            )
+            bundle.measures = updated
+        return bundle
+
+    def attach_measures_on_reuse(
+        self,
+        run_id: str,
+        measures: Sequence[Measure | dict[str, Any]],
+    ) -> tuple[RunBundle, list[str]]:
+        """Attach missing measures onto a reused finished or running run, keeping existing specs and scores.
+
+        Returns `(bundle, conflict_names)` where `conflict_names` lists measure names that already existed
+        on the run with a different spec (the run's own measure and scores were preserved).
+        """
+        from difflens.measures import (
+            coerce_measure_spec,
+            measure_specs_equal,
+            recompute_measure_summary,
+            score_rule_measure,
+        )
+
+        incoming: list[Measure] = []
+        seen_batch: set[str] = set()
+        for raw_m in measures:
+            m = coerce_measure_spec(raw_m)
+            key = m.name.lower()
+            if key in seen_batch:
+                raise ValueError(f"Duplicate measure name '{m.name}' (names are unique without regard to case).")
+            seen_batch.add(key)
+            incoming.append(m)
+
+        conflicts: list[str] = []
+        with self._run_lock(run_id):
+            bundle = self._load_run_unlocked(run_id)
+            if not incoming:
+                return bundle, conflicts
+            existing = list(bundle.measures)
+            idx_by_lower = {m.name.lower(): idx for idx, m in enumerate(existing)}
+            added_any = False
+
+            for m in incoming:
+                key = m.name.lower()
+                if key in idx_by_lower:
+                    cur = existing[idx_by_lower[key]]
+                    if not measure_specs_equal(cur, m):
+                        conflicts.append(cur.name)
+                    continue
+                if m.rule is not None and bundle.status == "completed":
+                    scored = score_rule_measure(m, bundle.prompts)
+                else:
+                    scored = m.model_copy(deep=True)
+                    recompute_measure_summary(scored, bundle.prompts)
+                existing.append(scored)
+                idx_by_lower[key] = len(existing) - 1
+                added_any = True
+
+            if added_any:
+                _atomic_write_json(
+                    self.measures_file(run_id),
+                    [m.model_dump(mode="json") for m in existing],
+                )
+            bundle.measures = existing
+        return bundle, conflicts
+
     def export_bundle(self, run_id: str, dest: Path | str) -> Path:
         """Export a run as a standalone `.difflens` JSON bundle."""
         bundle = self.load_run(run_id)
@@ -876,6 +1113,19 @@ class RunStore:
                             local_ids.add(ann.id)
                     _atomic_write_json(afile, [a.model_dump(mode="json") for a in merged])
                     bundle.annotations = merged
+        mfile = self.measures_file(bundle.run_id)
+        if bundle.measures and mfile.is_file():
+            with self._run_lock(bundle.run_id):
+                if mfile.is_file():
+                    local_measures = self._read_measures_unlocked(bundle.run_id)
+                    local_names = {m.name.lower() for m in local_measures}
+                    merged_m = list(local_measures)
+                    for m in bundle.measures:
+                        if m.name.lower() not in local_names:
+                            merged_m.append(m)
+                            local_names.add(m.name.lower())
+                    _atomic_write_json(mfile, [m.model_dump(mode="json") for m in merged_m])
+                    bundle.measures = merged_m
         self.save_run(bundle)
         return bundle
 
@@ -909,11 +1159,57 @@ class RunStore:
 DEFAULT_PREFS: dict[str, Any] = {
     "theme": "system",
     "sidebar": "full",
+    "measures": [],
 }
 
 
+def _sanitize_saved_measures(raw_measures: Any) -> list[dict[str, Any]]:
+    """Validate persisted measure specs on load, dropping broken or duplicate entries."""
+    if not isinstance(raw_measures, list):
+        return []
+    from difflens.measures import measure_to_spec_dict, parse_measure
+
+    cleaned: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw_measures:
+        if not isinstance(item, dict):
+            continue
+        try:
+            parsed = parse_measure(item)
+        except ValueError:
+            continue
+        key = parsed.name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(measure_to_spec_dict(parsed))
+    return cleaned
+
+
+def _validate_new_prefs_measures(raw_measures: Any) -> list[dict[str, Any]]:
+    """Validate incoming measure specs for `save_prefs`, raising ValueError on any broken entry."""
+    if not isinstance(raw_measures, list):
+        raise ValueError("Preferences 'measures' must be a list of measure specs.")
+    from difflens.measures import measure_to_spec_dict, parse_measure
+
+    cleaned: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw_measures:
+        parsed = parse_measure(item)
+        key = parsed.name.lower()
+        if key in seen:
+            raise ValueError(f"Duplicate measure name '{parsed.name}' (names are unique without regard to case).")
+        seen.add(key)
+        cleaned.append(measure_to_spec_dict(parsed))
+    return cleaned
+
+
 def _sanitize_prefs(raw: Any) -> dict[str, Any]:
-    out = dict(DEFAULT_PREFS)
+    out: dict[str, Any] = {
+        "theme": DEFAULT_PREFS["theme"],
+        "sidebar": DEFAULT_PREFS["sidebar"],
+        "measures": [],
+    }
     if not isinstance(raw, dict):
         return out
     theme = raw.get("theme")
@@ -922,6 +1218,8 @@ def _sanitize_prefs(raw: Any) -> dict[str, Any]:
     sidebar = raw.get("sidebar")
     if sidebar in {"full", "hidden"}:
         out["sidebar"] = sidebar
+    if "measures" in raw:
+        out["measures"] = _sanitize_saved_measures(raw.get("measures"))
     return out
 
 
@@ -929,12 +1227,12 @@ def load_prefs(home: str | Path | None = None) -> dict[str, Any]:
     """Load persisted UI preferences from `<difflens_home>/prefs.json`."""
     path = get_difflens_home(home) / "prefs.json"
     if not path.is_file():
-        return dict(DEFAULT_PREFS)
+        return _sanitize_prefs(None)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         return _sanitize_prefs(raw)
     except Exception:
-        return dict(DEFAULT_PREFS)
+        return _sanitize_prefs(None)
 
 
 def save_prefs(updates: dict[str, Any], home: str | Path | None = None) -> dict[str, Any]:
@@ -945,6 +1243,8 @@ def save_prefs(updates: dict[str, Any], home: str | Path | None = None) -> dict[
         for key in ("theme", "sidebar"):
             if key in updates:
                 merged[key] = updates[key]
+        if "measures" in updates:
+            merged["measures"] = _validate_new_prefs_measures(updates["measures"])
     sanitized = _sanitize_prefs(merged)
     path = get_difflens_home(home) / "prefs.json"
     _atomic_write_json(path, sanitized)
