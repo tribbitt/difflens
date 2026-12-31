@@ -164,7 +164,7 @@ def run_preflight(
             vram_error=None,
         )
 
-    # 1. Per-side static checks (order preserved)
+    # Per-side static checks
     sides: tuple[tuple[Literal["a", "b"], CheckpointInspectInfo, _LocalInspectExtras], ...] = (
         ("a", info_a, extras_a),
         ("b", info_b, extras_b),
@@ -178,7 +178,7 @@ def run_preflight(
         _check_side_tokenizer_hazards(side, label, info, extras, findings)
         _check_side_lora_noop(side, label, info, findings)
 
-    # 2. Cross-side static comparisons (order preserved)
+    # Cross-side static comparisons
     lora_hot_swap_eligible = False
     if info_a.exists and info_b.exists:
         _check_cross_side_chat_template(info_a, info_b, findings)
@@ -195,7 +195,7 @@ def run_preflight(
             findings,
         )
 
-    # 3. Execution plan & VRAM headroom check
+    # Execution plan & VRAM headroom check
     execution_plan, gpus, vram_error = _plan_execution_and_vram(
         info_a,
         info_b,

@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -565,18 +566,34 @@ def _mark_failed(
     return bundle
 
 
+@dataclass
+class _JobSpec:
+    params: dict[str, Any]
+    ref_a: ModelRef
+    ref_b: ModelRef
+    prompts: list[PromptItem]
+    suite_source: str
+    sampling: SamplingConfig
+    thresholds: ThresholdConfig
+    dtype: str
+    gpu_index: int | None
+    sequential: bool
+    trust_remote_code: bool
+    top_n_internals: int
+
+
 def _complete_empty_prompt_job(
     store: RunStore,
     bundle: RunBundle,
+    spec: _JobSpec,
     *,
-    suite_source: str,
     started_at: str,
     t_exec_start: float,
 ) -> RunBundle:
     """Complete a run with 0 selected prompts without falling back to the smoke pack."""
     verdict = (
         "0 prompts matched selection (no regressions to drill down)"
-        if "regressions" in suite_source
+        if "regressions" in spec.suite_source
         else "0 prompts matched selection (no prompts to evaluate)"
     )
     bundle.status = "completed"
@@ -586,8 +603,8 @@ def _complete_empty_prompt_job(
     bundle.verdict = verdict
     bundle.coverage = CoverageSummary(
         total_prompts=0,
-        suite_source=suite_source,
-        untested_note=f"Evaluated 0 prompts from {suite_source}.",
+        suite_source=spec.suite_source,
+        untested_note=f"Evaluated 0 prompts from {spec.suite_source}.",
     )
     bundle.progress = RunProgress(
         stage="completed",
@@ -604,28 +621,20 @@ def _run_job_preflight_step(
     store: RunStore,
     run_id: str,
     bundle: RunBundle,
-    *,
-    ref_a: ModelRef,
-    ref_b: ModelRef,
-    prompts: list[PromptItem],
-    sampling: SamplingConfig,
-    thresholds: ThresholdConfig,
-    params: dict[str, Any],
-    gpu_index: int | None,
-    sequential: bool,
-) -> tuple[RunBundle, PreflightReport | None, int | None, bool, RunBundle | None]:
-    """Run preflight checks, adopt execution-plan settings, and return any fatal failure bundle."""
+    spec: _JobSpec,
+) -> tuple[RunBundle, PreflightReport | None, RunBundle | None]:
+    """Run preflight checks, adopt execution-plan settings onto `spec`, and return any failure bundle."""
     store.update_progress(
         run_id,
         RunProgress(
             stage="preflight",
             message="Running preflight checks",
             completed_prompts=0,
-            total_prompts=len(prompts),
+            total_prompts=len(spec.prompts),
         ),
     )
     try:
-        preflight_report = _run_preflight_if_available(ref_a, ref_b, params)
+        preflight_report = _run_preflight_if_available(spec.ref_a, spec.ref_b, spec.params)
     except Exception as exc:
         failed = _mark_failed(
             store,
@@ -637,10 +646,10 @@ def _run_job_preflight_step(
                 details={"exception_type": type(exc).__name__},
             ),
         )
-        return bundle, None, gpu_index, sequential, failed
+        return bundle, None, failed
 
     if preflight_report is None:
-        return bundle, None, gpu_index, sequential, None
+        return bundle, None, None
 
     bundle = store.load_run(run_id)
     bundle.preflight = preflight_report
@@ -649,12 +658,12 @@ def _run_job_preflight_step(
     pf_fp_b = preflight_report.model_b.fingerprint
     if pf_fp_a or pf_fp_b:
         bundle.fingerprint = _compute_job_fingerprint(
-            params,
-            ref_a,
-            ref_b,
-            prompts,
-            sampling,
-            thresholds=thresholds,
+            spec.params,
+            spec.ref_a,
+            spec.ref_b,
+            spec.prompts,
+            spec.sampling,
+            thresholds=spec.thresholds,
             fp_a_override=pf_fp_a,
             fp_b_override=pf_fp_b,
             ignore_explicit=True,
@@ -662,15 +671,15 @@ def _run_job_preflight_step(
 
     plan = preflight_report.execution_plan
     if plan is not None:
-        if gpu_index is None and plan.gpu_index is not None:
-            gpu_index = plan.gpu_index
+        if spec.gpu_index is None and plan.gpu_index is not None:
+            spec.gpu_index = plan.gpu_index
         if plan.strategy == "sequential":
-            sequential = True
+            spec.sequential = True
 
     store.save_run(bundle)
     if preflight_report.vram_error is not None:
         failed = _mark_failed(store, bundle, preflight_report.vram_error, preflight=preflight_report)
-        return bundle, preflight_report, gpu_index, sequential, failed
+        return bundle, preflight_report, failed
     if not preflight_report.ok or preflight_report.has_fatal:
         fatal_msgs = [f.message for f in preflight_report.findings if f.severity == "fatal"]
         failed = _mark_failed(
@@ -684,28 +693,16 @@ def _run_job_preflight_step(
             ),
             preflight=preflight_report,
         )
-        return bundle, preflight_report, gpu_index, sequential, failed
-    return bundle, preflight_report, gpu_index, sequential, None
+        return bundle, preflight_report, failed
+    return bundle, preflight_report, None
 
 
 def _run_remote_job_step(
     store: RunStore,
     run_id: str,
     bundle: RunBundle,
-    *,
     exec_host: str,
-    ref_a: ModelRef,
-    ref_b: ModelRef,
-    prompts: list[PromptItem],
-    sampling: SamplingConfig,
-    thresholds: ThresholdConfig,
-    dtype: str,
-    gpu_index: int | None,
-    sequential: bool,
-    trust_remote_code: bool,
-    top_n_internals: int,
-    suite_source: str,
-    python_path: str | None,
+    spec: _JobSpec,
 ) -> RunBundle:
     """Execute the diff job on a remote SSH host and stream progress into `store`."""
     store.update_progress(
@@ -714,7 +711,7 @@ def _run_remote_job_step(
             stage="loading",
             message=f"Launching remote worker on '{exec_host}'",
             completed_prompts=0,
-            total_prompts=len(prompts),
+            total_prompts=len(spec.prompts),
         ),
     )
 
@@ -734,30 +731,30 @@ def _run_remote_job_step(
                     stage="running",
                     message=f"Completed prompt {pres.prompt_id}",
                     completed_prompts=len(cur.prompts) + 1,
-                    total_prompts=len(prompts),
+                    total_prompts=len(spec.prompts),
                 )
             store.update_progress(run_id, prog, prompt_result=pres)
 
     worker_payload = {
         "run_id": run_id,
         "fingerprint": bundle.fingerprint,
-        "model_a": ref_a.model_dump(mode="json"),
-        "model_b": ref_b.model_dump(mode="json"),
-        "prompts": [p.model_dump(mode="json") for p in prompts],
-        "sampling": sampling.model_dump(mode="json"),
-        "thresholds": thresholds.model_dump(mode="json"),
-        "dtype": dtype,
-        "gpu_index": gpu_index,
-        "sequential": sequential,
-        "trust_remote_code": trust_remote_code,
-        "top_n_internals": top_n_internals,
-        "suite_source": suite_source,
+        "model_a": spec.ref_a.model_dump(mode="json"),
+        "model_b": spec.ref_b.model_dump(mode="json"),
+        "prompts": [p.model_dump(mode="json") for p in spec.prompts],
+        "sampling": spec.sampling.model_dump(mode="json"),
+        "thresholds": spec.thresholds.model_dump(mode="json"),
+        "dtype": spec.dtype,
+        "gpu_index": spec.gpu_index,
+        "sequential": spec.sequential,
+        "trust_remote_code": spec.trust_remote_code,
+        "top_n_internals": spec.top_n_internals,
+        "suite_source": spec.suite_source,
     }
     return run_remote_diff_job(
         exec_host,
         worker_payload,
         on_event=_handle_remote_event,
-        python_path=python_path,
+        python_path=spec.params.get("python_path"),
     )
 
 
@@ -765,23 +762,12 @@ def _run_local_job_step(
     store: RunStore,
     run_id: str,
     bundle: RunBundle,
-    *,
-    ref_a: ModelRef,
-    ref_b: ModelRef,
-    prompts: list[PromptItem],
-    sampling: SamplingConfig,
-    thresholds: ThresholdConfig,
-    dtype: str,
-    gpu_index: int | None,
-    sequential: bool,
-    trust_remote_code: bool,
-    top_n_internals: int,
-    suite_source: str,
+    spec: _JobSpec,
     preflight_report: PreflightReport | None,
 ) -> tuple[RunBundle | None, RunBundle | None]:
     """Acquire a local GPU lease, run `DiffEngine`, and return `(final_bundle, lease_error_bundle)`."""
     lease: Lease | None = None
-    gpu_key = resolve_gpu_lease_key(gpu_index)
+    gpu_key = resolve_gpu_lease_key(spec.gpu_index)
     try:
         lease = acquire_lease(
             gpu_key=gpu_key,
@@ -822,7 +808,7 @@ def _run_local_job_step(
                 stage="loading",
                 message="Loading models locally",
                 completed_prompts=0,
-                total_prompts=len(prompts),
+                total_prompts=len(spec.prompts),
             ),
         )
         from difflens.engine.diff_engine import DiffEngine
@@ -850,24 +836,24 @@ def _run_local_job_step(
                     stage="running",
                     message=f"Completed prompt {res.prompt_id}",
                     completed_prompts=len(cur.prompts) + 1,
-                    total_prompts=len(prompts),
+                    total_prompts=len(spec.prompts),
                 )
             store.update_progress(run_id, p, prompt_result=res)
 
         final_bundle = _invoke_diff_engine(
             DiffEngine,
-            model_a=ref_a,
-            model_b=ref_b,
-            prompts=prompts,
-            sampling=sampling,
-            thresholds=thresholds,
-            dtype=dtype,
-            gpu_index=gpu_index,
-            sequential=sequential,
-            trust_remote_code=trust_remote_code,
-            top_n_internals=top_n_internals,
+            model_a=spec.ref_a,
+            model_b=spec.ref_b,
+            prompts=spec.prompts,
+            sampling=spec.sampling,
+            thresholds=spec.thresholds,
+            dtype=spec.dtype,
+            gpu_index=spec.gpu_index,
+            sequential=spec.sequential,
+            trust_remote_code=spec.trust_remote_code,
+            top_n_internals=spec.top_n_internals,
             run_id=run_id,
-            suite_source=suite_source,
+            suite_source=spec.suite_source,
             fingerprint=bundle.fingerprint,
             preflight=preflight_report,
             on_progress=_on_progress,
@@ -884,39 +870,31 @@ def _finalize_job_bundle(
     run_id: str,
     bundle: RunBundle,
     final_bundle: RunBundle,
+    spec: _JobSpec,
     *,
     preflight_report: PreflightReport | None,
-    params: dict[str, Any],
-    ref_a: ModelRef,
-    ref_b: ModelRef,
-    prompts: list[PromptItem],
-    sampling: SamplingConfig,
-    thresholds: ThresholdConfig,
     started_at: str,
     t_exec_start: float,
-    gpu_index: int | None,
-    sequential: bool,
-    trust_remote_code: bool,
 ) -> RunBundle:
-    """Attach run metadata, preserved annotations, and final HF Hub fingerprints, then persist."""
+    """Attach run metadata, existing annotations, and final HF Hub fingerprints, then persist."""
     latest_anns = store.read_annotations(run_id)
     final_bundle.run_id = run_id
-    if preflight_report is not None and "hf_hub" in {ref_a.kind, ref_b.kind}:
+    if preflight_report is not None and "hf_hub" in {spec.ref_a.kind, spec.ref_b.kind}:
         # The first run downloads the model, so its commit is known only now. Later requests use it.
         bundle.fingerprint = _compute_job_fingerprint(
-            params,
-            ref_a,
-            ref_b,
-            prompts,
-            sampling,
-            thresholds=thresholds,
-            fp_a_override=None if ref_a.kind == "hf_hub" else preflight_report.model_a.fingerprint,
-            fp_b_override=None if ref_b.kind == "hf_hub" else preflight_report.model_b.fingerprint,
+            spec.params,
+            spec.ref_a,
+            spec.ref_b,
+            spec.prompts,
+            spec.sampling,
+            thresholds=spec.thresholds,
+            fp_a_override=None if spec.ref_a.kind == "hf_hub" else preflight_report.model_a.fingerprint,
+            fp_b_override=None if spec.ref_b.kind == "hf_hub" else preflight_report.model_b.fingerprint,
             ignore_explicit=True,
         )
     final_bundle.fingerprint = bundle.fingerprint
-    final_bundle.model_a = ref_a
-    final_bundle.model_b = ref_b
+    final_bundle.model_a = spec.ref_a
+    final_bundle.model_b = spec.ref_b
     if preflight_report is not None and final_bundle.preflight is None:
         final_bundle.preflight = preflight_report
     if latest_anns and not final_bundle.annotations:
@@ -927,15 +905,15 @@ def _finalize_job_bundle(
     final_bundle.metadata = {
         **bundle.metadata,
         **(final_bundle.metadata or {}),
-        "gpu_index": gpu_index,
-        "sequential": sequential,
-        "trust_remote_code": trust_remote_code,
+        "gpu_index": spec.gpu_index,
+        "sequential": spec.sequential,
+        "trust_remote_code": spec.trust_remote_code,
     }
     final_bundle.progress = RunProgress(
         stage="completed",
         message="Diff completed",
         completed_prompts=len(final_bundle.prompts),
-        total_prompts=len(prompts) or len(final_bundle.prompts),
+        total_prompts=len(spec.prompts) or len(final_bundle.prompts),
     )
     final_bundle.worker_pid = os.getpid()
     store.save_run(final_bundle)
@@ -986,27 +964,26 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
     bundle.status = "running"
     store.save_run(bundle)
 
-    ref_a = _coerce_model_ref(params["model_a"])
-    ref_b = _coerce_model_ref(params["model_b"])
     prompts, suite_source, suite_cfg = _coerce_prompts_source_and_config(params, store=store)
-    sampling = _merge_sampling_config(params.get("sampling"), suite_cfg)
-    thresholds = _merge_threshold_config(params.get("thresholds"), suite_cfg)
-    dtype = str(params.get("dtype") or "bf16")
-    gpu_index = params.get("gpu_index")
-    sequential = bool(params.get("sequential", False))
-    trust_remote_code = bool(params.get("trust_remote_code", False))
-    top_n_internals = int(params.get("top_n_internals", 5))
+    spec = _JobSpec(
+        params=params,
+        ref_a=_coerce_model_ref(params["model_a"]),
+        ref_b=_coerce_model_ref(params["model_b"]),
+        prompts=prompts,
+        suite_source=suite_source,
+        sampling=_merge_sampling_config(params.get("sampling"), suite_cfg),
+        thresholds=_merge_threshold_config(params.get("thresholds"), suite_cfg),
+        dtype=str(params.get("dtype") or "bf16"),
+        gpu_index=params.get("gpu_index"),
+        sequential=bool(params.get("sequential", False)),
+        trust_remote_code=bool(params.get("trust_remote_code", False)),
+        top_n_internals=int(params.get("top_n_internals", 5)),
+    )
 
-    if len(prompts) == 0:
-        return _complete_empty_prompt_job(
-            store,
-            bundle,
-            suite_source=suite_source,
-            started_at=started_at,
-            t_exec_start=t_exec_start,
-        )
+    if len(spec.prompts) == 0:
+        return _complete_empty_prompt_job(store, bundle, spec, started_at=started_at, t_exec_start=t_exec_start)
 
-    ok_host, exec_host, host_err = validate_same_host(ref_a, ref_b)
+    ok_host, exec_host, host_err = validate_same_host(spec.ref_a, spec.ref_b)
     if not ok_host:
         return _mark_failed(
             store,
@@ -1020,60 +997,15 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
 
     preflight_report: PreflightReport | None = None
     if not params.get("skip_preflight", False):
-        bundle, preflight_report, gpu_index, sequential, failed = _run_job_preflight_step(
-            store,
-            run_id,
-            bundle,
-            ref_a=ref_a,
-            ref_b=ref_b,
-            prompts=prompts,
-            sampling=sampling,
-            thresholds=thresholds,
-            params=params,
-            gpu_index=gpu_index,
-            sequential=sequential,
-        )
+        bundle, preflight_report, failed = _run_job_preflight_step(store, run_id, bundle, spec)
         if failed is not None:
             return failed
 
     try:
         if exec_host is not None:
-            final_bundle = _run_remote_job_step(
-                store,
-                run_id,
-                bundle,
-                exec_host=exec_host,
-                ref_a=ref_a,
-                ref_b=ref_b,
-                prompts=prompts,
-                sampling=sampling,
-                thresholds=thresholds,
-                dtype=dtype,
-                gpu_index=gpu_index,
-                sequential=sequential,
-                trust_remote_code=trust_remote_code,
-                top_n_internals=top_n_internals,
-                suite_source=suite_source,
-                python_path=params.get("python_path"),
-            )
+            final_bundle = _run_remote_job_step(store, run_id, bundle, exec_host, spec)
         else:
-            local_bundle, lease_error = _run_local_job_step(
-                store,
-                run_id,
-                bundle,
-                ref_a=ref_a,
-                ref_b=ref_b,
-                prompts=prompts,
-                sampling=sampling,
-                thresholds=thresholds,
-                dtype=dtype,
-                gpu_index=gpu_index,
-                sequential=sequential,
-                trust_remote_code=trust_remote_code,
-                top_n_internals=top_n_internals,
-                suite_source=suite_source,
-                preflight_report=preflight_report,
-            )
+            local_bundle, lease_error = _run_local_job_step(store, run_id, bundle, spec, preflight_report)
             if lease_error is not None:
                 return lease_error
             assert local_bundle is not None
@@ -1084,18 +1016,10 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
             run_id,
             bundle,
             final_bundle,
+            spec,
             preflight_report=preflight_report,
-            params=params,
-            ref_a=ref_a,
-            ref_b=ref_b,
-            prompts=prompts,
-            sampling=sampling,
-            thresholds=thresholds,
             started_at=started_at,
             t_exec_start=t_exec_start,
-            gpu_index=gpu_index,
-            sequential=sequential,
-            trust_remote_code=trust_remote_code,
         )
     except RemoteWorkerError as exc:
         err = exc.structured or StructuredError(
