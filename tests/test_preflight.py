@@ -1,9 +1,8 @@
-"""Unit tests for Pillar 1 (preflight.py) and Pillar 2a (results_diff.py)."""
+"""Unit tests for zero-VRAM checkpoint preflight, GPU detection, and VRAM planning."""
 
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import struct
 import subprocess
@@ -16,30 +15,15 @@ import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
-from difflens.checks import (
-    evaluate_check,
-    evaluate_checks,
-    load_suite,
-    pin_prompt_to_suite,
-    summarize_coverage_and_verdict,
-)
 from difflens.preflight import (
     detect_local_gpus,
     inspect_local_checkpoint,
     run_preflight,
 )
-from difflens.results_diff import load_results_jsonl, run_results_diff
 from difflens.schemas import (
-    CheckSpec,
     GpuInfo,
-    PreflightReport,
-    PromptDiffResult,
-    PromptItem,
-    RunBundle,
 )
 from difflens.specs import (
-    check_checkpoints_unchanged,
-    fingerprint_hub_model,
     fingerprint_model_ref,
     parse_model_ref,
 )
@@ -163,11 +147,6 @@ def _make_lora_ckpt(
             str(ckpt_dir / "adapter_model.safetensors"),
         )
     return ckpt_dir
-
-
-# ---------------------------------------------------------------------------
-# Pillar 1: Preflight tests
-# ---------------------------------------------------------------------------
 
 
 def test_inspect_valid_hf_safetensors_and_fingerprint(tmp_path: Path) -> None:
@@ -422,203 +401,6 @@ def test_detect_local_gpus_nvidia_smi_fallback() -> None:
     assert gpus[0].backend == "cuda"
 
 
-# ---------------------------------------------------------------------------
-# Pillar 2a: Results Diff tests
-# ---------------------------------------------------------------------------
-
-
-def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> Path:
-    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-    return path
-
-
-def test_load_results_jsonl_flexible_keys(tmp_path: Path) -> None:
-    p = _write_jsonl(
-        tmp_path / "eval.jsonl",
-        [
-            {
-                "task_id": 0,
-                "question": "What is 2+2?",
-                "prediction": "4",
-                "score": 1.0,
-                "finish_reason": "stop",
-                "tag": "guard",
-                "category": "math",
-            },
-            {
-                "doc_id": "d1",
-                "messages": [{"role": "user", "content": "Say hi"}],
-                "completion": "Hello!",
-                "is_correct": False,
-                "finish_reason": "length",
-            },
-        ],
-    )
-    rows = load_results_jsonl(p)
-    assert len(rows) == 2
-    assert rows[0]["id"] == "0"
-    assert rows[0]["prompt"] == "What is 2+2?"
-    assert rows[0]["output"] == "4"
-    assert rows[0]["passed"] is True
-    assert rows[0]["stop_reason"] == "eos"
-
-    assert rows[1]["id"] == "d1"
-    assert "user: Say hi" in rows[1]["prompt"]
-    assert rows[1]["passed"] is False
-    assert rows[1]["stop_reason"] == "max_tokens"
-
-
-def test_run_results_diff_regressions_think_truncation_loop_and_k_samples(tmp_path: Path) -> None:
-    suite_file = _write_jsonl(
-        tmp_path / "suite.jsonl",
-        [
-            {
-                "id": "guard_json",
-                "tag": "guard",
-                "category": "format",
-                "prompt": "Return JSON with key ok.",
-                "checks": ["json"],
-            },
-            {
-                "id": "target_reason",
-                "tag": "target",
-                "category": "reasoning",
-                "prompt": "Compute 12 * 13.",
-                "checks": [{"type": "contains", "value": "156", "name": "has_156"}],
-            },
-            {
-                "id": "guard_loop",
-                "tag": "guard",
-                "category": "stability",
-                "prompt": "Summarize in one sentence.",
-                "checks": ["no_loop"],
-            },
-            {
-                "id": "guard_ksample",
-                "tag": "guard",
-                "category": "coding",
-                "prompt": "Write add(a, b).",
-            },
-        ],
-    )
-
-    loop_text = "The result is repeating forever. " * 10
-    results_a = _write_jsonl(
-        tmp_path / "results_a.jsonl",
-        [
-            {
-                "id": "guard_json",
-                "output": '{"ok": true}',
-                "passed": True,
-                "finish_reason": "stop",
-            },
-            {
-                "id": "target_reason",
-                "output": "<think>12 * 10 = 120, plus 24 = 144</think>\nThe answer is 144.",
-                "finish_reason": "stop",
-            },
-            {
-                "id": "guard_loop",
-                "output": "Short clean summary.",
-                "finish_reason": "stop",
-            },
-            {
-                "id": "guard_ksample",
-                "samples": [
-                    {"output": "def add(a, b): return a + b", "passed": True, "stop_reason": "eos"},
-                    {"output": "def add(a, b): return a + b", "passed": True, "stop_reason": "eos"},
-                    {"output": "def add(a, b): return a + b", "passed": True, "stop_reason": "eos"},
-                    {"output": "def add(a, b): return a - b", "passed": False, "stop_reason": "eos"},
-                ],
-            },
-        ],
-    )
-    results_b = _write_jsonl(
-        tmp_path / "results_b.jsonl",
-        [
-            {
-                "id": "guard_json",
-                "output": "Sure! Here is your answer: ok = true (truncated",
-                "passed": False,
-                "finish_reason": "length",
-            },
-            {
-                "id": "target_reason",
-                "output": "<think>12 * 10 = 120, plus 36 = 156</think>\nThe answer is 156.",
-                "finish_reason": "stop",
-            },
-            {
-                "id": "guard_loop",
-                "output": loop_text,
-                "finish_reason": "stop",
-            },
-            {
-                "id": "guard_ksample",
-                "samples": [
-                    {"output": "def add(a, b): return a + b", "passed": True, "stop_reason": "eos"},
-                    {"output": "def add(a, b): return a + b", "passed": True, "stop_reason": "eos"},
-                    {"output": "def add(a, b): return a * b", "passed": False, "stop_reason": "eos"},
-                    {"output": "def add(a, b): return a - b", "passed": False, "stop_reason": "eos"},
-                ],
-            },
-        ],
-    )
-
-    bundle = run_results_diff(results_a, results_b, suite_path=suite_file)
-
-    assert bundle.mode == "results_diff"
-    assert bundle.status == "completed"
-    assert len(bundle.prompts) == 4
-    assert bundle.sampling.k == 4
-
-    # Triage sorting: guard pass->fail regressions MUST rank at the top!
-    top_ids = [p.prompt_id for p in bundle.prompts[:2]]
-    assert set(top_ids) == {"guard_json", "guard_loop"}
-    assert bundle.prompts[0].triage_score >= bundle.prompts[1].triage_score >= bundle.prompts[2].triage_score
-
-    by_id = {p.prompt_id: p for p in bundle.prompts}
-
-    # Guard JSON regression + truncation detection
-    gj = by_id["guard_json"]
-    assert gj.check_delta == "pass->fail"
-    assert gj.stop_reason_a == "eos"
-    assert gj.stop_reason_b == "max_tokens"
-    assert gj.calibrated_divergence > 0.0
-
-    # Target reasoning improvement + <think> segmentation
-    tr = by_id["target_reason"]
-    assert tr.check_delta == "fail->pass"
-    assert any(s.kind == "think" for s in tr.segments_a)
-    assert any(s.kind == "answer" for s in tr.segments_b)
-
-    # Loop detection overrides finish_reason="stop" -> "loop" and fails no_loop check
-    gl = by_id["guard_loop"]
-    assert gl.stop_reason_b == "loop"
-    assert gl.check_delta == "pass->fail"
-
-    # k-sample paired pass rates + explicit small-k caution note
-    gk = by_id["guard_ksample"]
-    assert gk.k_samples == 4
-    assert gk.pass_count_a == 3
-    assert gk.pass_count_b == 2
-    assert gk.sample_caution is not None
-    assert "3/4 -> 2/4" in gk.sample_caution
-    assert "weak statistical evidence" in gk.sample_caution.lower()
-
-    # Coverage & plain-English verdict
-    assert bundle.coverage.guard_regressions == 2
-    assert bundle.coverage.target_improvements == 1
-    assert bundle.coverage.truncations_b == 1
-    assert bundle.coverage.loops_b == 1
-    assert "regressed" in bundle.verdict.lower()
-    assert "max_tokens" in bundle.verdict
-    assert "repetition loops" in bundle.verdict.lower()
-
-    # Fingerprint determinism
-    bundle2 = run_results_diff(results_a, results_b, suite_path=suite_file)
-    assert bundle2.fingerprint == bundle.fingerprint
-
-
 def test_ssh_unreachable_returns_fatal_finding() -> None:
     with patch(
         "difflens.remote.ssh.probe_remote_checkpoint",
@@ -643,154 +425,6 @@ def test_two_loras_same_base_hot_swap(tmp_path: Path) -> None:
     assert any(f.code == "LORA_HOT_SWAP_ELIGIBLE" for f in report.findings)
     assert report.execution_plan is not None
     assert report.execution_plan.strategy == "lora_hot_swap"
-
-
-def test_results_diff_positional_fallback_without_ids(tmp_path: Path) -> None:
-    ra = _write_jsonl(
-        tmp_path / "a.jsonl",
-        [
-            {"input": "Hello", "response": "Hi there!", "correct": True},
-            {"input": "Bye", "response": "Goodbye!", "correct": True},
-        ],
-    )
-    rb = _write_jsonl(
-        tmp_path / "b.jsonl",
-        [
-            {"input": "Hello", "response": "Hi there!", "correct": True},
-            {"input": "Bye", "response": "ERROR", "correct": False},
-        ],
-    )
-    bundle = run_results_diff(ra, rb)
-    assert len(bundle.prompts) == 2
-    assert bundle.prompts[0].prompt_id == "p2"
-    assert bundle.prompts[0].check_delta == "pass->fail"
-    assert bundle.prompts[1].prompt_id == "p1"
-    assert bundle.prompts[1].calibrated_divergence == 0.0
-
-
-# ---------------------------------------------------------------------------
-# Audit regression tests (P0-10, P1-4, P1-7, P1-8, P1-9, P1-10)
-# ---------------------------------------------------------------------------
-
-
-def test_results_diff_disjoint_ids_raises_value_error(tmp_path: Path) -> None:
-    ra = _write_jsonl(
-        tmp_path / "disjoint_a.jsonl",
-        [
-            {"id": "a1", "prompt": "Q1", "output": "ok", "passed": True},
-            {"id": "a2", "prompt": "Q2", "output": "ok", "passed": True},
-        ],
-    )
-    rb = _write_jsonl(
-        tmp_path / "disjoint_b.jsonl",
-        [
-            {"id": "b1", "prompt": "Q1", "output": "bad", "passed": False},
-            {"id": "b2", "prompt": "Q2", "output": "bad", "passed": False},
-        ],
-    )
-    with pytest.raises(ValueError, match="Zero matching prompt IDs"):
-        run_results_diff(ra, rb)
-
-
-def test_results_diff_duplicate_ids_grouped_and_unmatched_counted(tmp_path: Path) -> None:
-    ra = _write_jsonl(
-        tmp_path / "dup_a.jsonl",
-        [
-            {"id": "p1", "prompt": "Solve x+1=3", "output": "2", "passed": True, "stop_reason": "eos"},
-            {"id": "p1", "prompt": "Solve x+1=3", "output": "2", "passed": True, "stop_reason": "eos"},
-            {"id": "p1", "prompt": "Solve x+1=3", "output": "3", "passed": False, "stop_reason": "eos"},
-            {"id": "only_a", "prompt": "Extra A", "output": "a", "passed": True},
-        ],
-    )
-    rb = _write_jsonl(
-        tmp_path / "dup_b.jsonl",
-        [
-            {"id": "p1", "prompt": "Solve x+1=3", "output": "9", "passed": False, "stop_reason": "eos"},
-            {"id": "p1", "prompt": "Solve x+1=3", "output": "8", "passed": False, "stop_reason": "eos"},
-            {"id": "p1", "prompt": "Solve x+1=3", "output": "2", "passed": True, "stop_reason": "eos"},
-            {"id": "only_b1", "prompt": "Extra B1", "output": "b1", "passed": True},
-            {"id": "only_b2", "prompt": "Extra B2", "output": "b2", "passed": False},
-        ],
-    )
-
-    bundle = run_results_diff(ra, rb)
-    assert len(bundle.prompts) == 1
-    p1 = bundle.prompts[0]
-    assert p1.prompt_id == "p1"
-    # Grouped into k=3 samples instead of overwriting with last row (which would have been False -> True)
-    assert p1.k_samples == 3
-    assert p1.pass_count_a == 2
-    assert p1.pass_count_b == 1
-    assert p1.passed_a is True
-    assert p1.passed_b is False
-    assert p1.check_delta == "pass->fail"
-    assert p1.sample_caution is not None
-    assert "2/3 -> 1/3" in p1.sample_caution
-
-    assert bundle.coverage.unmatched_a == 1
-    assert bundle.coverage.unmatched_b == 2
-    assert "1 prompt ID(s) only in A" in bundle.coverage.untested_note
-    assert "2 prompt ID(s) only in B" in bundle.coverage.untested_note
-
-
-def test_results_diff_preserves_original_prompt_item(tmp_path: Path) -> None:
-    suite_file = _write_jsonl(
-        tmp_path / "suite_chat.jsonl",
-        [
-            {
-                "id": "chat_1",
-                "tag": "target",
-                "category": "formatting",
-                "messages": [{"role": "user", "content": "Return JSON"}],
-                "checks": ["json"],
-            }
-        ],
-    )
-    ra = _write_jsonl(
-        tmp_path / "chat_a.jsonl",
-        [
-            {"id": "chat_1", "output": '{"ok": true}'},
-            {
-                "id": "adhoc_msg",
-                "tag": "guard",
-                "category": "safety",
-                "messages": [{"role": "user", "content": "Say hello"}],
-                "output": "Hello!",
-            },
-        ],
-    )
-    rb = _write_jsonl(
-        tmp_path / "chat_b.jsonl",
-        [
-            {"id": "chat_1", "output": "not json"},
-            {
-                "id": "adhoc_msg",
-                "tag": "guard",
-                "category": "safety",
-                "messages": [{"role": "user", "content": "Say hello"}],
-                "output": "Hi!",
-            },
-        ],
-    )
-
-    bundle = run_results_diff(ra, rb, suite_path=suite_file)
-    by_id = {p.prompt_id: p for p in bundle.prompts}
-
-    chat_1 = by_id["chat_1"]
-    assert chat_1.original_prompt is not None
-    assert chat_1.original_prompt.id == "chat_1"
-    assert chat_1.original_prompt.tag == "target"
-    assert chat_1.original_prompt.category == "formatting"
-    assert chat_1.original_prompt.messages == [{"role": "user", "content": "Return JSON"}]
-    assert len(chat_1.original_prompt.checks) == 1
-    assert chat_1.original_prompt.checks[0].type == "json"
-
-    adhoc = by_id["adhoc_msg"]
-    assert adhoc.original_prompt is not None
-    assert adhoc.original_prompt.id == "adhoc_msg"
-    assert adhoc.original_prompt.tag == "guard"
-    assert adhoc.original_prompt.category == "safety"
-    assert adhoc.original_prompt.messages == [{"role": "user", "content": "Say hello"}]
 
 
 def test_preflight_empty_directory_is_fatal_invalid_format(tmp_path: Path) -> None:
@@ -971,152 +605,6 @@ def test_preflight_explicit_base_precedence_and_fix_hint_flag(tmp_path: Path) ->
     assert rep_override.execution_plan.strategy == "lora_hot_swap"
 
 
-# ---------------------------------------------------------------------------
-# Backbone audit regressions: suites and checks
-# ---------------------------------------------------------------------------
-
-
-def test_pin_to_suite_without_trailing_newline_keeps_suite_readable(tmp_path: Path) -> None:
-    """P0-5: the new record must start on its own line."""
-    suite = tmp_path / "suite.jsonl"
-    suite.write_text('{"id":"a","prompt":"hi"}', encoding="utf-8")
-
-    pin_prompt_to_suite(suite, PromptItem(id="b", prompt="yo"))
-    items, _, _ = load_suite(suite)
-    assert [(i.id, i.prompt) for i in items] == [("a", "hi"), ("b", "yo")]
-    assert suite.read_text(encoding="utf-8").endswith("\n")
-
-    # A second pin of the same ID replaces the entry in place
-    pin_prompt_to_suite(suite, PromptItem(id="a", prompt="changed"))
-    items, _, _ = load_suite(suite)
-    assert [(i.id, i.prompt) for i in items] == [("a", "changed"), ("b", "yo")]
-
-
-def test_pin_keeps_blank_lines_and_permissions_and_creates_folders(tmp_path: Path) -> None:
-    # A row without an ID gets its ID from its line number, so blank lines must stay
-    suite = tmp_path / "suite.jsonl"
-    suite.write_text('\n{"prompt":"no id"}\n', encoding="utf-8")
-    suite.chmod(0o640)
-    pin_prompt_to_suite(suite, PromptItem(id="new", prompt="x"))
-    assert [i.id for i in load_suite(suite)[0]] == ["p2", "new"]
-    assert suite.stat().st_mode & 0o777 == 0o640
-
-    nested_yaml = tmp_path / "missing" / "folder" / "difflens.yaml"
-    dest = pin_prompt_to_suite(nested_yaml, PromptItem(id="n", prompt="x"))
-    assert dest.parent == nested_yaml.parent
-    assert [i.id for i in load_suite(nested_yaml)[0]] == ["n"]
-
-
-@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\u0085"])
-def test_unicode_line_separators_do_not_split_jsonl_records(tmp_path: Path, sep: str) -> None:
-    """P1-8: only a newline ends a JSONL record."""
-    text = f"first{sep}second"
-    suite = tmp_path / "suite.jsonl"
-    pin_prompt_to_suite(suite, PromptItem(id="u", prompt=text))
-    pin_prompt_to_suite(suite, PromptItem(id="v", prompt="plain"))
-    assert [i.prompt for i in load_suite(suite)[0]] == [text, "plain"]
-
-    results = tmp_path / "results.jsonl"
-    results.write_text(json.dumps({"id": "u", "output": text}, ensure_ascii=False) + "\n", encoding="utf-8")
-    rows = load_results_jsonl(results)
-    assert [r["output"] for r in rows] == [text]
-
-
-def test_suite_row_that_is_not_an_object_names_the_line(tmp_path: Path) -> None:
-    suite = tmp_path / "suite.jsonl"
-    suite.write_text('{"id":"a","prompt":"hi"}\n[1, 2]\n', encoding="utf-8")
-    with pytest.raises(ValueError, match="Line 2"):
-        load_suite(suite)
-
-
-@pytest.mark.parametrize(
-    ("spec", "text", "passed"),
-    [
-        (CheckSpec(type="contains", value=0), "the answer is seven", False),
-        (CheckSpec(type="contains", value=0), "the answer is 0", True),
-        (CheckSpec(type="not_contains", value=0), "seven", True),
-        (CheckSpec(type="not_contains", value=0), "0", False),
-        (CheckSpec(type="exact_match", value=0), "0", True),
-        (CheckSpec(type="regex", value=0), "a 0", True),
-        (CheckSpec(type="regex", value=0), "a", False),
-        (CheckSpec(type="max_length", value=0), "x" * 400, False),
-        (CheckSpec(type="min_length", value=0), "", True),
-        # Unset values keep their defaults
-        (CheckSpec(type="max_length"), "x" * 400, True),
-        (CheckSpec(type="min_length"), "", False),
-        (CheckSpec(type="contains", pattern="abc"), "xabcx", True),
-    ],
-)
-def test_check_value_zero_is_a_real_value(spec: CheckSpec, text: str, passed: bool) -> None:
-    """P1-7: `value: 0` is not the same as no value."""
-    assert evaluate_check(spec, text).passed is passed
-
-
-def test_invalid_check_does_not_stop_the_other_checks() -> None:
-    """P1-6: a bad regex gives a failed outcome that is marked as an error, and the verdict says so."""
-    outcomes, passed = evaluate_checks(
-        [
-            CheckSpec(type="regex", pattern="[unclosed", name="bad_regex"),
-            CheckSpec(type="max_length", value="many", name="bad_limit"),
-            CheckSpec(type="contains", value="ok", name="good"),
-        ],
-        "ok",
-    )
-    assert passed is False
-    assert [(o.name, o.passed, o.error) for o in outcomes] == [
-        ("bad_regex", False, True),
-        ("bad_limit", False, True),
-        ("good", True, False),
-    ]
-    assert "invalid regex check" in outcomes[0].detail
-
-    prompts = [
-        PromptDiffResult(prompt_id="p1", prompt_text="x", checks_a=outcomes, checks_b=outcomes),
-        PromptDiffResult(prompt_id="p2", prompt_text="y", error="ValueError: System role not supported"),
-    ]
-    coverage, verdict = summarize_coverage_and_verdict(prompts)
-    assert coverage.total_prompts == 2
-    assert coverage.failed_prompts == 1
-    assert "1 of 2 prompt(s) could not run (p2)" in verdict
-    assert "2 check(s) are invalid (bad_limit, bad_regex)" in verdict
-    assert "0 check regressions across 1 evaluated prompts" in verdict
-
-
-# ---------------------------------------------------------------------------
-# Backbone audit regressions: fingerprints, chat templates, lazy torch
-# ---------------------------------------------------------------------------
-
-
-def test_changed_local_checkpoint_is_detected_for_an_old_run(tmp_path: Path) -> None:
-    """P0-3: layers for an old run must never come from weights that a later training run wrote."""
-    ckpt_a = _make_hf_safetensors_ckpt(tmp_path / "a", weight_seed=1)
-    ckpt_b = _make_hf_safetensors_ckpt(tmp_path / "b", weight_seed=2)
-    ref_a, ref_b = parse_model_ref(str(ckpt_a)), parse_model_ref(str(ckpt_b))
-    report = PreflightReport(
-        ok=True,
-        model_a=inspect_local_checkpoint(ref_a),
-        model_b=inspect_local_checkpoint(ref_b),
-    )
-    # Preflight, job submission, and the engine must agree on the fingerprint
-    assert report.model_a.fingerprint == fingerprint_model_ref(ref_a)
-    bundle = RunBundle(run_id="run_old", fingerprint="fp", model_a=ref_a, model_b=ref_b, preflight=report)
-    from_prompt = bundle.model_copy(
-        update={
-            "preflight": None,
-            "prompts": [PromptDiffResult(prompt_id="p1", prompt_text="x", checkpoint_fingerprint_b=fingerprint_model_ref(ref_b))],
-        }
-    )
-    check_checkpoints_unchanged(bundle)
-    check_checkpoints_unchanged(from_prompt)
-
-    _make_hf_safetensors_ckpt(tmp_path / "b", weight_seed=3)
-    for changed in (bundle, from_prompt):
-        with pytest.raises(ValueError, match="^CHECKPOINT_CHANGED: Model B"):
-            check_checkpoints_unchanged(changed)
-    # A run without any fingerprint cannot be checked
-    check_checkpoints_unchanged(bundle.model_copy(update={"preflight": None}))
-
-
 def _write_hf_cache_ref(cache: Path, repo_id: str, sha: str) -> Path:
     repo_dir = cache / f"models--{repo_id.replace('/', '--')}"
     (repo_dir / "refs").mkdir(parents=True, exist_ok=True)
@@ -1124,25 +612,6 @@ def _write_hf_cache_ref(cache: Path, repo_id: str, sha: str) -> Path:
     snapshot = repo_dir / "snapshots" / sha
     snapshot.mkdir(parents=True, exist_ok=True)
     return snapshot
-
-
-def test_hub_fingerprint_is_the_same_everywhere_and_follows_the_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """P1-9: preflight and job submission must give one Hub model one fingerprint."""
-    from huggingface_hub import constants
-
-    from difflens.jobs import _quick_ref_fingerprint
-
-    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
-    ref = parse_model_ref("org/tiny")
-    before = fingerprint_hub_model("org/tiny")
-    assert _quick_ref_fingerprint(ref) == (before, True)
-    assert inspect_local_checkpoint(ref).fingerprint == before
-
-    _write_hf_cache_ref(tmp_path / "hub", "org/tiny", "a" * 40)
-    at_commit_a = fingerprint_hub_model("org/tiny")
-    assert at_commit_a == fingerprint_hub_model("org/tiny", "a" * 40)
-    _write_hf_cache_ref(tmp_path / "hub", "org/tiny", "b" * 40)
-    assert fingerprint_hub_model("org/tiny") not in {before, at_commit_a}
 
 
 def test_lora_inherits_chat_template_file_of_its_base(tmp_path: Path) -> None:
@@ -1184,58 +653,6 @@ def test_lora_on_hub_base_inherits_the_cached_chat_template(tmp_path: Path, monk
     lora_info = inspect_local_checkpoint(parse_model_ref(str(lora)))
     assert base_info.has_chat_template is True and lora_info.has_chat_template is True
     assert base_info.chat_template_hash == lora_info.chat_template_hash
-
-
-def test_relative_base_model_becomes_absolute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """P1-3: a stored run must mean the same models from any working directory."""
-    base = _make_hf_safetensors_ckpt(tmp_path / "runs" / "base")
-    lora = _make_lora_ckpt(tmp_path / "runs" / "lora", base_model="org/original-base")
-    monkeypatch.chdir(tmp_path)
-    ref = parse_model_ref("runs/lora", base_model="runs/base")
-    assert (ref.path, ref.base_model) == (str(lora.resolve()), str(base.resolve()))
-    assert parse_model_ref("h100:runs/lora", base_model="runs/base").base_model == "runs/base"
-    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
-        report = run_preflight("runs/base", ref, base_model="runs/base")
-    assert report.model_b.fingerprint == fingerprint_model_ref(ref)
-
-
-def test_snippets_import_does_not_load_torch() -> None:
-    """The snippet generator must work where torch is missing or aborts on import (for example a sandbox)."""
-    code = (
-        "import sys; sys.modules['torch'] = None\n"
-        "from difflens.engine.snippets import generate_repro_snippet\n"
-        "import difflens.engine\n"
-        "assert difflens.engine.generate_repro_snippet is generate_repro_snippet\n"
-        "assert 'difflens.engine.diff_engine' not in sys.modules\n"
-        "try:\n"
-        "    difflens.engine.no_such_name\n"
-        "except AttributeError:\n"
-        "    print('ok')\n"
-    )
-    src_dir = str(Path(__file__).resolve().parents[1] / "src")
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PYTHONPATH": src_dir},
-        timeout=60,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == "ok"
-
-
-def test_results_diff_identical_tokens_short_circuits_sequence_matcher(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Identical token sequences return 0.0 without running O(N^2) SequenceMatcher."""
-    import difflens.results_diff as rd_mod
-
-    def _forbid(*args: Any, **kwargs: Any):
-        raise AssertionError("SequenceMatcher should not run on identical token lists")
-
-    monkeypatch.setattr(rd_mod, "SequenceMatcher", _forbid)
-    assert rd_mod._lexical_calibrated_divergence("Hello, world! 42", "hello,   world! 42") == 0.0
 
 
 def test_lora_base_matches_hub_repo_against_cached_snapshot_and_flags_revision_diff(
@@ -1335,111 +752,6 @@ def test_vocab_mismatch_handles_transformers5_format_lora_base_and_uninspected_h
         assert rep_uncached.execution_plan.estimate_partial is True
         assert rep_uncached.execution_plan.unknown_vram_sides == ["b"]
         assert "Partial memory estimate" in rep_uncached.execution_plan.note
-
-
-def test_jsonl_parse_errors_report_filename_and_line_number(tmp_path: Path) -> None:
-    """Bad JSONL in results_diff or suite loading names the file and 1-based line number."""
-    from difflens.checks import load_prompts_from_jsonl, load_suite
-
-    bad_first = tmp_path / "broken_first.jsonl"
-    bad_first.write_text("not json at all\n", encoding="utf-8")
-    with pytest.raises(ValueError, match=r"broken_first\.jsonl.*line 1"):
-        load_results_jsonl(bad_first)
-
-    bad_mid = tmp_path / "eval_b.jsonl"
-    bad_mid.write_text('{"id": "p1", "output": "ok"}\n\n{"id": "p2", bad}\n', encoding="utf-8")
-    with pytest.raises(ValueError, match=r"eval_b\.jsonl.*line 3"):
-        load_results_jsonl(bad_mid)
-
-    good = tmp_path / "eval_a.jsonl"
-    good.write_text('{"id": "p1", "output": "ok"}\n', encoding="utf-8")
-    with pytest.raises(ValueError, match=r"eval_b\.jsonl.*line 3"):
-        run_results_diff(good, bad_mid)
-
-    bad_suite = tmp_path / "bad_suite.jsonl"
-    bad_suite.write_text('{"id": "p1", "prompt": "hi"}\n{broken\n', encoding="utf-8")
-    with pytest.raises(ValueError, match=r"bad_suite\.jsonl.*line 2"):
-        load_prompts_from_jsonl(bad_suite)
-
-    bad_json = tmp_path / "bad_suite.json"
-    bad_json.write_text('[\n  {"id": "p1"}\n  bad\n]', encoding="utf-8")
-    with pytest.raises(ValueError, match=r"bad_suite\.json.*line 3"):
-        load_suite(bad_json)
-
-
-def test_detect_loop_catches_short_phrase_loops_without_false_positives(tmp_path: Path) -> None:
-    """Short word-level and spaceless CJK/emoji loops fire only on max_tokens; EOS repetitions never regress."""
-    from difflens.checks import detect_loop
-
-    # True short/mid-phrase/spaceless loops when the answer hit max_tokens
-    for loop_txt in (
-        " to the right of the right to the right of the right to the right of the right to the",
-        "The answer is to go back to the house to go back to the house to go back to the house to go",
-        "Paris Paris Paris Paris Paris Paris Paris Paris Paris Paris",
-        "I think I think I think I think I think I think",
-        "in the box in the box in the box in the box",
-        "Here is a normal introduction explaining the problem clearly. " + "then we do this step " * 4,
-        "- Do the same thing\n" * 5,
-        "\n\nA:\n\nYes, it is.\n\nA:\n\nYes, it is.\n\nA:\n\nYes, it is.\n\nA:\n\nYes, it is.\n\nA:",
-        "答案是" + "我不知道。" * 15,
-        "はい、" + "そうですね。" * 20,
-        "Great! " + "🎉" * 40,
-    ):
-        assert detect_loop(loop_txt, hit_token_limit=True) is True, loop_txt
-
-    # Intentional repetition ending with EOS (hit_token_limit=False) MUST NOT be flagged as a loop
-    eos_repetitions = [
-        "Do not go gentle into that good night.\nRage, rage against the dying of the light.\n" * 3,
-        "a,b,c\n" + "yes,no,yes\n" * 8,
-        "Q: Is it open?\nA: Yes, it is open daily.\n" * 3,
-    ]
-    for txt in eos_repetitions:
-        assert detect_loop(txt, hit_token_limit=False) is False
-
-    # And in results_diff with a `no_loop` check, EOS or omitted stop_reason gives 0 regressions
-    suite_file = _write_jsonl(
-        tmp_path / "loop_suite.jsonl",
-        [{"id": f"p{i}", "tag": "guard", "prompt": "Repeat as requested.", "checks": ["no_loop"]} for i in range(3)],
-    )
-    a_file = _write_jsonl(
-        tmp_path / "loop_a.jsonl",
-        [{"id": f"p{i}", "output": "Done.", "stop_reason": "eos"} for i in range(3)],
-    )
-    b_eos = _write_jsonl(
-        tmp_path / "loop_b_eos.jsonl",
-        [{"id": f"p{i}", "output": txt, "stop_reason": "eos"} for i, txt in enumerate(eos_repetitions)],
-    )
-    b_unknown = _write_jsonl(
-        tmp_path / "loop_b_unknown.jsonl",
-        [{"id": f"p{i}", "output": txt} for i, txt in enumerate(eos_repetitions)],
-    )
-    assert run_results_diff(a_file, b_eos, suite_path=suite_file).coverage.regressions_total == 0
-    assert run_results_diff(a_file, b_unknown, suite_path=suite_file).coverage.regressions_total == 0
-
-    # False-positive guards even under hit_token_limit=True: emphasis, lists, tables, code, poems, CJK prose
-    for safe_txt in (
-        "no no no",
-        "No, no, no, no!",
-        "ha ha ha ha ha",
-        "Wait wait wait, let me check that again.",
-        "Shopping list:\n- Apples\n- Bananas\n- Oranges\n- Grapes\n- Pears",
-        "Steps:\n1. Open the file\n2. Edit the config\n3. Save\n4. Run tests",
-        "- Step 1: pass\n- Step 2: pass\n- Step 3: pass\n- Step 4: pass\n- Step 5: pass",
-        "| A | B | C |\n| --- | --- | --- |\n| 0 | 0 | 0 |\n| 0 | 0 | 0 |\n| 0 | 0 | 0 |\n| 0 | 0 | 0 |\n| 0 | 0 | 0 |",
-        "| Test | Result |\n| --- | --- |\n| a | yes |\n| b | yes |\n| c | yes |\n| d | yes |",
-        "| A | B |\n| --- | --- |\n| yes | yes |\n| yes | yes |\n| yes | yes |\n| yes | yes |\n| yes | yes |\n| yes | yes |",
-        "matrix = [\n  [0, 0, 0, 0, 0, 0],\n  [0, 0, 0, 0, 0, 0],\n  [0, 0, 0, 0, 0, 0],\n]",
-        "function f() {\n  if (a) {\n    if (b) {\n      if (c) {\n        return 1;\n      }\n    }\n  }\n}",
-        "def f\n  if a\n    if b\n      if c\n        x\n      end\n    end\n  end\nend",
-        "self.a = a\nself.b = b\nself.c = c\nself.d = d\nself.e = e\nself.f = f",
-        "The woods are lovely, dark and deep,\nBut I have promises to keep,\nAnd miles to go before I sleep,\nAnd miles to go before I sleep.",
-        "Under the autumn sky we walked along the quiet river bank until dusk fell over the hills.\nStill the river flows on,\nStill the river flows on,\nStill the river flows on,",
-        "Row, row, row your boat, gently down the stream. Merrily, merrily, merrily, merrily, life is but a dream.",
-        "Let it snow, let it snow, let it snow!",
-        "これはテストです。" + "東京は日本の首都です。" * 2 + "ありがとうございました。",
-        "我们今天学习了很多知识，明天继续学习新的内容。" * 2 + "谢谢大家。",
-    ):
-        assert detect_loop(safe_txt, hit_token_limit=True) is False, safe_txt
 
 
 def test_preflight_invalid_format_distinguishes_corrupt_config_missing_weights_and_files(
@@ -1576,41 +888,8 @@ def test_preflight_handles_long_names_null_bytes_and_symlink_loops_without_500(
             assert any(f["code"] == "CHECKPOINT_NOT_FOUND" for f in body["findings"])
 
 
-def test_skill_md_error_codes_exist_in_source() -> None:
-    """Every ALL_CAPS error/finding code mentioned in SKILL.md must exist in the Python source."""
-    import re
-
-    src_root = Path(__file__).resolve().parents[1] / "src" / "difflens"
-    skill_text = (src_root / "skill" / "SKILL.md").read_text(encoding="utf-8")
-    documented_codes = sorted(set(re.findall(r"`([A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+)`", skill_text)))
-    assert documented_codes, "Expected error codes in SKILL.md"
-
-    all_py_source = "\n".join(p.read_text(encoding="utf-8") for p in src_root.rglob("*.py"))
-    missing = [code for code in documented_codes if f'"{code}"' not in all_py_source and f"'{code}'" not in all_py_source]
-    assert not missing, f"SKILL.md names error codes not found in src/difflens: {missing}"
-
-
-def test_uncached_hub_main_does_not_match_arbitrary_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A bare Hub ID whose `main` ref is not cached must not match an arbitrary snapshot SHA."""
-    from difflens.specs import compare_model_identities
-
-    hub_cache = tmp_path / "hf_cache"
-    sha = "a" * 40
-    snap = hub_cache / "models--org--demo" / "snapshots" / sha
-    snap.mkdir(parents=True)
-    # Intentionally do NOT write refs/main
-    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(hub_cache))
-
-    assert compare_model_identities("org/demo", str(snap)) == "different_revision"
-    assert compare_model_identities("org/demo@main", str(snap)) == "different_revision"
-    assert compare_model_identities("org/demo", "org/demo") == "same"
-    assert compare_model_identities("org/demo", "org/demo@v2") == "different_revision"
-
-
 def test_ssh_remote_probe_collects_v5_added_tokens_and_tokenizer_inspected(tmp_path: Path) -> None:
     """The SSH remote probe script collects transformers 5.x added tokens and reports tokenizer_inspected."""
-    import subprocess
-    import sys
 
     from difflens.remote.ssh import _REMOTE_CHECKPOINT_PROBE_SCRIPT
 
@@ -1728,92 +1007,14 @@ def test_execution_plan_usable_and_requested_peak_vram_fields(tmp_path: Path, mo
     assert rep_unknown.execution_plan.usable_vram_gb == 18.0
 
 
-def test_results_diff_records_bounded_unmatched_prompts_and_keeps_cli_json_bounded(tmp_path: Path) -> None:
-    """results_diff keeps unmatched rows bounded per side and length without affecting verdict/outcomes/CLI JSON."""
-    from difflens.cli.output import format_run_summary_json
-    from difflens.results_diff import (
-        _MAX_UNMATCHED_ANSWER_CHARS,
-        _MAX_UNMATCHED_PER_SIDE,
-        _MAX_UNMATCHED_PROMPT_CHARS,
-    )
-    from difflens.schemas import CoverageSummary
-    from difflens.storage import RunStore
-
-    # Legacy CoverageSummary without `unmatched` still validates cleanly
-    assert CoverageSummary.model_validate({"total_prompts": 1, "unmatched_a": 2}).unmatched == []
-
-    # Baseline matched-only files to verify verdict/outcomes stay identical
-    base_a = tmp_path / "base_a.jsonl"
-    base_b = tmp_path / "base_b.jsonl"
-    shared_row_a = json.dumps({"id": "shared_1", "prompt": "2+2?", "output": "4", "passed": True})
-    shared_row_b = json.dumps({"id": "shared_1", "prompt": "2+2?", "output": "4", "passed": True})
-    base_a.write_text(shared_row_a + "\n", encoding="utf-8")
-    base_b.write_text(shared_row_b + "\n", encoding="utf-8")
-    baseline = run_results_diff(base_a, base_b)
-
-    # Files with 205 unmatched rows in A (first has huge prompt/answer) and 203 in B
-    extra_a = _MAX_UNMATCHED_PER_SIDE + 5
-    extra_b = _MAX_UNMATCHED_PER_SIDE + 3
-    lines_a = [shared_row_a]
-    for i in range(extra_a):
-        prompt_text = ("P" * (_MAX_UNMATCHED_PROMPT_CHARS + 120)) if i == 0 else f"prompt A {i}"
-        answer_text = ("A" * (_MAX_UNMATCHED_ANSWER_CHARS + 250)) if i == 0 else f"answer A {i}"
-        lines_a.append(json.dumps({"id": f"only_a_{i}", "prompt": prompt_text, "output": answer_text}))
-    lines_b = [shared_row_b]
-    for i in range(extra_b):
-        lines_b.append(json.dumps({"id": f"only_b_{i}", "prompt": f"prompt B {i}", "output": f"answer B {i}"}))
-
-    fa = tmp_path / "a.jsonl"
-    fb = tmp_path / "b.jsonl"
-    fa.write_text("\n".join(lines_a) + "\n", encoding="utf-8")
-    fb.write_text("\n".join(lines_b) + "\n", encoding="utf-8")
-
-    bundle = run_results_diff(fa, fb)
-    assert bundle.verdict == baseline.verdict
-    assert RunStore._bundle_summary(bundle)["outcomes"] == RunStore._bundle_summary(baseline)["outcomes"]
-    assert bundle.coverage.total_prompts == 1
-    assert bundle.coverage.unmatched_a == extra_a
-    assert bundle.coverage.unmatched_b == extra_b
-
-    unmatched = bundle.coverage.unmatched
-    a_items = [u for u in unmatched if u.side == "a"]
-    b_items = [u for u in unmatched if u.side == "b"]
-    assert len(a_items) == _MAX_UNMATCHED_PER_SIDE
-    assert len(b_items) == _MAX_UNMATCHED_PER_SIDE
-    assert a_items[0].prompt_id == "only_a_0"
-    assert len(a_items[0].prompt) == _MAX_UNMATCHED_PROMPT_CHARS
-    assert a_items[0].prompt.endswith("…")
-    assert len(a_items[0].answer) == _MAX_UNMATCHED_ANSWER_CHARS
-    assert a_items[0].answer.endswith("…")
-    assert b_items[0].model_dump() == {
-        "prompt_id": "only_b_0",
-        "side": "b",
-        "prompt": "prompt B 0",
-        "answer": "answer B 0",
-    }
-
-    # CLI --json summary keeps counts but excludes the unmatched list
-    store = RunStore(home=tmp_path / "store")
-    store.save_run(bundle)
-    cli_json = format_run_summary_json(bundle, store)
-    assert cli_json["coverage"]["unmatched_a"] == extra_a
-    assert cli_json["coverage"]["unmatched_b"] == extra_b
-    assert "unmatched" not in cli_json["coverage"]
-
-    # Positional matching (no IDs) also records unmatched trailing rows
-    pos_a = tmp_path / "pos_a.jsonl"
-    pos_b = tmp_path / "pos_b.jsonl"
-    pos_a.write_text(
-        json.dumps({"prompt": "q1", "output": "a1"}) + "\n",
-        encoding="utf-8",
-    )
-    pos_b.write_text(
-        json.dumps({"prompt": "q1", "output": "b1"}) + "\n" + json.dumps({"prompt": "q2", "output": "b2"}) + "\n",
-        encoding="utf-8",
-    )
-    pos_bundle = run_results_diff(pos_a, pos_b)
-    assert pos_bundle.coverage.unmatched_a == 0
-    assert pos_bundle.coverage.unmatched_b == 1
-    assert [u.model_dump() for u in pos_bundle.coverage.unmatched] == [
-        {"prompt_id": "p2", "side": "b", "prompt": "q2", "answer": "b2"}
-    ]
+def test_relative_base_model_becomes_absolute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-3: a stored run must mean the same models from any working directory."""
+    base = _make_hf_safetensors_ckpt(tmp_path / "runs" / "base")
+    lora = _make_lora_ckpt(tmp_path / "runs" / "lora", base_model="org/original-base")
+    monkeypatch.chdir(tmp_path)
+    ref = parse_model_ref("runs/lora", base_model="runs/base")
+    assert (ref.path, ref.base_model) == (str(lora.resolve()), str(base.resolve()))
+    assert parse_model_ref("h100:runs/lora", base_model="runs/base").base_model == "runs/base"
+    with patch("difflens.preflight.detect_local_gpus", return_value=[]):
+        report = run_preflight("runs/base", ref, base_model="runs/base")
+    assert report.model_b.fingerprint == fingerprint_model_ref(ref)
