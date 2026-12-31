@@ -48,6 +48,8 @@ FL.RunView = class RunView {
     document.addEventListener("keydown", (ev) => this.handleKey(ev), { signal });
     // The hover card does not move with the text under it.
     detail.addEventListener("scroll", FL.hideTip, { signal, passive: true });
+    // Scores that an agent saves from outside show when the user comes back to the window.
+    window.addEventListener("focus", () => FL.measures.refresh(this), { signal });
     // A tiling window manager can resize the window at any time, and the headline must keep its room.
     this.storySize = new ResizeObserver(() => this.fitStory());
     this.storySize.observe(story);
@@ -98,6 +100,9 @@ FL.RunView = class RunView {
       this.detailKey = null;
       this.progressShare = 0;
       this.isRowFollowed = true;
+      this.measureDraft = null;
+      this.isMeasureFormOpen = false;
+      this.removingMeasure = null;
     }
     // A run that ended with no results has nothing to list or show: the story and its panel take the page.
     this.root.classList.toggle("has-no-results", !this.isRunning && !run.prompts.length);
@@ -155,6 +160,10 @@ FL.RunView = class RunView {
   /** What A and B are: two models, or two eval files. */
   get sideWord() { return this.run?.mode === "results_diff" ? "File" : "Model"; }
 
+  /** The name of the measure whose moved prompts the list shows, or null. */
+  get measureFilter() { return this.state.filter.startsWith("measure:") ? this.state.filter.slice(8) : null; }
+  measureOf(name) { return FL.measures.list(this.run).find((m) => FL.measures.sameName(m.name, name)) || null; }
+
   get isRunning() { return this.run?.status === "running" || this.run?.status === "queued"; }
   get isLiveHost() { return this.host.mode !== "report" && Boolean(this.host.api); }
   /** Layers and re-branch need a server and two checkpoints. */
@@ -199,10 +208,14 @@ FL.RunView = class RunView {
     const tab = (key, text, isMarked = false) => h("button", { type: "button", class: "story-tab", "data-panel": key, "aria-expanded": String(panel === key), onclick: () => this.setPanel(panel === key ? null : key, key) },
       text, isMarked && h("span", { class: "tab-mark", role: "img", "aria-label": "A note can change answers", title: "A note can change answers" }), icon("chevron", "caret"));
     const broke = run.prompts.filter((p) => p.check_delta === "pass->fail").length;
+    // A run that someone can score has the tab from the start. A report shows it only when the run has measures.
+    const measures = FL.measures.list(run);
+    const hasMeasureTab = run.status === "completed" && run.prompts.length > 0 && (measures.length > 0 || this.isLiveHost);
     const canRerun = this.isLiveHost && run.mode === "gpu_diff" && !this.isRunning && broke > 0 && this.host.onRerunRegressions;
     // A live run draws the strip again for each prompt, so give the focus back to the same control.
     const focused = this.els.story.contains(document.activeElement) && document.activeElement;
-    const focusKey = focused && (focused.dataset.panel ? `[data-panel="${focused.dataset.panel}"]` : focused.dataset.filter ? `[data-filter="${focused.dataset.filter}"]` : null);
+    const focusKey = focused && (focused.dataset.panel ? `[data-panel="${focused.dataset.panel}"]` : focused.dataset.filter ? `[data-filter="${focused.dataset.filter}"]`
+      : focused.dataset.measure ? `[data-measure="${CSS.escape(focused.dataset.measure)}"]` : null);
 
     FL.fill(this.els.story,
       h("div", { class: "story-strip" },
@@ -212,8 +225,10 @@ FL.RunView = class RunView {
         h("div", { class: "story-tabs" },
           run.status === "queued" && this.isLiveHost && h("button", { type: "button", class: "btn", onclick: (ev) => { ev.currentTarget.disabled = true; this.cancelRun(); } }, "Cancel run"),
           canRerun && h("button", { type: "button", class: "story-tab", title: `Run ${plural(broke, "prompt")} again with the same settings`, onclick: () => this.host.onRerunRegressions(run.run_id) }, "Re-run regressions"),
-          hasNotes && tab("setup", "Setup", matters), tab("summary", hasSummary ? "Summary" : "Run details"))),
+          hasNotes && tab("setup", "Setup", matters), hasMeasureTab && tab("measures", measures.length ? "Measures" : "Add measure"), tab("summary", hasSummary ? "Summary" : "Run details"))),
+      run.prompts.length > 0 && FL.measures.chips(this),
       panel === "setup" && h("div", { class: `story-panel ${this.isPanelEntering ? "is-entering" : ""}` }, this.setupNotes()),
+      panel === "measures" && h("div", { class: `story-panel measures-panel ${this.isPanelEntering ? "is-entering" : ""}` }, FL.measures.panel(this)),
       panel === "summary" && h("div", { class: `story-panel ${this.isPanelEntering ? "is-entering" : ""}` },
         story.takeaways.length > 0 && h("ul", { class: "takeaways" }, story.takeaways.map((item) => h("li", null, point(item)))),
         remedies,
@@ -239,13 +254,17 @@ FL.RunView = class RunView {
   /** Open one part under the story strip, or none. A part that closes plays its way out first. `from` is the key of the tab that was used. */
   setPanel(panel, from = null) {
     this.state.panel = panel;
+    this.removingMeasure = null;
     // It opens at its full size at once, and only its content fades in. It closes at once.
     this.isPanelEntering = Boolean(panel);
     if (panel) this.lastOpened = "panel";
     this.renderStory();
     this.isPanelEntering = false;
-    // A click in Safari does not focus a button, so name the tab and do not count on the focus being there.
-    if (from) this.els.story.querySelector(`[data-panel="${from}"]`)?.focus({ preventScroll: true });
+    // A click in Safari does not focus a button, so name the tab and do not count on the focus being there. The panel
+    // of a run without measures is only the form, so the focus goes into it.
+    const name = panel === "measures" && !FL.measures.list(this.run).length && this.els.story.querySelector('.measure-form [name="name"]');
+    if (name) name.focus({ preventScroll: true });
+    else if (from) this.els.story.querySelector(`[data-panel="${from}"]`)?.focus({ preventScroll: true });
   }
 
   /**
@@ -301,7 +320,7 @@ FL.RunView = class RunView {
       this.run.status === "failed" && stat(null, `${prompts.length} of ${planned} done`, "Prompts that finished before the run failed", "is-zero"),
       // A headline that says "No regressions" already has this count.
       checked.length ? !broke && /^No regressions/.test(story.headline) ? null : stat(broke, "regressed", "Passed in A, failed in B", broke ? "is-bad" : "is-zero", "broke")
-        : stat(null, "No checks", "No prompt has a check to pass or fail", "is-zero"),
+        : !FL.measures.list(this.run).length && stat(null, "No checks", "No prompt has a check to pass or fail", "is-zero"),
       counts.fixed > 0 && stat(counts.fixed, "fixed", "Failed in A, passed in B", "is-good", "fixed"),
       counts.both_failed > 0 && stat(counts.both_failed, "both failed", "Failed in A and in B", "", "both_failed"),
       counts.changed > 0 && stat(counts.changed, "changed", "The answers differ", "", "changed"),
@@ -404,7 +423,11 @@ FL.RunView = class RunView {
 
   // ---------------------------------------------------------------- prompts
 
-  matches(p) { return this.state.filter === "all" || FL.explain.promptStatus(p).key === this.state.filter || (this.state.filter === "broke" && p.check_delta === "pass->fail"); }
+  matches(p) {
+    const { filter } = this.state;
+    if (this.measureFilter !== null) return FL.measures.hasMoved(this.measureOf(this.measureFilter) || {}, p.prompt_id);
+    return filter === "all" || FL.explain.promptStatus(p).key === filter || (filter === "broke" && p.check_delta === "pass->fail");
+  }
 
   visiblePrompts() {
     const byId = (a, b) => RunView.ID_ORDER.compare(a.prompt_id, b.prompt_id);
@@ -414,7 +437,14 @@ FL.RunView = class RunView {
       difference: (a, b) => kl(b) - kl(a),
       id: byId,
     }[this.state.sort];
-    return (this.run?.prompts || []).filter((p) => this.matches(p)).sort((a, b) => order(a, b) || byId(a, b));
+    // The prompts that moved on a measure: the worse ones first, then the larger change, unless the user sorts by ID.
+    const m = this.measureFilter !== null && this.state.sort !== "id" && this.measureOf(this.measureFilter);
+    const moved = (a, b) => {
+      if (!m) return 0;
+      const [x, y] = [FL.measures.moveOrder(m, a.prompt_id), FL.measures.moveOrder(m, b.prompt_id)];
+      return x[0] - y[0] || x[1] - y[1];
+    };
+    return (this.run?.prompts || []).filter((p) => this.matches(p)).sort((a, b) => moved(a, b) || order(a, b) || byId(a, b));
   }
 
   /**
@@ -426,6 +456,7 @@ FL.RunView = class RunView {
     this.renderPrompts();
     if ("skipThink" in patch) this.renderDetail();
     for (const el of this.els.story.querySelectorAll("[data-filter]")) el.setAttribute("aria-pressed", String(el.dataset.filter === this.state.filter));
+    for (const el of this.els.story.querySelectorAll("button[data-measure][aria-pressed]")) el.setAttribute("aria-pressed", String(`measure:${el.dataset.measure}` === this.state.filter));
     if (!("filter" in patch)) return;
     if (this.onlySide) {
       const [first] = this.onlyRows(this.onlySide);
@@ -518,7 +549,9 @@ FL.RunView = class RunView {
     }
     const filters = [["all", "All prompts", prompts.length], ...[["broke", "Regressed"], ["changed", "Changed"], ["both_failed", "Both failed"], ["fixed", "Fixed"], ["same", "Same"], ["unreliable", "Invalid numbers"]]
       .map(([key, text]) => [key, text, counts[key] || 0]).filter(([key, , n]) => n > 0 || key === filter),
-      ...["a", "b"].filter((key) => this.onlyRows(key).length).map((key) => [`only_${key}`, `Only in ${key.toUpperCase()}`, this.run.coverage[`unmatched_${key}`]])];
+      ...["a", "b"].filter((key) => this.onlyRows(key).length).map((key) => [`only_${key}`, `Only in ${key.toUpperCase()}`, this.run.coverage[`unmatched_${key}`]]),
+      ...FL.measures.list(this.run).map((m) => [`measure:${m.name}`, `${m.name} moved`, prompts.filter((p) => FL.measures.hasMoved(m, p.prompt_id)).length])
+        .filter(([key, , n]) => n > 0 || key === filter)];
     if (!this.listEls) {
       const els = this.listEls = {
         filter: controls.select({ label: "Show", cls: "is-quiet", options: filters, value: filter, onChange: (value) => this.setView({ filter: value }) }),
@@ -578,14 +611,16 @@ FL.RunView = class RunView {
     const { h, explain } = FL;
     const level = explain.promptLevel(p, this.run, this.state);
     const status = explain.promptStatus(p);
-    const key = [status.key, level.key, level.klText, p.lockstep_source].join("|");
+    const m = this.measureFilter !== null && this.measureOf(this.measureFilter);
+    const mark = m && FL.measures.rowMark(m, p);
+    const key = [status.key, level.key, level.klText, p.lockstep_source, mark?.textContent, mark?.className].join("|");
     let row = this.rows.get(p.prompt_id);
     if (row?.key !== key) {
       row = {
         key, el: h("button", {
           type: "button", class: "prompt-row", "data-id": p.prompt_id, title: `${p.prompt_id}: ${explain.promptTitle(p, 400)}`, onclick: () => this.selectPrompt(p.prompt_id),
         }, h("span", { class: "prompt-title" }, explain.promptTitle(p, 90)),
-          h("span", { class: "prompt-facts" }, this.statusBadge(p), p.lockstep_source !== "none" && FL.charts.klMeter(level))),
+          h("span", { class: "prompt-facts" }, this.statusBadge(p), mark, p.lockstep_source !== "none" && FL.charts.klMeter(level))),
       };
       this.rows.set(p.prompt_id, row);
     }
@@ -680,6 +715,7 @@ FL.RunView = class RunView {
       summary.note && h("p", { class: "notice" }, icon("alert"), summary.note),
       this.promptBlock(p, format),
       this.checks(p),
+      FL.measures.block(this, p),
       this.answers(p),
       this.tokens.length ? this.tokenSection(p) : h("p", { class: "hint tokens-block" }, this.run.mode === "results_diff" ? "Eval files have no token scores. Compare the models to get them." : "No token scores."));
   }
@@ -855,7 +891,8 @@ FL.RunView = class RunView {
   checks(p) {
     const { h, icon, explain, charts } = FL;
     const rows = explain.checkRows(p);
-    if (!rows.length) return h("p", { class: "hint checks-block" }, `No checks on this prompt.${this.isLiveHost ? " Pin it to add one." : ""}`);
+    // With measures, their block takes this place, and the badge in the list says that there is no check.
+    if (!rows.length) return !FL.measures.list(this.run).length && h("p", { class: "hint checks-block" }, `No checks on this prompt.${this.isLiveHost ? " Pin it to add one." : ""}`);
     const cell = (passed) => h("td", null, passed === null ? h("span", { class: "muted" }, "not run")
       : h("span", { class: `check ${passed ? "is-good" : "is-bad"}` }, icon(passed ? "check" : "close"), passed ? "Pass" : "Fail"));
     const head = (key) => h("th", null, h("span", { class: "check" }, charts.side(key), h("span", { class: "sr" }, `${this.sideWord} ${key.toUpperCase()}`)));

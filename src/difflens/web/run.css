@@ -82,6 +82,43 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .is-stacked .story-tabs { grid-column: 3; grid-row: 1; }
 .is-stacked .stats { grid-column: 2 / -1; grid-row: 2; }
 @container story (max-width: 480px) { .story-strip .story-tabs { grid-column: 2 / -1; grid-row: 3; margin-left: calc(-1 * var(--s2)); } }
+/*
+ * Measures: one row under the strip, at the left edge of the headline. A long name is cut, and the row wraps between
+ * measures, never inside one.
+ */
+.measure-row { display: flex; flex-wrap: wrap; gap: var(--s1); margin-top: -2px; padding: 0 var(--s5) var(--s2) 54px; }
+.measure-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; height: 24px; padding: 0 var(--s2); font-size: var(--fs-small); color: var(--ink-2); white-space: nowrap; border: 1px solid var(--line); border-radius: var(--r-inner); }
+button.measure-chip:hover { background: var(--bg-hover); }
+.measure-chip[aria-pressed="true"] { background: var(--bg-active); border-color: var(--line-strong); }
+.measure-name { max-width: 18ch; }
+.measure-values { font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
+.measure-move { color: var(--ink-3); font-size: var(--fs-small); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.measure-move.is-bad { color: var(--bad); }
+.measure-move.is-good { color: var(--good); }
+.measure-wait { color: var(--ink-3); }
+.measure-wait::before { content: "·"; margin-right: 6px; }
+/* A narrow window keeps the measures on one line that scrolls sideways, so they do not push the prompts down. */
+@container story (max-width: 720px) {
+  .measure-row { flex-wrap: nowrap; padding-left: var(--s4); overflow-x: auto; scrollbar-width: none; mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
+  .measure-row::-webkit-scrollbar { display: none; }
+  .measure-row li { flex: none; }
+}
+.measure-list { display: grid; gap: var(--s2); }
+.measure-item { display: flex; align-items: flex-start; gap: var(--s3); max-width: 1120px; }
+.measure-item-text { flex: 1; min-width: 0; }
+.measure-item-text p:first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--s2); }
+.measure-item-text .hint { overflow-wrap: anywhere; }
+.measure-item .btn-icon { width: 24px; height: 24px; }
+.measure-item .btn-icon .icon { width: 14px; height: 14px; }
+.measure-confirm { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--s2); }
+.measure-wait-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.measure-wait-row p { margin-right: var(--s2); }
+.measure-add { justify-self: start; margin-left: calc(-1 * var(--s2)); }
+.measure-form { max-width: 760px; }
+.measure-form .field:first-child { flex: 0 1 180px; }
+.scale-row { display: flex; align-items: center; gap: var(--s2); }
+.scale-row .input { width: 64px; }
+.measure-remember { flex-basis: 100%; }
 .note-group { display: grid; gap: var(--s2); }
 .note-group h3 { font-size: var(--fs-small); color: var(--ink-3); }
 .findings { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: var(--s3) var(--s5); }
@@ -137,7 +174,7 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
  * agreement), so the groups can be seen.
  */
 .detail { container: detail / inline-size; position: relative; display: flex; flex-direction: column; gap: var(--s3); padding: var(--s4) var(--s5) 32px; overflow: auto; background: var(--bg-window); }
-.detail > :is(.checks-block, .answers-block, .tokens-block) { margin-top: var(--s3); }
+.detail > :is(.checks-block, .measures-block, .answers-block, .tokens-block) { margin-top: var(--s3); }
 .detail > * { flex: none; }
 .detail > .empty { flex: 1; }
 /* Sticks to the top of the scrolling prompt, over the pane's 16px top padding. It spans the pane. */
@@ -210,6 +247,44 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .checks td:first-child { overflow-wrap: anywhere; }
 .check { display: inline-flex; align-items: center; gap: var(--s1); min-height: 20px; }
 .check .icon { width: 14px; height: 14px; }
+
+/*
+ * Measures of one prompt: values, not pass or fail, so no marks. A reason has a width of its own, so a long one
+ * neither widens its column nor wraps after each word. A value that a person can set is a control in its
+ * cell. In a pane narrower than four columns need, each measure takes two rows: its name, then A and B side by side.
+ */
+.measure-table { display: grid; grid-template-columns: minmax(96px, max-content) max-content max-content minmax(max-content, 1fr); justify-self: start; max-width: 100%; font-variant-numeric: tabular-nums; }
+.measure-tr { display: contents; }
+.measure-tr > * { min-width: 0; padding: var(--s1) var(--s5) var(--s1) 0; border-bottom: 1px solid var(--line); }
+.measure-tr > :last-child { padding-right: 0; }
+.measure-th { display: flex; align-items: center; min-height: 28px; font-weight: 600; color: var(--ink); }
+.measure-label { padding-top: 7px; overflow-wrap: anywhere; }
+.measure-label .tag { margin-left: 6px; }
+.measure-cell { display: grid; align-content: start; gap: 2px; min-height: 28px; }
+.measure-cell > :not(.measure-side) { justify-self: start; }
+.measure-side { display: none; }
+.measure-value, .measure-cell > .muted { line-height: 20px; padding-top: 3px; }
+.measure-why { width: 220px; max-width: 100%; font-size: var(--fs-small); line-height: 16px; color: var(--ink-3); display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.measure-change { padding-top: 6px; }
+.measure-change-inline { display: none; }
+.score-buttons { flex-wrap: wrap; max-width: 100%; }
+.score-buttons button { height: 22px; min-width: 26px; padding: 0 var(--s2); font-size: var(--fs-small); }
+.score-buttons button[aria-pressed="true"] { background: light-dark(var(--bg-raised), var(--bg-active)); color: var(--ink); box-shadow: var(--shadow-control); }
+.score-input { width: 88px; height: 26px; }
+.score-select .select-button { height: 26px; min-width: 120px; }
+@container detail (max-width: 679px) {
+  .measure-table { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); justify-self: stretch; }
+  .measure-tr > * { padding-right: var(--s3); }
+  .measure-thead > :not(:first-child) { display: none; }
+  .measure-thead > :first-child { grid-column: 1 / -1; }
+  .measure-label { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); padding-bottom: 0; border-bottom: 0; font-weight: 500; }
+  .measure-label .tag { margin: 0; }
+  .measure-change { display: none; }
+  .measure-change-inline { display: inline-block; }
+  .measure-cell { grid-template-columns: auto minmax(0, 1fr); column-gap: var(--s2); }
+  .measure-side { display: block; padding-top: 4px; }
+  .measure-cell > :not(.measure-side) { grid-column: 2; }
+}
 
 /* Fields line up at the top, so a taller field does not lift its label. The buttons have a row of their own. */
 .inline-form { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--s3); padding: var(--s3); background: var(--bg-panel); border: 1px solid var(--line); border-radius: var(--r-panel); }

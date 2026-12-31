@@ -18,6 +18,7 @@ _REPORT_SCRIPTS = (
     "insights.js",
     "controls.js",
     "charts.js",
+    "measures.js",
     "internals.js",
     "run_view.js",
     "report.js",
