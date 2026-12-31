@@ -83,6 +83,40 @@ difflens diff MODEL_A MODEL_B --suite prompts.jsonl
 that fails an answer that repeats itself or hits the token limit. To keep a prompt from a run for later, use
 `difflens pin RUN_ID g6 --suite prompts.jsonl`.
 
+## Judge what matters to you
+
+A check is only pass or fail. A **measure** gives each answer a number, a yes or no, or a label, and shows how the two models compare
+on it. You choose what it looks for, and which direction is better, if any. Press **Add measure** in a run, or use the terminal.
+The models do not run again.
+
+Some measures follow a rule, and get their values at once:
+
+```bash
+difflens measure add RUN_ID length --rule words
+difflens measure add RUN_ID apologies --rule "count:sorry|apolog" --better lower
+```
+
+Others are a question, for things that no rule can see:
+
+```bash
+difflens measure add RUN_ID polite --ask "How polite is it? 1 is rude, 5 is very polite." --scale 1-5 --better higher
+difflens measure add RUN_ID tone --ask "What tone does it have?" --choices formal,casual
+```
+
+You can answer it yourself in the app, or let a coding agent do it. DiffLens does not call a judge model, and needs no API key: the
+agent gets the answers with `difflens measure next RUN_ID --json`, without the name of the model that wrote them, and saves its scores with
+`difflens measure score RUN_ID scores.jsonl`. Your own script can save scores in the same way.
+
+To use the same measures in each run, put them in a `difflens.yaml` file and pass it as `--suite`. `suite` is optional: without it, the
+built-in prompts run.
+
+```yaml
+suite: prompts.jsonl
+measures:
+  length: words
+  polite: {ask: "How polite is it? 1 is rude, 5 is very polite.", scale: [1, 5], better: higher}
+```
+
 ## LoRA adapters
 
 Give the base as Model A and the adapter folder as Model B:
@@ -140,6 +174,7 @@ The second one saves it as `SKILL.md`. Most commands take `--json`, and their ou
 ## What the numbers mean
 
 - **Regressed**: Model A passed all checks of a prompt, and Model B failed at least one.
+- **Worse, better, or different**: how Model B compares with Model A on a measure. If no direction is better, it is only different.
 - **Disagreement**: both models read the same tokens, which are normally the answer of Model B, and put a different token first as
   the next one. The table in the terminal counts fewer of them, as "Flips": only where Model A had a clear favorite.
 - **KL**: how far apart the odds of the two models are for the next token. 0 is the same. A value under the noise floor of the run
@@ -155,6 +190,7 @@ The second one saves it as `SKILL.md`. Most commands take `--json`, and their ou
 - By default each model answers once and always takes its most likely token. Use `--k 5` to sample several answers per prompt and
   compare how often each model passes. The token and layer views still show only the first answer.
 - A check is a simple rule. An answer can pass and still be wrong, so read the answers.
+- The scores of a judged measure are as good as the judge. A measure looks only at the first answer of each model.
 - The layer views show where two models differ. They do not prove what caused it. Early layers are a rough guide.
 - If the models have a different number of layers, their layers do not line up, and DiffLens names no split layer.
 - For a run on another machine, only the tokens saved during the run have layer data. Set how many, for the whole
@@ -187,6 +223,7 @@ step.
 | `preflight/` | Checks of the model files before weights load |
 | `engine/` | Runs the models and reads their layers |
 | `checks.py`, `results_diff.py` | Checks, the order of prompts, and saved outputs |
+| `measures.py` | Values for each answer, by rule or by judgment |
 | `prompts.py`, `specs.py`, `schemas.py` | How suites, models, and runs are written and read |
 | `model_catalog.py`, `input_files.py` | The models, suites, and eval files on this machine, for the pickers |
 | `remote/`, `jobs.py`, `storage.py` | SSH, background runs, and saved runs |

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field
 from difflens.api.common import find_prompt, load_run_or_404, printable, run_lookup, verify_token
 from difflens.api.live_engine import unload_engine_locked
 from difflens.export_html import export_run_html
+from difflens.measures import parse_measure
 from difflens.prompts import (
     check_from_shorthand,
     load_suite_checked,
@@ -23,6 +25,7 @@ from difflens.schemas import (
     Annotation,
     DiffLensConfig,
     PromptItem,
+    RunBundle,
     SamplingConfig,
     ThresholdConfig,
 )
@@ -47,6 +50,7 @@ class DiffJobRequest(BaseModel):
     fp_b: str | None = None
     sampling: SamplingConfig | None = None
     thresholds: ThresholdConfig | None = None
+    measures: list[dict[str, Any]] | None = None
 
 
 class ResultsDiffRequest(BaseModel):
@@ -54,6 +58,7 @@ class ResultsDiffRequest(BaseModel):
     results_b_path: str = Field(min_length=1)
     suite_path: str | None = None
     thresholds: ThresholdConfig | None = None
+    measures: list[dict[str, Any]] | None = None
     run_id: str | None = Field(default=None, max_length=128)
 
 
@@ -75,6 +80,10 @@ class PinRequest(BaseModel):
     suite_path: str = "difflens.yaml"
     tag: Literal["target", "guard", "neutral"] | None = None
     check: str | None = None
+
+
+class ScoresRequest(BaseModel):
+    scores: list[dict[str, Any]]
 
 
 def _load_suite_or_400(path: str) -> tuple[list[PromptItem], DiffLensConfig | None, str]:
@@ -154,6 +163,7 @@ def api_results_diff(request: Request, req: ResultsDiffRequest) -> dict[str, Any
             suite_path=req.suite_path or None,
             thresholds=thresholds,
             run_id=req.run_id,
+            measures=req.measures,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=printable(exc)) from exc
@@ -161,7 +171,10 @@ def api_results_diff(request: Request, req: ResultsDiffRequest) -> dict[str, Any
         raise HTTPException(status_code=400, detail=printable(exc)) from exc
 
     try:
+        # The same two files give the same run ID, and that run can have measures already.
+        wanted = bundle.measures
         request.app.state.store.save_run(bundle)
+        bundle, _ = request.app.state.store.attach_measures_on_reuse(bundle.run_id, wanted)
     except UnicodeError as exc:
         raise HTTPException(
             status_code=400,
@@ -322,6 +335,39 @@ def api_delete_annotation(request: Request, run_id: str, annotation_id: str) -> 
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Annotation '{annotation_id}' not found")
     return {"deleted": True, "id": annotation_id}
+
+
+@router.post("/api/runs/{run_id}/measures")
+def api_add_measure(request: Request, run_id: str, spec: dict[str, Any]) -> dict[str, Any]:
+    load_run_or_404(request.app.state.store, run_id)
+    replace = spec.pop("replace", False) is True
+    return _measures_after(lambda: request.app.state.store.add_measures(run_id, [parse_measure(spec)], replace=replace))
+
+
+@router.post("/api/runs/{run_id}/scores")
+def api_score_measures(request: Request, run_id: str, req: ScoresRequest) -> dict[str, Any]:
+    load_run_or_404(request.app.state.store, run_id)
+    return _measures_after(lambda: request.app.state.store.score_measures(run_id, req.scores))
+
+
+# A name can hold a slash, such as "tone/formal".
+@router.delete("/api/runs/{run_id}/measures/{name:path}")
+def api_remove_measure(request: Request, run_id: str, name: str) -> dict[str, Any]:
+    store = request.app.state.store
+    with run_lookup(run_id):
+        removed = store.remove_measure(run_id, name)
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"Measure '{printable(name)}' not found")
+    return _measures_after(lambda: store.load_run(run_id))
+
+
+def _measures_after(change: Callable[[], RunBundle]) -> dict[str, Any]:
+    """Make a change to the measures of a run, and answer with all of them."""
+    try:
+        bundle = change()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=printable(exc)) from exc
+    return {"measures": [m.model_dump() for m in bundle.measures]}
 
 
 @router.post("/api/runs/{run_id}/pin")

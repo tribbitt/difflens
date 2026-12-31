@@ -27,6 +27,7 @@ from difflens.cli.output import (
     format_run_summary_json,
     lockstep_side,
     print_run_summary,
+    prompt_measures,
     top_token_ref,
     truncate_words,
     wrap_bundle,
@@ -388,6 +389,7 @@ def cmd_show(
             "passed_b": p.passed_b,
             "checks_a": [c.model_dump() for c in p.checks_a],
             "checks_b": [c.model_dump() for c in p.checks_b],
+            "measures": prompt_measures(bundle, p.prompt_id),
             "stop_reason_a": p.stop_reason_a,
             "stop_reason_b": p.stop_reason_b,
             "confident_flips": p.confident_flips,
@@ -414,6 +416,8 @@ def cmd_show(
             console.print(
                 f"[bold]Prompt {rich_escape(p.prompt_id)}[/bold] ({rich_escape(p.tag)}) | check_delta={rich_escape(p.check_delta)}"
             )
+            for name, v in prompt_measures(bundle, p.prompt_id).items():
+                console.print(f"  {name}: A {v['a']}, B {v['b']} ({v['change'] or 'not compared'})", markup=False, soft_wrap=True)
             text_a_disp = p.text_a if full else p.text_a[:200]
             text_b_disp = p.text_b if full else p.text_b[:200]
             console.print(f"  Model A ({p.stop_reason_a}): {text_a_disp}", markup=False)

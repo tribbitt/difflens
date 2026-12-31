@@ -35,7 +35,10 @@ def api_get_prefs(request: Request) -> dict[str, Any]:
 
 @router.put("/api/prefs")
 def api_put_prefs(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
-    return save_prefs(payload, request.app.state.store.home)
+    try:
+        return save_prefs(payload, request.app.state.store.home)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=printable(exc)) from exc
 
 
 @router.get("/api/models/recent")

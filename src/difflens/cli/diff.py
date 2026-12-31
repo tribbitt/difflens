@@ -35,6 +35,7 @@ from difflens.cli.output import (
     run_next_actions,
 )
 from difflens.errors import classify_exception
+from difflens.measures import apply_measures_to_bundle, measure_to_spec_dict, resolve_run_measures
 from difflens.prompts import (
     load_suite_checked,
     prompt_item_from_result,
@@ -276,10 +277,26 @@ def _show_plan(
     emit_json(payload)
 
 
+def _kept_measures(names: list[str]) -> dict[str, list[str]]:
+    """Name the measures that a reused run has with other settings. The run keeps its own, because they can have scores."""
+    return {"measures_kept_from_reused_run": names} if names else {}
+
+
+def _print_kept_measures(run_id: str, names: list[str]) -> None:
+    for name in names:
+        console.print(
+            f"Run {run_id} already has a measure '{name}' with other settings, and keeps it. "
+            "To change it, use `difflens measure add` with --replace.",
+            markup=False,
+            soft_wrap=True,
+        )
+
+
 def _start_in_background(store: RunStore, params: dict[str, Any], problem: StructuredError | None, *, json_output: bool) -> None:
     from difflens.jobs import start_async_diff_job
 
     bundle = start_async_diff_job(params, store=store)
+    conflicts = bundle.metadata.get("measure_conflicts") or []
     if json_output:
         emit_json(
             {
@@ -289,10 +306,12 @@ def _start_in_background(store: RunStore, params: dict[str, Any], problem: Struc
                 "eta_sec": bundle.progress.eta_sec,
                 "reused_cache": bundle.status == "completed",
                 "warnings": [problem.message] if problem is not None else [],
+                **_kept_measures(conflicts),
                 "next_actions": run_next_actions(bundle.run_id, bundle.status),
             }
         )
         return
+    _print_kept_measures(bundle.run_id, conflicts)
     run_id = rich_escape(bundle.run_id)
     console.print(f"Started async run [cyan]{run_id}[/cyan] (status={rich_escape(bundle.status)})")
     console.print(f"  Check: difflens status {run_id} | Wait: difflens wait {run_id}")
@@ -428,10 +447,14 @@ def cmd_diff(
 
         if results is not None:
             bundle = _diff_saved_outputs(results, suite, json_output=json_output)
+            # The same two files give the same run ID, and that run can have measures already.
+            wanted = bundle.measures
             store.save_run(bundle)
+            bundle, conflicts = store.attach_measures_on_reuse(bundle.run_id, wanted)
             if json_output:
-                emit_json({"ok": True, **format_run_summary_json(bundle, store)})
+                emit_json({"ok": True, **format_run_summary_json(bundle, store), **_kept_measures(conflicts)})
             else:
+                _print_kept_measures(bundle.run_id, conflicts)
                 print_run_summary(bundle, store)
             if fail_on_regression and is_regression_breach(bundle):
                 raise typer.Exit(EXIT_REGRESSION_BREACH)
@@ -497,6 +520,7 @@ def cmd_diff(
         else:
             prompts, cfg, suite_source = load_suite_checked(suite)
             thresholds = cfg.thresholds.model_copy(deep=True) if cfg is not None else ThresholdConfig()
+        measures = resolve_run_measures(suite_cfg=cfg, prev_bundle=prev_bundle)
         sampling = _resolve_sampling_with_cfg(ctx, cfg, k=k, temp=temp, seed=seed, max_tokens=max_tokens)
 
         from difflens.preflight import run_preflight
@@ -529,6 +553,7 @@ def cmd_diff(
             "trust_remote_code": trust_remote_code,
             "sampling": sampling.model_dump(),
             "thresholds": thresholds.model_dump(),
+            "measures": [measure_to_spec_dict(m) for m in measures],
         }
         if report.model_a.fingerprint:
             params["fp_a"] = report.model_a.fingerprint
@@ -566,8 +591,9 @@ def cmd_diff(
             _start_in_background(store, params, problem, json_output=json_output)
             return
 
+        conflicts: list[str] = []
         if cached_run is not None:
-            bundle = cached_run
+            bundle, conflicts = store.attach_measures_on_reuse(cached_run.run_id, measures)
         else:
             run_id = store.generate_run_id()
             if exec_host is not None:
@@ -576,13 +602,22 @@ def cmd_diff(
             else:
                 bundle = _run_here(store, run_id, params, prompts, sampling, thresholds, report)
             bundle.fingerprint = fingerprint
+            apply_measures_to_bundle(bundle, measures)
             store.save_run(bundle)
 
         if json_output:
-            emit_json({"ok": True, "reused_cache": cached_run is not None, **format_run_summary_json(bundle, store)})
+            emit_json(
+                {
+                    "ok": True,
+                    "reused_cache": cached_run is not None,
+                    **format_run_summary_json(bundle, store),
+                    **_kept_measures(conflicts),
+                }
+            )
         else:
             if cached_run is not None:
                 console.print(f"Reused run {bundle.run_id}: same models and settings. Use --force to run again.", markup=False)
+                _print_kept_measures(bundle.run_id, conflicts)
             print_run_summary(bundle, store)
 
         if fail_on_regression and is_regression_breach(bundle):

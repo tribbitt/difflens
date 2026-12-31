@@ -772,7 +772,7 @@ def test_skill_commands_exist_in_the_cli() -> None:
     from difflens.skill import read_skill_text
 
     text = read_skill_text()
-    assert len(text.splitlines()) < 100
+    assert len(text.splitlines()) < 130
     root = get_command(cli_app)
     lines = [ln for block in re.findall(r"```bash\n(.*?)```", text, re.DOTALL) for ln in block.splitlines() if ln.strip()]
     lines += re.findall(r"`(difflens [^`]+)`", text)
@@ -780,7 +780,10 @@ def test_skill_commands_exist_in_the_cli() -> None:
     for line in lines:
         program, command, *words = shlex.split(line)
         assert program == "difflens"
-        flags = {opt for param in root.commands[command].params for opt in param.opts}  # type: ignore[attr-defined]
+        known = root.commands[command]  # type: ignore[attr-defined]
+        if words and words[0] in getattr(known, "commands", {}):
+            known = known.commands[words.pop(0)]
+        flags = {opt for param in known.params for opt in param.opts}
         assert {w for w in words if w.startswith("--")} <= flags, line
 
 

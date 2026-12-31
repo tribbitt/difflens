@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import typer
 
-from difflens.cli import diff, launch, runs, setup, show
+from difflens.cli import diff, launch, measure, runs, setup, show
 from difflens.cli.errors import JsonErrorGroup
 
 app = typer.Typer(
@@ -29,6 +29,15 @@ app.command("annotate")(runs.cmd_annotate)
 app.command("pin")(runs.cmd_pin)
 app.command("export")(runs.cmd_export)
 app.command("doctor")(setup.cmd_doctor)
+
+measure_app = typer.Typer(
+    help="Measure what matters to you in the answers of a run, by rule or by judgment.", no_args_is_help=True
+)
+measure_app.command("add")(measure.cmd_add)
+measure_app.command("next")(measure.cmd_next)
+measure_app.command("score")(measure.cmd_score)
+measure_app.command("remove")(measure.cmd_remove)
+app.add_typer(measure_app, name="measure")
 
 skill_app = typer.Typer(help="Print or install the bundled DiffLens agent SKILL.md.")
 skill_app.callback(invoke_without_command=True)(setup.cmd_skill)

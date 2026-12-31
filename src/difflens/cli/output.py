@@ -14,6 +14,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from difflens.schemas import (
+    Measure,
     PromptDiffResult,
     RunBundle,
     wrap_untrusted,
@@ -65,17 +66,56 @@ def top_token_ref(p: PromptDiffResult) -> str | None:
     return None
 
 
-def run_next_actions(run_id: str, status: str, prompts: list[PromptDiffResult] | None = None) -> list[str]:
+def run_next_actions(
+    run_id: str, status: str, prompts: list[PromptDiffResult] | None = None, *, needs_scores: bool = False
+) -> list[str]:
     """Commands that make sense after a look at this run. `prompts` is in triage order."""
     if status in {"queued", "running"}:
         return [command_line("wait", run_id, "--timeout", 100, "--json"), command_line("status", run_id, "--json")]
     if not prompts:
         return [command_line("show", run_id, "--json")]
-    actions = [command_line("show", run_id, prompts[0].prompt_id, "--json")]
+    actions = [command_line("measure", "next", run_id, "--json")] if needs_scores else []
+    actions.append(command_line("show", run_id, prompts[0].prompt_id, "--json"))
     top_with_internals = next((p for p in prompts if p.internals), None)
     if top_with_internals is not None:
         actions.append(command_line("show", run_id, top_token_ref(top_with_internals), "--lens", "--json"))
     return actions
+
+
+def _measured(measure: Measure, value: Any) -> str:
+    """The value of one side, for a person: a mean, a share of yes, or the count of each label."""
+    if value is None:
+        return "-"
+    if isinstance(value, dict):
+        return ", ".join(f"{label} {count}" for label, count in value.items() if count) or "-"
+    return f"{value:.0%} yes" if measure.kind == "yes_no" else f"{value:.4g}"
+
+
+def measure_line(measure: Measure) -> str:
+    """One measure in a line, such as `polite: 4.2 -> 3.1, worse on 9 of 15, better on 2`."""
+    s = measure.summary
+    parts = []
+    if s.compared:
+        moved = [f"{word} on {n}" for word, n in (("worse", s.worse), ("better", s.improved), ("different", s.changed)) if n]
+        moved[:1] = [f"{moved[0]} of {s.compared}"] if moved else [f"the same on all {s.compared}"]
+        parts = [f"{_measured(measure, s.a)} -> {_measured(measure, s.b)}", *moved]
+    if s.missing:
+        parts.append(f"{s.missing} without a {'score' if measure.rule is None else 'value'}")
+    return f"{measure.name}: {', '.join(parts) or 'nothing to compare'}"
+
+
+def measure_summaries(bundle: RunBundle, top_n: int = 5) -> list[dict[str, Any]]:
+    """Each measure with its totals, and the prompts to look at first."""
+    out = []
+    for m in bundle.measures:
+        spec = m.model_dump(exclude={"values", "summary"}, exclude_none=True)
+        moved = [pid for change in ("worse", "changed") for pid, v in m.values.items() if v.change == change]
+        out.append({**spec, "summary": m.summary.model_dump(), "moved_prompt_ids": moved[:top_n]})
+    return out
+
+
+def prompt_measures(bundle: RunBundle, prompt_id: str) -> dict[str, Any]:
+    return {m.name: m.values[prompt_id].model_dump() for m in bundle.measures if prompt_id in m.values}
 
 
 def _build_divergence_window(p: PromptDiffResult, max_tokens: int = 40) -> dict[str, Any]:
@@ -157,6 +197,7 @@ def format_run_summary_json(
         "model_a": bundle.model_a.raw,
         "model_b": bundle.model_b.raw,
         "verdict": bundle.verdict,
+        "measures": measure_summaries(bundle),
         "coverage": bundle.coverage.model_dump(exclude={"unmatched"}),
         "untested_note": bundle.coverage.untested_note,
         "noise_floor_kl": round(bundle.noise_floor_kl, 5),
@@ -169,7 +210,12 @@ def format_run_summary_json(
             bundle.html_report_path if bundle.html_report_path and Path(bundle.html_report_path).is_file() else None
         ),
         "annotations_count": len(bundle.annotations),
-        "next_actions": run_next_actions(bundle.run_id, bundle.status, sorted_prompts),
+        "next_actions": run_next_actions(
+            bundle.run_id,
+            bundle.status,
+            sorted_prompts,
+            needs_scores=any(m.rule is None and m.summary.missing for m in bundle.measures),
+        ),
     }
     if include_annotations:
         out["annotations"] = [a.model_dump() for a in bundle.annotations]
@@ -191,6 +237,8 @@ def print_run_summary(bundle: RunBundle, store: RunStore) -> None:
             border_style=border,
         )
     )
+    for m in bundle.measures:
+        console.print(measure_line(m), markup=False, soft_wrap=True)
 
     table = Table(title="Top Triaged Prompts")
     table.add_column("ID", style="cyan")
