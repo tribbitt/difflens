@@ -179,13 +179,14 @@ difflens
 The tests make their own tiny models and need no GPU. The web page in `src/difflens/web` is plain JavaScript and CSS, with no build
 step.
 
-| Path | What it does |
+| Path in `src/difflens` | What it does |
 | --- | --- |
-| `cli.py`, `api.py`, `desktop.py` | The command line, the local server, and the window |
-| `app_install.py`, `../../install.sh` | What makes it an app of the system |
+| `cli/`, `api/`, `desktop.py` | The command line, the local server, and the window |
+| `app_install.py`, and `install.sh` at the top | What makes it an app of the system |
 | `web/` | The page, and the parts that the HTML report shares with it |
-| `preflight.py` | Checks of the model files before weights load |
-| `model_catalog.py`, `input_files.py` | The models, suites, and eval files on this machine, for the pickers |
+| `preflight/` | Checks of the model files before weights load |
 | `engine/` | Runs the models and reads their layers |
 | `checks.py`, `results_diff.py` | Checks, the order of prompts, and saved outputs |
+| `prompts.py`, `specs.py`, `schemas.py` | How suites, models, and runs are written and read |
+| `model_catalog.py`, `input_files.py` | The models, suites, and eval files on this machine, for the pickers |
 | `remote/`, `jobs.py`, `storage.py` | SSH, background runs, and saved runs |
