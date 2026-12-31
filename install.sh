@@ -54,7 +54,7 @@ main() {
   package="difflens[$extras] @ $ARCHIVE"
   if [ -f "$here/install.sh" ] && [ -f "$here/src/difflens/__init__.py" ]; then package="$here[$extras]"; fi
 
-  say "Installing DiffLens. PyTorch is large, so the first time takes a few minutes..."
+  say "Installing DiffLens. PyTorch is large, so the first time can take a few minutes..."
   "$UV" tool install --quiet --force --managed-python --python 3.12 --refresh-package difflens --reinstall-package difflens \
     "$@" "$package" || fail "the packages could not be installed. The lines above say why."
 
