@@ -15,9 +15,8 @@ On a Mac with Apple silicon and macOS 14 or later, or on Linux, paste this in a 
 curl -LsSf https://raw.githubusercontent.com/tribbitt/difflens/main/install.sh | sh
 ```
 
-It gets everything DiffLens needs: [uv](https://docs.astral.sh/uv/) if you do not have it, and a Python and PyTorch that only DiffLens
-uses. You need about 2 GB of disk space, and
-no admin password. Run the same line again to update.
+It gets everything DiffLens needs: [uv](https://docs.astral.sh/uv/) if you do not have it, and a Python and PyTorch that only
+DiffLens uses. You need about 2 GB of disk space, and no admin password. Run the same line again to update.
 
 Then open **DiffLens** from Spotlight, or from the application menu on Linux.
 
@@ -104,9 +103,9 @@ difflens doctor gpu-box
 difflens diff gpu-box:runs/base gpu-box:runs/new
 ```
 
-The run happens on that machine, and the results come back to yours. Install DiffLens there too, with the same line as above, in
-`~/.venv`, in `~/venv`, or for the `python3` on its PATH. `doctor` shows which Python it found. Both models must be on the same machine: DiffLens does not copy
-weights.
+The run happens on that machine, and the results come back to yours. Install DiffLens there too, with the same line as above. A
+copy in `~/.venv`, in `~/venv`, or for the `python3` on its PATH works, too. `doctor` shows which Python it found. Both models must
+be on the same machine: DiffLens does not copy weights.
 
 ## Outputs you already have
 
@@ -171,6 +170,7 @@ uv venv --python 3.12
 source .venv/bin/activate
 uv pip install -e ".[ml,dev]"
 python -m pytest
+ruff check . && ruff format .
 difflens
 ```
 

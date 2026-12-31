@@ -21,6 +21,7 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - run: uv venv --python 3.12
       - run: uv pip install --torch-backend cpu -e ".[ml,dev]"
+      - run: .venv/bin/ruff check . && .venv/bin/ruff format --check .
       - run: .venv/bin/python -m pytest -q
 
   # The way a new user does it: a machine without DiffLens, the installer, and a first comparison.

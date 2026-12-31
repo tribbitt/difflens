@@ -33,7 +33,7 @@ window = ["pywebview[pyside6]>=6.2,<7; sys_platform == 'linux'"]
 dev = [
     "pytest>=8.0",
     "httpx>=0.27",
-    "ruff>=0.14,<1",
+    "ruff>=0.17,<0.18",
 ]
 
 [project.scripts]

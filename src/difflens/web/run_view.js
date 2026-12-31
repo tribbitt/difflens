@@ -1142,7 +1142,7 @@ FL.RunView = class RunView {
   }
 
   /**
-   * The check the pin form saves, as the text that api.py reads, or an error for the value field. A check that
+   * The check the pin form saves, as the text that prompts.py reads, or an error for the value field. A check that
    * needs a value needs one that is not empty. The check runs in Python, so the server says if a pattern works.
    */
   static readCheck(kind, value) {
@@ -1549,7 +1549,7 @@ FL.RunView = class RunView {
     return `Pinned ${promptId} to ${file}${file !== suiteName ? `, the prompt file of ${suiteName}` : ""}`;
   }
 
-  /** The checks that the pin form offers, with the key that api.py reads. */
+  /** The checks that the pin form offers, with the key that prompts.py reads. */
   static CHECKS = {
     "": { label: "No check" },
     json: { label: "Writes valid JSON" },

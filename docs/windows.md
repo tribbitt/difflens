@@ -1,7 +1,6 @@
 # Windows
 
-DiffLens does not run on Windows yet. This list comes from reading the code at `9acf932`. Nothing was tested on Windows. The line of
-each problem moves, so search for the name.
+DiffLens does not run on Windows yet. This list comes from reading the code. Nothing was tested on Windows.
 
 Until then, the installer for Linux may work in WSL. That was not tested either.
 
@@ -22,7 +21,7 @@ The rule for the page: every local path that the server sends has forward slashe
 | Where | Problem | Planned fix |
 | --- | --- | --- |
 | `model_catalog.py`, `input_files.py`, `specs.py`, `results_diff.py`, `remote/ssh.py` | `str(path)` gives backslashes. | `Path.as_posix()`. |
-| `api.py`, `model_catalog.py`, browse | `/` means the current drive, not all drives. | List the drives for `/`. The parent of `C:/` is that list. |
+| `api/machine.py`, `model_catalog.py`, browse | `/` means the current drive, not all drives. | List the drives for `/`. The parent of `C:/` is that list. |
 | `web/core.js`, `web/model_picker.js`, `web/file_picker.js`, `web/launcher.js`, `web/run_view.js` | They split on `/` only, and read a drive as an unknown path. "Copy as path" adds double quotes. | One `slashes(text)` helper, one check for a top folder, and remove the quotes. |
 | `web/explainer.js`, `failedSide`, `preflight.py`, the base of a LoRA | They compare paths as text. | Compare with all slashes the same. |
 | `model_catalog.py` | Hidden folders have an attribute and not a dot, and upper and lower case are the same. | Read the attribute, and use `os.path.normcase`. |
@@ -33,7 +32,7 @@ The rule for the page: every local path that the server sends has forward slashe
 | --- | --- | --- |
 | `jobs.py`, start | `start_new_session` does nothing, and a console window would show. | `CREATE_NEW_PROCESS_GROUP` and `CREATE_NO_WINDOW`. |
 | Each `ssh` and `nvidia-smi` | A console window shows for a moment, and the text is read as cp1252. | `CREATE_NO_WINDOW` and `encoding="utf-8"`. |
-| `cli.py` | Text such as "→" stops the command when the output goes to a file. | Set stdout and stderr to UTF-8 at the start. |
+| `cli/output.py` | Text such as "→" stops the command when the output goes to a file. | Set stdout and stderr to UTF-8 at the start. |
 | `preflight.py`, `engine/loader.py` | `nvidia-smi.exe` can be outside of PATH, and CUDA without a driver can raise an error. | Look in the NVIDIA folder, and use the CPU after an error. |
 
 ## Window and installer

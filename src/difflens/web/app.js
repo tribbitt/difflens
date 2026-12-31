@@ -956,7 +956,7 @@
     if (document.querySelector("dialog[open]")) return;
     if (isCommand && ev.key === "\\") { ev.preventDefault(); toggleSidebar(); return; }
     if (isCommand && ev.key.toLowerCase() === "n" && FL.desktop.available) { ev.preventDefault(); location.hash = "#new"; return; }
-    if (ev.key === "?" && !FL.isTyping(ev.target)) { openShortcuts(); return; }
+    if (ev.key === "?" && !FL.isTyping(ev.target)) openShortcuts();
   });
   window.addEventListener("hashchange", route);
   FL.desktop.onReady(() => FL.desktop.setTitle(document.title).catch(() => {})); // the first title came before the native calls worked

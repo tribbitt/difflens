@@ -401,8 +401,7 @@ def test_residual_r1_to_r7_regressions(tmp_path: Path, monkeypatch: pytest.Monke
     assert torch.allclose(actual, expected, atol=1e-6)
 
 
-def test_final_review_p0_and_p1_regressions(tmp_path: Path) -> None:
-    """Problems that were found in real use and must not come back."""
+def test_problems_that_must_not_come_back(tmp_path: Path) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     from difflens.engine.hooks import _apply_final_norm_fp32
