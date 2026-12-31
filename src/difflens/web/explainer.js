@@ -699,7 +699,9 @@ FL.explain = (() => {
 
   /**
    * Level, tone, one-line headline, and two to four takeaways for a run. A takeaway with a `promptId` opens
-   * that prompt. The first rule that fits sets the level. "good" is only for a check that was fixed.
+   * that prompt. The first rule that fits sets the level. "good" is only for a check that was fixed, or for measures
+   * that only got better. Only checks regress or fail: a measure is worse or better, and a run with no regression but
+   * a worse measure says so in its headline.
    * `takeaways` reads the whole text of every answer, so it is made when it is first read, and `hasTakeaways`
    * says without it whether there are any.
    */
@@ -732,6 +734,8 @@ FL.explain = (() => {
 
     // A headline about changed answers first says if any check got worse, because that is what people look for.
     const passed = (text) => (checked.length ? `No regressions · ${text.charAt(0).toLowerCase()}${text.slice(1)}` : text);
+    const moved = FL.measures.verdict(run);
+    const worse = moved.worse.length ? FL.measures.phrase(moved.worse, "worse") : "";
     let level;
     let tone;
     let headline;
@@ -742,7 +746,16 @@ FL.explain = (() => {
     } else if (checked.length && counts.both_failed === checked.length) {
       [level, tone, headline] = ["all_failing", "warn", `Both models failed ${checked.length === total ? every(total) : checked.length === 1 ? "the only checked prompt" : `all ${checked.length} checked prompts`}`];
     } else if (counts.fixed) {
-      [level, tone, headline] = ["behavior_changed", "good", `${n.b} fixed ${plural(counts.fixed, "prompt")}, with no regressions`];
+      [level, tone, headline] = worse ? ["measure_worse", "warn", `${n.b} fixed ${plural(counts.fixed, "prompt")}, but is ${worse}`]
+        : ["behavior_changed", "good", `${n.b} fixed ${plural(counts.fixed, "prompt")}, with no regressions`];
+    } else if (checked.length && worse) {
+      [level, tone, headline] = ["measure_worse", "warn", `No regressions, but ${worse}`];
+    } else if (!checked.length && (moved.worse.length || moved.better.length)) {
+      // No check says which model is better, so the measures that do lead.
+      const parts = moved.worse.length && moved.better.length
+        ? [`worse on ${moved.worse.map((m) => m.name).join(" and ")}`, `better on ${moved.better.map((m) => m.name).join(" and ")}`]
+        : [worse || FL.measures.phrase(moved.better, "better")];
+      [level, tone, headline] = [moved.worse.length ? "measure_worse" : "measure_better", moved.worse.length ? "warn" : "good", `${n.b} is ${parts.join(", ")}`];
     } else if (different.some((p) => overlap(p) < SMALL_EDIT)) {
       [level, tone, headline] = ["behavior_changed", "change", passed(answersDiffer(different.length, total))];
     } else if (different.length) {
@@ -761,8 +774,15 @@ FL.explain = (() => {
       } else {
         for (const p of broke.slice(0, 2)) list.push(takeaway("broke", `"${promptTitle(p, 44)}": ${summarizePrompt(p, run).text}`, p));
       }
+      for (const m of [...moved.worse, ...moved.better].slice(0, 2)) {
+        const { values, move } = FL.measures.line(m);
+        const first = prompts.filter((p) => FL.measures.cellOf(m, p.prompt_id)?.change === FL.measures.direction(m))
+          .sort((x, y) => FL.measures.moveOrder(m, x.prompt_id)[1] - FL.measures.moveOrder(m, y.prompt_id)[1])[0];
+        list.push(takeaway("measure", `${m.name}: ${values}, ${move} prompts.`, first));
+      }
+      const hasMeasures = FL.measures.list(run).some((m) => m.summary?.compared > 0);
       if (!checked.length) {
-        list.push(takeaway("checks", "No checks ran, so this run cannot show which model is better."));
+        if (!hasMeasures) list.push(takeaway("checks", "No checks ran, so this run cannot show which model is better."));
       } else if (!broke.length) {
         const failing = by.both_failed[0];
         const reason = failing && checkRows(failing).find((r) => r.a === false && r.b === false);
