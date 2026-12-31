@@ -893,10 +893,25 @@ def load_model_pair(
     trust_remote_code: bool = False,
     eager: bool = True,
     on_load_side: Callable[[Literal["a", "b"]], None] | None = None,
+    on_download_progress: Callable[[Literal["a", "b"], int, int | None], None] | None = None,
 ) -> ModelHandle:
     """Create a `ModelHandle` selecting `lora_hot_swap`, `dual`, or `sequential`."""
     resolved_device = resolve_device(device=device, gpu_index=gpu_index)
     resolved_dtype = resolve_dtype(dtype=dtype, device=resolved_device)
+
+    if on_download_progress is not None:
+        from difflens.engine.hub_download import ensure_side_downloaded
+
+        for side_key, ref in (("a", ref_a), ("b", ref_b)):
+            side_lit: Literal["a", "b"] = "a" if side_key == "a" else "b"
+            with _tag_load_side(side_lit):
+                did_download = ensure_side_downloaded(
+                    ref,
+                    on_progress=lambda dl, tot, s=side_lit: on_download_progress(s, dl, tot),
+                    trust_remote_code=trust_remote_code,
+                )
+            if did_download and on_load_side is not None:
+                on_load_side(side_lit)
 
     lora_mode, shared_base, shared_base_rev = _detect_lora_hot_swap(ref_a, ref_b)
     if sequential:

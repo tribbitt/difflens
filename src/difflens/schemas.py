@@ -456,6 +456,8 @@ class RunProgress(BaseModel):
     pass_index: int | None = None
     pass_count: int | None = None
     pass_completed: int | None = None
+    downloaded_bytes: int | None = None
+    download_bytes: int | None = None
 
 
 class UnmatchedPrompt(BaseModel):

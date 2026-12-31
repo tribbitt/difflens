@@ -2524,6 +2524,7 @@ def test_model_load_failure_records_side_in_error_details(
             raise OSError("404 Client Error: Repository Not Found for url: org/model-b")
         return object()
 
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setattr(loader_mod, "load_tokenizer", _tok_fail_b)
     with pytest.raises(OSError) as exc_info:
         load_model_pair(ref_a, ref_b, device="cpu", dtype="fp32", eager=False)
@@ -2609,6 +2610,7 @@ def test_model_load_failure_records_side_in_error_details(
         ),
         encoding="utf-8",
     )
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setattr(loader_mod, "load_tokenizer", _tok_fail_b)
     monkeypatch.setattr("difflens.jobs.acquire_lease", lambda **kwargs: None)
     monkeypatch.setattr("difflens.jobs.release_lease", lambda lease: None)

@@ -396,7 +396,15 @@ def main() -> int:
         return 2
 
     # Ensure SIGTERM triggers SystemExit so `finally: release_lease(lease)` executes cleanly
+    # and any active hf_xet download aborts immediately.
     def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        xet_mod = sys.modules.get("huggingface_hub.utils._xet")
+        abort_fn = getattr(xet_mod, "abort_xet_session", None) if xet_mod is not None else None
+        if callable(abort_fn):
+            try:
+                abort_fn()
+            except Exception:
+                pass
         raise SystemExit(143)
 
     signal.signal(signal.SIGTERM, _handle_sigterm)

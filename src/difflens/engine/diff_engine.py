@@ -1623,6 +1623,7 @@ class DiffEngine:
         self.trust_remote_code = trust_remote_code
         self._handle: ModelHandle | None = None
         self._on_load_side: Callable[[Literal["a", "b"]], None] | None = None
+        self._on_download_progress: Callable[[Literal["a", "b"], int, int | None], None] | None = None
         # Fingerprints of the local checkpoints that the current handle loaded
         self._loaded_fingerprints: dict[str, str | None] = {"a": None, "b": None}
 
@@ -1641,6 +1642,7 @@ class DiffEngine:
                 trust_remote_code=self.trust_remote_code,
                 eager=True,
                 on_load_side=self._on_load_side,
+                on_download_progress=self._on_download_progress,
             )
         return self._handle
 
@@ -2498,6 +2500,25 @@ class DiffEngine:
                 ),
             )
 
+        def _notify_download_progress(
+            side: Literal["a", "b"], downloaded_bytes: int, download_bytes: int | None
+        ) -> None:
+            if on_progress is None:
+                return
+            label = "Model A" if side == "a" else "Model B"
+            self._emit_progress(
+                on_progress,
+                RunProgress(
+                    stage="loading",
+                    message=f"Downloading {label}...",
+                    completed_prompts=len(prompt_results),
+                    total_prompts=total,
+                    side=side,
+                    downloaded_bytes=downloaded_bytes,
+                    download_bytes=download_bytes,
+                ),
+            )
+
         self._emit_progress(
             on_progress,
             RunProgress(
@@ -2508,7 +2529,9 @@ class DiffEngine:
             ),
         )
         prev_on_load_side = self._on_load_side
+        prev_on_download_progress = self._on_download_progress
         self._on_load_side = _notify_loading_side
+        self._on_download_progress = _notify_download_progress if on_progress is not None else None
         if self._handle is not None:
             self._handle.set_on_load_side(_notify_loading_side)
         try:
@@ -2644,6 +2667,7 @@ class DiffEngine:
                             pr.internals_errors[ref_key] = f"Internals capture failed: {_describe_error(exc)}"
         finally:
             self._on_load_side = prev_on_load_side
+            self._on_download_progress = prev_on_download_progress
             if self._handle is not None:
                 self._handle.set_on_load_side(prev_on_load_side)
 
