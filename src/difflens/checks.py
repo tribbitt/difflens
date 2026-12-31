@@ -721,15 +721,20 @@ def pin_prompt_to_suite(
             cfg = load_config(suite_path)
             if not cfg.suite:
                 cfg.suite = "difflens_suite.jsonl"
+                dumped = cfg.model_dump(exclude_none=True)
+                if not dumped.get("measures"):
+                    dumped.pop("measures", None)
                 suite_path.write_text(
-                    yaml.safe_dump(cfg.model_dump(exclude_none=True), sort_keys=False),
+                    yaml.safe_dump(dumped, sort_keys=False),
                     encoding="utf-8",
                 )
             target_jsonl = (suite_path.parent / cfg.suite).resolve()
         else:
             target_jsonl = (suite_path.parent / "difflens_suite.jsonl").resolve()
             cfg = DiffLensConfig(suite=target_jsonl.name)
-            suite_path.write_text(yaml.safe_dump(cfg.model_dump(exclude_none=True), sort_keys=False), encoding="utf-8")
+            dumped = cfg.model_dump(exclude_none=True)
+            dumped.pop("measures", None)
+            suite_path.write_text(yaml.safe_dump(dumped, sort_keys=False), encoding="utf-8")
 
     target_jsonl.parent.mkdir(parents=True, exist_ok=True)
     record: dict[str, Any] = {

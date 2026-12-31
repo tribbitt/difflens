@@ -6,7 +6,16 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    field_validator,
+)
 
 
 def utcnow_iso() -> str:
@@ -207,11 +216,69 @@ class ThresholdConfig(BaseModel):
     confident_flip_min_prob_delta: float = 0.10
 
 
+class MeasureValue(BaseModel):
+    a: StrictBool | StrictInt | StrictFloat | StrictStr | None = None
+    b: StrictBool | StrictInt | StrictFloat | StrictStr | None = None
+    why_a: str = ""
+    why_b: str = ""
+    change: Literal["worse", "better", "same", "changed"] | None = None
+
+
+class MeasureSummary(BaseModel):
+    a: float | dict[str, int] | None = None
+    b: float | dict[str, int] | None = None
+    compared: int = 0
+    worse: int = 0
+    improved: int = 0
+    same: int = 0
+    changed: int = 0
+    missing: int = 0
+
+
+class Measure(BaseModel):
+    name: str
+    rule: str | None = None
+    ask: str | None = None
+    kind: Literal["number", "yes_no", "choice"] = "number"
+    scale: list[StrictInt | StrictFloat] | None = None
+    choices: list[str] | None = None
+    better: str | None = None
+    margin: StrictInt | StrictFloat = 0
+    values: dict[str, MeasureValue] = Field(default_factory=dict)
+    summary: MeasureSummary = Field(default_factory=MeasureSummary)
+
+
 class DiffLensConfig(BaseModel):
     suite: str | None = None
     checks: dict[str, CheckSpec] = Field(default_factory=dict)
+    measures: dict[str, str | dict[str, Any]] = Field(default_factory=dict)
     sampling: SamplingConfig = Field(default_factory=SamplingConfig)
     thresholds: ThresholdConfig = Field(default_factory=ThresholdConfig)
+
+    @field_validator("measures")
+    @classmethod
+    def _validate_measures(cls, raw: dict[str, str | dict[str, Any]]) -> dict[str, str | dict[str, Any]]:
+        if not raw:
+            return raw
+        from difflens.measures import parse_measure
+
+        seen: set[str] = set()
+        for key, spec in raw.items():
+            if not isinstance(key, str):
+                raise ValueError("Measure names in difflens.yaml must be strings.")
+            norm = key.strip().lower()
+            if norm in seen:
+                raise ValueError(f"Duplicate measure name '{key}' (names are unique without regard to case).")
+            seen.add(norm)
+            if isinstance(spec, str):
+                parse_measure({"name": key, "rule": spec})
+            elif isinstance(spec, dict):
+                if "name" in spec and spec["name"] is not None and str(spec["name"]).strip() != key.strip():
+                    raise ValueError(f"Measure '{key}' cannot specify a different name '{spec['name']}'.")
+                parse_measure({**spec, "name": key})
+            else:
+                raise ValueError(f"Measure '{key}' must be a rule string or a mapping of fields.")
+        return raw
 
 
 # ---------------------------------------------------------------------------
@@ -512,6 +579,7 @@ class RunBundle(BaseModel):
     coverage: CoverageSummary = Field(default_factory=CoverageSummary)
     noise_floor_kl: float = 0.0
     prompts: list[PromptDiffResult] = Field(default_factory=list)
+    measures: list[Measure] = Field(default_factory=list)
     annotations: list[Annotation] = Field(default_factory=list)
     error: StructuredError | None = None
     html_report_path: str | None = None
