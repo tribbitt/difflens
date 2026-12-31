@@ -459,6 +459,7 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
     app = FastAPI(title="DiffLens API", version=__version__)
     app.state.store = store
     app.state.auth_token = token
+    app.state.is_closing = False
     app.state.active_engine = None
     app.state.active_engine_key = None
     app.state.active_engine_lease = None
@@ -898,7 +899,7 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
         async def event_stream():
             seen_prompts: set[str] = set()
             last_progress_json = ""
-            while True:
+            while not app.state.is_closing:
                 if await request.is_disconnected():
                     break
                 try:

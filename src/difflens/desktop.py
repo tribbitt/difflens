@@ -418,6 +418,7 @@ class DesktopServer:
 
     def stop(self, timeout_sec: float = 5.0) -> bool:
         """Stop the server. Returns False if its thread is still alive after the timeout."""
+        self.app.state.is_closing = True  # ends the open event streams, which uvicorn would wait for
         if self._thread.is_alive():
             self._server.should_exit = True
             self._thread.join(timeout_sec)
@@ -766,9 +767,11 @@ def _guard_closing(window: Any, save_bounds: Callable[[], None]) -> Callable[[],
     def ask() -> None:
         with asking:
             count = len(_running_jobs())
-            runs = "1 diff is" if count == 1 else f"{count} diffs are"
+            runs = "A comparison is" if count == 1 else f"{count} comparisons are"
+            stop = "it" if count == 1 else "them"
+            # macOS shows only the message, so it must say everything.
             if count == 0 or window.create_confirmation_dialog(
-                "Quit DiffLens?", f"{runs} still running. Quit DiffLens and cancel?"
+                "Quit DiffLens?", f"{runs} still running. Quit DiffLens and stop {stop}?"
             ):
                 confirmed.set()
                 window.destroy()
@@ -826,6 +829,8 @@ def run_desktop(run_id: str | None = None, *, port: int = 0, store: Any | None =
             resizable=True,
             background_color=theme_background(saved_theme, home=store_home),
             text_select=True,
+            # Only the question before quitting has these buttons. "Cancel" could also mean the comparison.
+            localization={"global.ok": "Quit", "global.cancel": "Keep Running"},
         )
         bridge._attach(window)
 

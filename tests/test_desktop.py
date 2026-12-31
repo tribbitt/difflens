@@ -53,6 +53,7 @@ class FakeWindow:
         self.dialogs: list[tuple[Any, dict[str, Any]]] = []
         self.titles: list[str] = []
         self.confirm = True
+        self.questions: list[str] = []
         self.destroyed = threading.Event()
 
     def create_file_dialog(self, dialog_type: Any, **options: Any) -> Any:
@@ -63,6 +64,7 @@ class FakeWindow:
         self.titles.append(title)
 
     def create_confirmation_dialog(self, title: str, message: str) -> bool:
+        self.questions.append(message)
         return self.confirm
 
     def destroy(self) -> None:
@@ -467,8 +469,10 @@ def test_shutdown_stops_server_with_open_event_stream(store: RunStore, sleeping_
         stream.sendall(b"GET /api/runs/run_job/events?token=t HTTP/1.1\r\nHost: x\r\n\r\n")
         assert b"200 OK" in stream.recv(4096)
         started = time.monotonic()
+        assert server.stop() is True
+        # The stream ends by itself. Without that, uvicorn waits 2 s and logs the request as an error.
+        assert time.monotonic() - started < 1.5
         assert desktop._Shutdown(server)() is True
-    assert time.monotonic() - started < 5
     assert not server.is_running
 
 
@@ -545,6 +549,7 @@ def test_closing_asks_before_it_cancels_a_job(store: RunStore, sleeping_job: sub
     on_closing = desktop._guard_closing(window, lambda: saves.append(1))
     assert on_closing() is False
     assert not window.destroyed.wait(0.2)
+    assert window.questions == ["A comparison is still running. Quit DiffLens and stop it?"]
 
     window.confirm = True
     assert on_closing() is False
