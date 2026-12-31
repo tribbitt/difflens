@@ -788,9 +788,7 @@ def _launch_ui(
             except desktop.DesktopUnavailableError as exc:
                 reason = str(exc)
             except Exception as exc:
-                err, code = _classify_exception(exc)
-                _emit_error(err, json_output=False)
-                raise typer.Exit(code)
+                _fail(*_classify_exception(exc), json_output=False)
             else:
                 desktop.finish_process(clean=clean)
                 return
@@ -894,8 +892,7 @@ def cmd_install_app(
     try:
         result = install_app(dest)
     except Exception as exc:
-        _emit_error(StructuredError(error_code="APP_INSTALL_FAILED", message=str(exc)), json_output=json_output)
-        raise typer.Exit(EXIT_RUNTIME_ERROR)
+        _fail(StructuredError(error_code="APP_INSTALL_FAILED", message=str(exc)), EXIT_RUNTIME_ERROR, json_output=json_output)
     if json_output:
         _emit_json({"ok": True, **result})
         return
@@ -1085,9 +1082,7 @@ def cmd_check(
     except typer.Exit:
         raise
     except Exception as exc:
-        err, code = _classify_exception(exc)
-        _emit_error(err, json_output=json_output)
-        raise typer.Exit(code)
+        _fail(*_classify_exception(exc), json_output=json_output)
 
 
 # ---------------------------------------------------------------------------
@@ -1146,17 +1141,17 @@ def cmd_diff(
             try:
                 bundle = run_results_diff(res_a, res_b, suite_path=suite, thresholds=thresholds)
             except FileNotFoundError as exc:
-                _emit_error(
+                _fail(
                     StructuredError(error_code="RESULTS_FILE_NOT_FOUND", message=str(exc)),
+                    EXIT_RUNTIME_ERROR,
                     json_output=json_output,
                 )
-                raise typer.Exit(EXIT_RUNTIME_ERROR)
             except Exception as exc:
-                _emit_error(
+                _fail(
                     StructuredError(error_code="RESULTS_DIFF_ERROR", message=str(exc)),
+                    EXIT_RUNTIME_ERROR,
                     json_output=json_output,
                 )
-                raise typer.Exit(EXIT_RUNTIME_ERROR)
 
             store.save_run(bundle)
             if json_output:
@@ -1523,9 +1518,7 @@ def cmd_status(
     except typer.Exit:
         raise
     except Exception as exc:
-        err, code = _classify_exception(exc)
-        _emit_error(err, json_output=json_output)
-        raise typer.Exit(code)
+        _fail(*_classify_exception(exc), json_output=json_output)
 
 
 @app.command("wait")
@@ -1578,9 +1571,7 @@ def cmd_wait(
     except typer.Exit:
         raise
     except Exception as exc:
-        err, code = _classify_exception(exc)
-        _emit_error(err, json_output=json_output)
-        raise typer.Exit(code)
+        _fail(*_classify_exception(exc), json_output=json_output)
 
 
 # ---------------------------------------------------------------------------
@@ -1969,9 +1960,7 @@ def cmd_show(
     except typer.Exit:
         raise
     except Exception as exc:
-        err, code = _classify_exception(exc)
-        _emit_error(err, json_output=json_output)
-        raise typer.Exit(code)
+        _fail(*_classify_exception(exc), json_output=json_output)
 
 
 # ---------------------------------------------------------------------------
@@ -2008,9 +1997,7 @@ def cmd_annotate(
     except typer.Exit:
         raise
     except Exception as exc:
-        err, code = _classify_exception(exc)
-        _emit_error(err, json_output=json_output)
-        raise typer.Exit(code)
+        _fail(*_classify_exception(exc), json_output=json_output)
 
 
 @app.command("pin")
@@ -2041,9 +2028,7 @@ def cmd_pin(
     except typer.Exit:
         raise
     except Exception as exc:
-        err, code = _classify_exception(exc)
-        _emit_error(err, json_output=json_output)
-        raise typer.Exit(code)
+        _fail(*_classify_exception(exc), json_output=json_output)
 
 
 @app.command("export")
@@ -2081,9 +2066,7 @@ def cmd_export(
     except typer.Exit:
         raise
     except Exception as exc:
-        err, code = _classify_exception(exc)
-        _emit_error(err, json_output=json_output)
-        raise typer.Exit(code)
+        _fail(*_classify_exception(exc), json_output=json_output)
 
 
 @app.command("doctor")
@@ -2117,9 +2100,7 @@ def cmd_doctor(
     except typer.Exit:
         raise
     except Exception as exc:
-        err, code = _classify_exception(exc)
-        _emit_error(err, json_output=json_output)
-        raise typer.Exit(code)
+        _fail(*_classify_exception(exc), json_output=json_output)
 
 
 # ---------------------------------------------------------------------------

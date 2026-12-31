@@ -468,8 +468,8 @@ class RunStore:
         for _attempt in range(3):
             try:
                 st = rfile.stat()
-            except FileNotFoundError:
-                raise FileNotFoundError(f"Run '{run_id}' not found in {self.runs_dir}")
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(f"Run '{run_id}' not found in {self.runs_dir}") from exc
             version = [st.st_ino, st.st_mtime_ns]
 
             base_info: dict[str, Any] | None = None
@@ -520,8 +520,8 @@ class RunStore:
             # Verify `run.json` did not rotate while we read `live.json`
             try:
                 st2 = rfile.stat()
-            except FileNotFoundError:
-                raise FileNotFoundError(f"Run '{run_id}' not found in {self.runs_dir}")
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(f"Run '{run_id}' not found in {self.runs_dir}") from exc
             if [st2.st_ino, st2.st_mtime_ns] == version:
                 return {
                     "run_id": str(base_info.get("run_id") or run_id),
