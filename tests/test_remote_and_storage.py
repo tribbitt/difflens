@@ -2678,3 +2678,68 @@ def test_spawned_worker_processes_are_reaped_without_zombies(tmp_path: Path) -> 
     assert "run_reap_cancel" not in jobs_mod._SPAWNED_PROCS
     assert proc_cancel.returncode is not None
     assert not _is_zombie_or_alive(proc_cancel.pid)
+
+
+def test_remote_doctor_finds_uv_tool_python_with_precedence(tmp_path: Path) -> None:
+    """_REMOTE_DOCTOR_SCRIPT finds uv tool installs (UV_TOOL_DIR > XDG_DATA_HOME > ~/.local/share) after ~/.venv and ~/venv."""
+    from difflens.remote.ssh import _REMOTE_DOCTOR_SCRIPT
+
+    def _make_fake_python(path: Path, tag: str) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {
+                "python_path": tag,
+                "python_version": "3.12.0",
+                "packages": {"torch": "2.5.0", "transformers": "4.48.0", "peft": "0.14.0", "difflens": "0.1.0"},
+            }
+        )
+        path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{payload}'\n", encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def _run_doctor(fake_home: Path, extra_env: dict[str, str]) -> dict[str, Any]:
+        env = {
+            "HOME": str(fake_home),
+            "PATH": "/usr/bin:/bin",
+        }
+        env.update(extra_env)
+        proc = subprocess.run(
+            [sys.executable, "-c", _REMOTE_DOCTOR_SCRIPT],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    # 1) Default ~/.local/share/uv/tools/difflens/bin/python
+    home_default = tmp_path / "home_default"
+    _make_fake_python(
+        home_default / ".local" / "share" / "uv" / "tools" / "difflens" / "bin" / "python",
+        "uv_default",
+    )
+    assert _run_doctor(home_default, {})["python_path"] == "uv_default"
+
+    # 2) $XDG_DATA_HOME/uv/tools/difflens/bin/python takes precedence over ~/.local/share
+    xdg_dir = tmp_path / "xdg_data"
+    _make_fake_python(xdg_dir / "uv" / "tools" / "difflens" / "bin" / "python", "uv_xdg")
+    assert _run_doctor(home_default, {"XDG_DATA_HOME": str(xdg_dir)})["python_path"] == "uv_xdg"
+
+    # 3) $UV_TOOL_DIR/difflens/bin/python takes precedence over XDG_DATA_HOME and ~/.local/share
+    uv_dir = tmp_path / "custom_uv_tools"
+    _make_fake_python(uv_dir / "difflens" / "bin" / "python", "uv_tool_dir")
+    assert (
+        _run_doctor(home_default, {"UV_TOOL_DIR": str(uv_dir), "XDG_DATA_HOME": str(xdg_dir)})["python_path"]
+        == "uv_tool_dir"
+    )
+
+    # 4) ~/venv and ~/.venv take precedence over uv tool python
+    _make_fake_python(home_default / "venv" / "bin" / "python", "home_venv")
+    assert (
+        _run_doctor(home_default, {"UV_TOOL_DIR": str(uv_dir)})["python_path"] == "home_venv"
+    )
+    _make_fake_python(home_default / ".venv" / "bin" / "python", "home_dot_venv")
+    assert (
+        _run_doctor(home_default, {"UV_TOOL_DIR": str(uv_dir)})["python_path"] == "home_dot_venv"
+    )

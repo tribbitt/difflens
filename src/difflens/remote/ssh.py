@@ -1142,6 +1142,18 @@ def main():
     for rel in [
         ".venv/bin/python",
         "venv/bin/python",
+    ]:
+        candidates.append(str(home / rel))
+    uv_tool_dir = os.environ.get("UV_TOOL_DIR")
+    xdg_data_home = os.environ.get("XDG_DATA_HOME")
+    if uv_tool_dir:
+        uv_python = Path(os.path.expanduser(uv_tool_dir)) / "difflens" / "bin" / "python"
+    elif xdg_data_home:
+        uv_python = Path(os.path.expanduser(xdg_data_home)) / "uv" / "tools" / "difflens" / "bin" / "python"
+    else:
+        uv_python = home / ".local" / "share" / "uv" / "tools" / "difflens" / "bin" / "python"
+    candidates.append(str(uv_python))
+    for rel in [
         ".local/bin/python3",
         "miniconda3/bin/python",
         "anaconda3/bin/python",
