@@ -615,7 +615,7 @@ def _write_hf_cache_ref(cache: Path, repo_id: str, sha: str) -> Path:
 
 
 def test_lora_inherits_chat_template_file_of_its_base(tmp_path: Path) -> None:
-    """P1-11: transformers 5 saves the template in `chat_template.jinja`, not in tokenizer_config.json."""
+    """Transformers 5 saves the template in `chat_template.jinja`, not in tokenizer_config.json."""
     base = _make_hf_safetensors_ckpt(tmp_path / "base", chat_template=None)
     (base / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
     lora = _make_lora_ckpt(tmp_path / "lora", base_model=str(base))
@@ -1008,7 +1008,7 @@ def test_execution_plan_usable_and_requested_peak_vram_fields(tmp_path: Path, mo
 
 
 def test_relative_base_model_becomes_absolute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """P1-3: a stored run must mean the same models from any working directory."""
+    """A stored run must mean the same models from any working directory."""
     base = _make_hf_safetensors_ckpt(tmp_path / "runs" / "base")
     lora = _make_lora_ckpt(tmp_path / "runs" / "lora", base_model="org/original-base")
     monkeypatch.chdir(tmp_path)

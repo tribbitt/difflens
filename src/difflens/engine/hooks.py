@@ -577,7 +577,7 @@ def capture_position_trace(
         mlp_deltas_cpu,
     )
 
-    # Self-verify last-layer logit lens against true final_logits (P0-1 guard)
+    # Self-verify last-layer logit lens against true final_logits
     lens_available = True
     lens_unavailable_reason: str | None = None
     lens_last_err = 0.0

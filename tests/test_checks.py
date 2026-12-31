@@ -107,7 +107,7 @@ def _make_hf_safetensors_ckpt(
 
 
 def test_pin_to_suite_without_trailing_newline_keeps_suite_readable(tmp_path: Path) -> None:
-    """P0-5: the new record must start on its own line."""
+    """The new record must start on its own line."""
     suite = tmp_path / "suite.jsonl"
     suite.write_text('{"id":"a","prompt":"hi"}', encoding="utf-8")
 
@@ -139,7 +139,7 @@ def test_pin_keeps_blank_lines_and_permissions_and_creates_folders(tmp_path: Pat
 
 @pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\u0085"])
 def test_unicode_line_separators_do_not_split_jsonl_records(tmp_path: Path, sep: str) -> None:
-    """P1-8: only a newline ends a JSONL record."""
+    """Only a newline ends a JSONL record."""
     text = f"first{sep}second"
     suite = tmp_path / "suite.jsonl"
     pin_prompt_to_suite(suite, PromptItem(id="u", prompt=text))
@@ -178,12 +178,12 @@ def test_suite_row_that_is_not_an_object_names_the_line(tmp_path: Path) -> None:
     ],
 )
 def test_check_value_zero_is_a_real_value(spec: CheckSpec, text: str, passed: bool) -> None:
-    """P1-7: `value: 0` is not the same as no value."""
+    """`value: 0` is not the same as no value."""
     assert evaluate_check(spec, text).passed is passed
 
 
 def test_invalid_check_does_not_stop_the_other_checks() -> None:
-    """P1-6: a bad regex gives a failed outcome that is marked as an error, and the verdict says so."""
+    """A bad regex gives a failed outcome that is marked as an error, and the verdict says so."""
     outcomes, passed = evaluate_checks(
         [
             CheckSpec(type="regex", pattern="[unclosed", name="bad_regex"),
@@ -213,7 +213,7 @@ def test_invalid_check_does_not_stop_the_other_checks() -> None:
 
 
 def test_changed_local_checkpoint_is_detected_for_an_old_run(tmp_path: Path) -> None:
-    """P0-3: layers for an old run must never come from weights that a later training run wrote."""
+    """Layers for an old run must never come from weights that a later training run wrote."""
     ckpt_a = _make_hf_safetensors_ckpt(tmp_path / "a", weight_seed=1)
     ckpt_b = _make_hf_safetensors_ckpt(tmp_path / "b", weight_seed=2)
     ref_a, ref_b = parse_model_ref(str(ckpt_a)), parse_model_ref(str(ckpt_b))
@@ -252,7 +252,7 @@ def _write_hf_cache_ref(cache: Path, repo_id: str, sha: str) -> Path:
 
 
 def test_hub_fingerprint_is_the_same_everywhere_and_follows_the_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """P1-9: preflight and job submission must give one Hub model one fingerprint."""
+    """Preflight and job submission must give one Hub model one fingerprint."""
     from huggingface_hub import constants
 
     from difflens.jobs import _quick_ref_fingerprint

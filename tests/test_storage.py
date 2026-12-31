@@ -161,7 +161,7 @@ def _start_active_run(store: RunStore, status: str = "running") -> RunBundle:
 
 
 def test_progress_updates_do_not_rewrite_earlier_results(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """P1-10: each finished prompt rewrote all earlier ones, so 100 prompts took 117 seconds."""
+    """Each finished prompt rewrote all earlier ones, so 100 prompts took 117 seconds."""
     store = RunStore(home=tmp_path / "store")
     _start_active_run(store, status="queued")
     run_json_before = store.run_file("run_active").read_bytes()

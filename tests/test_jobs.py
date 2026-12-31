@@ -408,7 +408,7 @@ class _IdleProc:
 
 
 def test_from_run_keeps_models_dtype_and_sampling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """P1-3: a repeat run with other settings gives a wrong result with no message."""
+    """A repeat run with other settings gives a wrong result with no message."""
     store = RunStore(home=tmp_path / "store")
     monkeypatch.setattr(jobs_mod.subprocess, "Popen", lambda *a, **kw: _IdleProc())
     prev = _make_sample_bundle(run_id="run_prev", fingerprint="fp_prev")
@@ -462,7 +462,7 @@ def test_from_run_keeps_models_dtype_and_sampling(tmp_path: Path, monkeypatch: p
 
 
 def test_worker_that_cannot_start_marks_the_run_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """P1-12: the run stayed "running" with no PID and blocked every identical request."""
+    """The run stayed "running" with no PID and blocked every identical request."""
     store = RunStore(home=tmp_path / "store")
     params = {"model_a": "/tmp/a", "model_b": "/tmp/b", "prompts": [{"id": "p1", "prompt": "hi"}]}
 
@@ -488,7 +488,7 @@ def test_worker_that_cannot_start_marks_the_run_failed(tmp_path: Path, monkeypat
 
 @pytest.mark.parametrize("cached_before", [True, False])
 def test_finished_hub_run_is_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached_before: bool) -> None:
-    """P1-9: the second identical request for a Hub pair must return the finished run."""
+    """The second identical request for a Hub pair must return the finished run."""
     from huggingface_hub import constants
 
     from difflens.specs import fingerprint_model_ref, parse_model_ref

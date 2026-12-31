@@ -183,7 +183,7 @@ def _write_lease(lease_dir: Path, **fields: Any) -> Path:
 
 
 def test_stale_lease_is_given_to_exactly_one_process(tmp_path: Path) -> None:
-    """P1-4: two processes could both reclaim one stale lease, because each deleted the other's new lock."""
+    """Two processes could both reclaim one stale lease, because each deleted the other's new lock."""
     worker = (
         "import sys, time\n"
         "from pathlib import Path\n"
@@ -225,7 +225,7 @@ def test_stale_lease_is_given_to_exactly_one_process(tmp_path: Path) -> None:
 
 
 def test_reused_pid_does_not_block_the_gpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """P1-5: an unrelated live process with the PID of an old holder is not the holder."""
+    """An unrelated live process with the PID of an old holder is not the holder."""
     lease_dir = tmp_path / "leases"
     monkeypatch.setattr("difflens.remote.leases._pid_is_alive", lambda pid: True)
     monkeypatch.setattr("difflens.remote.leases._process_start_token", lambda pid: "started today")

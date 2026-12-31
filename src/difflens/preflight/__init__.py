@@ -1,4 +1,4 @@
-"""Pillar 1: Zero-VRAM static checkpoint preflight, GPU detection, and execution planning."""
+"""Zero-VRAM static checkpoint preflight, GPU detection, and execution planning."""
 
 from __future__ import annotations
 

@@ -110,7 +110,7 @@ def _dla_component_label(attn: float, mlp: float, direction: float, seq_label: s
 
 
 def _seq_label(points: list[LayerDLAPoint]) -> str:
-    """Accurate component label for SSM / Recurrent vs Attention blocks (P2-2)."""
+    """Accurate component label for SSM / Recurrent vs Attention blocks."""
     kinds = {k for p in points for k in (p.component_kind_a, p.component_kind_b) if k}
     if kinds == {"ssm"}:
         return "SSM"
@@ -380,7 +380,7 @@ def _assemble_token_internals(
         )
     top_k_delta.sort(key=lambda item: abs(item.delta_logit) if item.delta_logit is not None else 0.0, reverse=True)
 
-    # Delta Logit Lens across layers (P0-1 self-verification + P1-1 layer-count tracking)
+    # Delta logit lens across layers (with last-layer self-verification and layer-count tracking)
     num_layers_a = len(data_a.layer_residuals)
     num_layers_b = len(data_b.layer_residuals)
     layer_count_mismatch = num_layers_a != num_layers_b
@@ -516,7 +516,7 @@ def _assemble_token_internals(
         )
 
     # Block DLA (Attention/Mixer + MLP delta logit contribution to tok_B - tok_A).
-    # P1-2: If a sublayer is missing on ONE side only (e.g. Mamba vs Llama MLP), treat the
+    # If a sublayer is missing on ONE side only (e.g. Mamba vs Llama MLP), treat the
     # missing side as 0.0 so the present side's contribution is NOT erased; None only if both missing.
     block_dla: list[LayerDLAPoint] = []
     for layer_idx in range(num_layers):

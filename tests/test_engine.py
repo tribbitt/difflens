@@ -519,7 +519,7 @@ def test_vocab_mismatch_and_think_sparkline_mapping(tiny_checkpoints: dict[str, 
 def test_sequential_weakref_unloads_model_a_before_model_b_loads(
     tiny_checkpoints: dict[str, Path | int],
 ) -> None:
-    """P0-1: Prove with weakref that Model A is garbage-collected before Model B loads."""
+    """Prove with weakref that Model A is garbage-collected before Model B loads."""
     import weakref
 
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
@@ -558,7 +558,7 @@ def test_corrupted_lora_adapter_keys_raise_runtime_error(
     tiny_checkpoints: dict[str, Path | int],
     tmp_path: Path,
 ) -> None:
-    """P0-2: Renamed/corrupted LoRA checkpoint keys must raise RuntimeError, never silent KL=0."""
+    """Renamed/corrupted LoRA checkpoint keys must raise RuntimeError, never silent KL=0."""
     import shutil
 
     from safetensors.torch import load_file, save_file
@@ -599,7 +599,7 @@ def test_lora_hot_swap_fallback_on_bias_modules_to_save_and_revision_mismatch(
     tiny_checkpoints: dict[str, Path | int],
     tmp_path: Path,
 ) -> None:
-    """P0-3 & P2-6: Non-none bias, modules_to_save, or mismatched base revisions disable hot-swap."""
+    """Non-none bias, modules_to_save, or mismatched base revisions disable hot-swap."""
     import json
     import shutil
 
@@ -646,7 +646,7 @@ def test_lora_hot_swap_fallback_on_bias_modules_to_save_and_revision_mismatch(
 def test_render_prompt_chat_template_never_adds_extra_special_tokens(
     tiny_checkpoints: dict[str, Path | int],
 ) -> None:
-    """P2-3: Whenever apply_chat_template is used, always encode with add_special_tokens=False."""
+    """Whenever apply_chat_template is used, always encode with add_special_tokens=False."""
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
     tok = load_tokenizer(ref_a)
     # ChatML-style template with NO <bos> token
@@ -668,7 +668,7 @@ def test_render_prompt_chat_template_never_adds_extra_special_tokens(
 def test_nan_logit_injection_detected_and_not_scored_as_zero(
     tiny_checkpoints: dict[str, Path | int],
 ) -> None:
-    """P0-8: NaN/Inf logits set has_non_finite_logits=True, non_finite_side, high sentinel KL, and triage boost."""
+    """NaN/Inf logits set has_non_finite_logits=True, non_finite_side, high sentinel KL, and triage boost."""
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
     ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
     prompts = [PromptItem(id="p_nan", prompt="hello world test", tag="guard")]
@@ -712,7 +712,7 @@ def test_nan_logit_injection_detected_and_not_scored_as_zero(
 def test_dla_residual_conservation_check_passes_and_detects_post_norm(
     tiny_checkpoints: dict[str, Path | int],
 ) -> None:
-    """P0-9: Conservation check passes on Llama/GPT2 and disables DLA when post-norm breaks conservation."""
+    """Conservation check passes on Llama/GPT2 and disables DLA when post-norm breaks conservation."""
     # 1. Llama & GPT2 pass conservation check (dla_residual_rel_error ~ 0)
     inp = torch.tensor([[0, 6, 7, 17]], dtype=torch.long)
     llama = LlamaForCausalLM.from_pretrained(str(tiny_checkpoints["model_a"])).eval()
@@ -771,7 +771,7 @@ def test_dla_residual_conservation_check_passes_and_detects_post_norm(
 def test_project_to_vocab_fp32_accuracy_and_logit_scaling_softcapping(
     tiny_checkpoints: dict[str, Path | int],
 ) -> None:
-    """P2-2 & P0-9: Float32 projection avoids bf16 drift and applies logit_scale / softcapping."""
+    """Float32 projection avoids bf16 drift and applies logit_scale / softcapping."""
     llama_fp32 = LlamaForCausalLM.from_pretrained(str(tiny_checkpoints["model_a"])).eval()
     llama_bf16 = LlamaForCausalLM.from_pretrained(str(tiny_checkpoints["model_a"])).to(torch.bfloat16).eval()
 
@@ -796,7 +796,7 @@ def test_project_to_vocab_fp32_accuracy_and_logit_scaling_softcapping(
 def test_rebranch_honors_side_and_validates_bounds(
     tiny_checkpoints: dict[str, Path | int],
 ) -> None:
-    """P1-21: rebranch honors side='a' vs 'b' and raises ValueError on invalid token_id or token_pos."""
+    """Rebranch honors side='a' vs 'b' and raises ValueError on invalid token_id or token_pos."""
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
     ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
     prompts = [PromptItem(id="p_reb", prompt="hello world test", tag="guard")]
@@ -835,7 +835,7 @@ def test_rebranch_honors_side_and_validates_bounds(
 def test_snippet_resists_prompt_injection_and_includes_revision_dtype_top2(
     tiny_checkpoints: dict[str, Path | int],
 ) -> None:
-    """P1-22 & P2-11: Snippets escape CR/LF injection, emit revision & dtype, and use top1 vs top2 on ties."""
+    """Snippets escape CR/LF injection, emit revision & dtype, and use top1 vs top2 on ties."""
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"])).model_copy(update={"revision": "revA"})
     ref_b = parse_model_ref(str(tiny_checkpoints["model_a"])).model_copy(update={"revision": "revB"})
 
@@ -888,7 +888,7 @@ def test_snippet_resists_prompt_injection_and_includes_revision_dtype_top2(
 def test_identical_models_summary_original_prompt_and_noise_floor_consistency(
     tiny_checkpoints: dict[str, Path | int],
 ) -> None:
-    """P0-6, P2-1, P2-4: Identical models give KL==0, 'Identical logits', preserved original_prompt, consistent floor."""
+    """Identical models give KL==0, 'Identical logits', preserved original_prompt, consistent floor."""
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
     item = PromptItem(
         id="p_ident",
@@ -903,7 +903,7 @@ def test_identical_models_summary_original_prompt_and_noise_floor_consistency(
         bundle = engine.run_diff([item], sampling=SamplingConfig(max_new_tokens=4), top_n_internals=1)
         pr = bundle.prompts[0]
 
-        # P0-6: original_prompt preserved completely
+        # original_prompt preserved completely
         assert pr.original_prompt is not None
         assert pr.original_prompt.id == "p_ident"
         assert pr.original_prompt.tag == "target"
@@ -911,11 +911,11 @@ def test_identical_models_summary_original_prompt_and_noise_floor_consistency(
         assert pr.original_prompt.metadata == {"owner": "qa"}
         assert len(pr.original_prompt.checks) == 1
 
-        # P2-1: consistent noise floor >= 1e-3
+        # consistent noise floor >= 1e-3
         assert pr.noise_floor_kl >= 1e-3
         assert bundle.noise_floor_kl == pr.noise_floor_kl
 
-        # P2-4: identical models -> KL == 0 & "Identical logits" summary
+        # identical models -> KL == 0 & "Identical logits" summary
         assert pr.mean_kl == 0.0
         assert pr.max_kl == 0.0
         ti = next(iter(pr.internals.values()))
@@ -928,7 +928,7 @@ def test_identical_models_summary_original_prompt_and_noise_floor_consistency(
 def test_empty_prompt_produces_lockstep_tokens(
     tiny_checkpoints: dict[str, Path | int],
 ) -> None:
-    """P2-5: Empty prompt falls back to BOS token and still produces lockstep tokens."""
+    """Empty prompt falls back to BOS token and still produces lockstep tokens."""
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
     ref_b = parse_model_ref(str(tiny_checkpoints["model_b"]))
     prompts = [PromptItem(id="p_empty", prompt="", tag="guard")]
@@ -949,7 +949,7 @@ def test_greedy_generation_ignores_repetition_penalty_in_generation_config(
     tiny_checkpoints: dict[str, Path | int],
     tmp_path: Path,
 ) -> None:
-    """P1-23: Greedy mode constructs neutral GenerationConfig ignoring generation_config.json repetition_penalty."""
+    """Greedy mode constructs neutral GenerationConfig ignoring generation_config.json repetition_penalty."""
     import shutil
 
     # Model A always strongly predicts "alpha" repeatedly in greedy mode.
@@ -997,7 +997,7 @@ def model_b_with_added_tokens(tiny_checkpoints: dict[str, Path | int], tmp_path_
 def test_tokens_that_only_model_b_has_do_not_crash_the_run(
     tiny_checkpoints: dict[str, Path | int], model_b_with_added_tokens: Path, sequential: bool
 ) -> None:
-    """P0-1: B's prompt has token IDs outside of A's embedding. This raised IndexError."""
+    """B's prompt has token IDs outside of A's embedding. This raised IndexError."""
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
     ref_b = parse_model_ref(str(model_b_with_added_tokens))
     engine = DiffEngine(ref_a, ref_b, dtype="fp32", device="cpu", sequential=sequential)
@@ -1094,7 +1094,7 @@ def _spy_on_generate(model: torch.nn.Module, seen: list[tuple[object, object]]) 
 
 @pytest.mark.parametrize("mode", ["greedy", "sampled"])
 def test_model_generation_config_never_reaches_generate(tiny_checkpoints: dict[str, Path | int], mode: str) -> None:
-    """P0-2 and P1-2: `generate()` takes values from the model's own config, even when the caller passes one.
+    """`generate()` takes values from the model's own config, even when the caller passes one.
 
     On transformers 4.50 to 4.57, this turned a greedy run into a random one.
     """
@@ -1144,7 +1144,7 @@ def test_generation_config_override_restores_peft_models(tiny_checkpoints: dict[
 def test_internals_and_rebranch_refuse_a_changed_checkpoint(
     tiny_checkpoints: dict[str, Path | int], tmp_path: Path, sequential: bool
 ) -> None:
-    """P0-3: layers of an old run must not come from the weights of a later training run."""
+    """Layers of an old run must not come from the weights of a later training run."""
     from safetensors.torch import load_file, save_file
 
     dir_b = tmp_path / "latest"
@@ -1182,7 +1182,7 @@ def test_internals_and_rebranch_refuse_a_changed_checkpoint(
 
 
 def test_failed_load_of_model_b_frees_model_a(tiny_checkpoints: dict[str, Path | int], monkeypatch: pytest.MonkeyPatch) -> None:
-    """P0-4: when B does not fit, A must not stay in memory while the error is handled."""
+    """When B does not fit, A must not stay in memory while the error is handled."""
     import difflens.engine.loader as loader
 
     real_load = loader._load_single_model
@@ -1216,7 +1216,7 @@ def test_failed_load_of_model_b_frees_model_a(tiny_checkpoints: dict[str, Path |
 def test_out_of_memory_during_a_run_unloads_the_models(
     tiny_checkpoints: dict[str, Path | int], monkeypatch: pytest.MonkeyPatch, sequential: bool
 ) -> None:
-    """P0-4: the traceback of the error must not keep the models in memory."""
+    """The traceback of the error must not keep the models in memory."""
     import difflens.engine.diff_engine as de
 
     used: list[weakref.ref] = []
@@ -1246,7 +1246,7 @@ def test_out_of_memory_during_a_run_unloads_the_models(
 
 @pytest.mark.parametrize("sequential", [False, True])
 def test_one_bad_prompt_does_not_stop_the_run(tiny_checkpoints: dict[str, Path | int], tmp_path: Path, sequential: bool) -> None:
-    """P1-6: for example, a chat template that rejects the system role."""
+    """For example, a chat template that rejects the system role."""
     dirs = []
     for side in ("model_a", "model_b"):
         dst = tmp_path / side

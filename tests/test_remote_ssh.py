@@ -585,7 +585,7 @@ def _use_child_as_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_cod
 
 
 def test_remote_job_survives_output_that_is_not_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """P1-1: one latin-1 byte on stderr stopped the reader, so the full pipe blocked the worker forever."""
+    """One latin-1 byte on stderr stopped the reader, so the full pipe blocked the worker forever."""
     bundle = _make_sample_bundle(run_id="run_latin1")
     complete_line = json.dumps({"event": "complete", "bundle": bundle.model_dump(mode="json")})
     hosts_cfg, started = _use_child_as_ssh(
@@ -604,7 +604,7 @@ def test_remote_job_survives_output_that_is_not_utf8(tmp_path: Path, monkeypatch
 
 
 def test_remote_job_stops_ssh_when_the_callback_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """P1-1: a failed callback (for example a full disk) must not leave `ssh` running."""
+    """A failed callback (for example a full disk) must not leave `ssh` running."""
     hosts_cfg, started = _use_child_as_ssh(
         tmp_path,
         monkeypatch,

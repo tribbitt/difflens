@@ -747,7 +747,7 @@ def pin_prompt_to_suite(
     if prompt_item.metadata:
         record["metadata"] = prompt_item.metadata
 
-    # Update an entry with the same prompt_id in place, else add the record on its own line (P2-9).
+    # Update an entry with the same prompt_id in place, else add the record on its own line.
     # The whole file is written each time, so a last line without a newline cannot join the new record.
     new_line = json.dumps(record, ensure_ascii=False)
     lines: list[str] = []

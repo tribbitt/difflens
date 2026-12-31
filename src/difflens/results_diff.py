@@ -1,4 +1,4 @@
-"""Pillar 2a: Zero-GPU results diffing from saved JSONL evals and rollout outputs."""
+"""Zero-GPU results diffing from saved JSONL evals and rollout outputs."""
 
 from __future__ import annotations
 
