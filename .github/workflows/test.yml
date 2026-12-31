@@ -26,11 +26,10 @@ jobs:
 
   # The way a new user does it: a machine without DiffLens, the installer, and a first comparison.
   install:
-    # A minute on macOS costs ten minutes of a private repository, so that one runs only by hand.
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "macos-15"]' || '["ubuntu-latest"]') }}
+        os: [ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
