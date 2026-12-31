@@ -7,7 +7,6 @@ import json
 import math
 import os
 import re
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -64,13 +63,6 @@ _NON_GATED_MLP_MODEL_TYPES = {
 }
 
 
-def _read_hf_json(repo_id: str, filename: str, revision: str | None = None) -> dict[str, Any] | None:
-    """Dispatch through `difflens.preflight._try_read_hf_cached_json` so tests can patch it."""
-    pkg = sys.modules.get("difflens.preflight")
-    fn = getattr(pkg, "_try_read_hf_cached_json", _try_read_hf_cached_json)
-    return fn(repo_id, filename, revision)
-
-
 @dataclass
 class _LocalInspectExtras:
     corrupt_safetensors: list[tuple[str, str]] = field(default_factory=list)
@@ -87,8 +79,6 @@ class _LocalInspectExtras:
     has_valid_config: bool = False
     config_errors: list[tuple[str, str]] = field(default_factory=list)
 
-
-# ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
 # Static checkpoint inspection helpers
@@ -509,11 +499,11 @@ def _inspect_hf_hub_checkpoint(
 ) -> tuple[CheckpointInspectInfo, _LocalInspectExtras]:
     """Inspect an HF Hub reference from the local HF cache only (zero network)."""
     fp = fingerprint_hub_model(ref.path, ref.revision)
-    cfg = _read_hf_json(ref.path, "config.json", ref.revision)
-    tok_cfg = _read_hf_json(ref.path, "tokenizer_config.json", ref.revision)
-    special_map = _read_hf_json(ref.path, "special_tokens_map.json", ref.revision)
-    added_tokens_json = _read_hf_json(ref.path, "added_tokens.json", ref.revision)
-    tok_json = _read_hf_json(ref.path, "tokenizer.json", ref.revision)
+    cfg = _try_read_hf_cached_json(ref.path, "config.json", ref.revision)
+    tok_cfg = _try_read_hf_cached_json(ref.path, "tokenizer_config.json", ref.revision)
+    special_map = _try_read_hf_cached_json(ref.path, "special_tokens_map.json", ref.revision)
+    added_tokens_json = _try_read_hf_cached_json(ref.path, "added_tokens.json", ref.revision)
+    tok_json = _try_read_hf_cached_json(ref.path, "tokenizer.json", ref.revision)
     tokenizer_inspected = any(x is not None for x in (tok_cfg, special_map, added_tokens_json, tok_json))
     if tokenizer_inspected:
         extras.hf_hub_cached = True
@@ -660,10 +650,10 @@ def _inspect_local_tokenizer_and_template(
         else:
             hub_base, base_revision = extract_adapter_base(adapter_cfg, explicit_base=ref.base_model)
             if isinstance(hub_base, str) and "/" in hub_base:
-                tok_cfg = _read_hf_json(hub_base, "tokenizer_config.json", base_revision)
-                special_map = _read_hf_json(hub_base, "special_tokens_map.json", base_revision)
-                added_tokens_json = _read_hf_json(hub_base, "added_tokens.json", base_revision)
-                tok_json = _read_hf_json(hub_base, "tokenizer.json", base_revision)
+                tok_cfg = _try_read_hf_cached_json(hub_base, "tokenizer_config.json", base_revision)
+                special_map = _try_read_hf_cached_json(hub_base, "special_tokens_map.json", base_revision)
+                added_tokens_json = _try_read_hf_cached_json(hub_base, "added_tokens.json", base_revision)
+                tok_json = _try_read_hf_cached_json(hub_base, "tokenizer.json", base_revision)
                 hub_template, template_known = _read_hf_cached_chat_template(hub_base, base_revision)
 
     tokenizer_inspected = any(x is not None for x in (tok_cfg, special_map, added_tokens_json, tok_json))
@@ -807,7 +797,7 @@ def _inspect_local_checkpoint_detailed(
             and "/" in base_candidate
             and not safe_path_exists(Path(os.path.expanduser(base_candidate)))
         ):
-            cfg = _read_hf_json(base_candidate, "config.json")
+            cfg = _try_read_hf_cached_json(base_candidate, "config.json")
 
     gen_cfg = _read_json_if_exists(p / "generation_config.json") if p.is_dir() else None
     if gen_cfg is None and local_base_dir is not None:

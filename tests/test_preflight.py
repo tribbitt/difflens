@@ -387,9 +387,9 @@ def test_detect_local_gpus_nvidia_smi_fallback() -> None:
         stdout = "0, NVIDIA H100 80GB HBM3, 81920, 61440, 20480\n"
 
     with (
-        patch("difflens.preflight._detect_cuda_via_torch", return_value=[]),
-        patch("difflens.preflight.shutil.which", return_value="/usr/bin/nvidia-smi"),
-        patch("difflens.preflight.subprocess.run", return_value=FakeProc()),
+        patch("difflens.preflight.gpus._detect_cuda_via_torch", return_value=[]),
+        patch("difflens.preflight.gpus.shutil.which", return_value="/usr/bin/nvidia-smi"),
+        patch("difflens.preflight.gpus.subprocess.run", return_value=FakeProc()),
     ):
         gpus = detect_local_gpus()
 
@@ -547,7 +547,7 @@ def test_preflight_unknown_hub_vram_not_safe_or_zero_gb(tmp_path: Path, monkeypa
 
     with (
         patch("difflens.preflight.detect_local_gpus", return_value=gpu_24g),
-        patch("difflens.preflight._try_read_hf_cached_json", return_value=None),
+        patch("difflens.preflight.inspect._try_read_hf_cached_json", return_value=None),
     ):
         report = run_preflight("org-a/uncached-model-a", "org-b/uncached-model-b")
 

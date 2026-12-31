@@ -244,9 +244,7 @@ def _detect_mps_via_torch() -> list[GpuInfo]:
 
 def detect_local_gpus() -> list[GpuInfo]:
     """Detect local CUDA GPUs (torch.cuda or nvidia-smi), Apple Silicon MPS, or CPU ([])."""
-    pkg = sys.modules.get("difflens.preflight")
-    cuda_torch_fn = getattr(pkg, "_detect_cuda_via_torch", _detect_cuda_via_torch)
-    cuda_torch = cuda_torch_fn()
+    cuda_torch = _detect_cuda_via_torch()
     if cuda_torch:
         return cuda_torch
 
