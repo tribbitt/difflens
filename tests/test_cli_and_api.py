@@ -2191,6 +2191,8 @@ def test_cli_from_run_keeps_model_paths_and_lora_base(
 
     monkeypatch.setattr(preflight_mod, "run_preflight", spy)
     _invoke_json("diff", "--from-run", "run_prev", "--plan")
+    _invoke_json("diff", "--from-run", "run_prev", "--plan", "--dtype", "bf16")
+    assert [dtype for *_, dtype in checked] == ["fp32", "bf16"]
     ref_a, ref_b, _ = checked[0]
     assert (ref_a.kind, ref_a.path, ref_a.base_model) == ("local", str(base), None)
     assert (ref_b.kind, ref_b.path, ref_b.base_model) == ("local", str(lora), str(base))

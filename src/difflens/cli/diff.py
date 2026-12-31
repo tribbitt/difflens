@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import typer
-from click.core import ParameterSource
 from rich.markup import escape as rich_escape
 
 from difflens import (
@@ -444,7 +443,7 @@ def cmd_diff(
             from difflens.jobs import apply_from_run_settings
 
             prev_bundle = load_run_or_fail(store, from_run, json_output=json_output)
-            dtype_explicit = ctx.get_parameter_source("dtype") not in (None, ParameterSource.DEFAULT)
+            dtype_explicit = is_typed(ctx, "dtype")
             inherited = apply_from_run_settings(
                 {
                     "model_a": model_a,
