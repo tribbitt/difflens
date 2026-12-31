@@ -25,7 +25,8 @@ from difflens import (
     EXIT_USAGE_ERROR,
     __version__,
 )
-from difflens.api import _engine_cache_key, create_app
+from difflens.api import create_app
+from difflens.api.live_engine import engine_cache_key
 from difflens.cli import app as cli_app
 from difflens.export_html import export_run_html
 from difflens.schemas import (
@@ -369,7 +370,7 @@ def test_export_html_self_contained_and_escaped(tmp_path: Path) -> None:
 
 
 def test_web_assets_served_offline_safe_and_shared_with_report(tmp_path: Path) -> None:
-    from difflens.api import WEB_DIR
+    from difflens.export_html import WEB_DIR
 
     client = TestClient(create_app(store=RunStore(home=tmp_path / "web_home"), auth_token="tok_web"))
     index = client.get("/").text
@@ -786,7 +787,7 @@ def test_api_auth_and_endpoints(tmp_path: Path) -> None:
 
     dummy = DummyEngine()
     api_app.state.active_engine = dummy
-    api_app.state.active_engine_key = _engine_cache_key(bundle)
+    api_app.state.active_engine_key = engine_cache_key(bundle)
 
     r_rb = client_hdr.post(
         "/api/runs/run_api01/tokens/g1.a.t1/rebranch",
@@ -1358,8 +1359,8 @@ def test_api_p2_8_error_codes_and_engine_cache_key_and_sse_zombie(tmp_path: Path
     b_rev = _make_rich_bundle("run_key3")
     b_rev.metadata = {"dtype": "bf16"}
     b_rev.model_a.revision = "v2"
-    assert _engine_cache_key(b_bf16) != _engine_cache_key(b_fp16)
-    assert _engine_cache_key(b_bf16) != _engine_cache_key(b_rev)
+    assert engine_cache_key(b_bf16) != engine_cache_key(b_fp16)
+    assert engine_cache_key(b_bf16) != engine_cache_key(b_rev)
 
     # 8) POST /api/runs/diff passes force=True and applies YAML sampling/thresholds
     suite_jsonl = tmp_path / "api_suite.jsonl"
@@ -2133,8 +2134,7 @@ def test_cli_lens_json_is_bounded_and_full_is_complete(cli_store: RunStore) -> N
 
 def test_old_runs_get_the_same_inflection_as_new_runs() -> None:
     """Old runs (Gen 1 and Gen 2) upgrade to the exact same split layer and summary as the engine."""
-    from difflens.checks import INFLECTION_RULE_VERSION, summarize_inflection
-    from difflens.checks import normalize_token_internals_inflection
+    from difflens.checks import INFLECTION_RULE_VERSION, normalize_token_internals_inflection, summarize_inflection
 
     rng = random.Random(7)
     for _ in range(300):

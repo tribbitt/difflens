@@ -270,7 +270,7 @@ def test_residual_r1_to_r7_regressions(tmp_path: Path, monkeypatch: pytest.Monke
     """Explicit regression tests for every R1-R7 finding from the verification re-check."""
     from safetensors.torch import load_file, save_file
 
-    from difflens.api import _engine_cache_key
+    from difflens.api.live_engine import engine_cache_key
     from difflens.engine.diff_engine import DiffEngine
     from difflens.engine.hooks import _apply_final_norm_fp32
     from difflens.engine.loader import _is_lora_ref
@@ -341,13 +341,13 @@ def test_residual_r1_to_r7_regressions(tmp_path: Path, monkeypatch: pytest.Monke
     assert "trust_remote_code" in bundle.metadata
     assert bundle.metadata["trust_remote_code"] is False
 
-    key_before = _engine_cache_key(bundle)
+    key_before = engine_cache_key(bundle)
     b_sf = model_b / "model.safetensors"
     b_tensors = load_file(str(b_sf))
     bk = next(iter(b_tensors))
     b_tensors[bk] = b_tensors[bk] + 0.25
     save_file(b_tensors, str(b_sf))
-    key_after = _engine_cache_key(bundle)
+    key_after = engine_cache_key(bundle)
     assert key_before != key_after
 
     # P0-3: The old run refuses layers from the new weights and stays unchanged

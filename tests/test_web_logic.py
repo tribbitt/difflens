@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from difflens.api import _build_check_from_shorthand
+from difflens.prompts import check_from_shorthand
 from difflens.schemas import UnmatchedPrompt
 from difflens.specs import parse_model_ref
 
@@ -25,7 +25,7 @@ CHECKS = ["json", "no_loop", "contains:Tokyo", "not_contains:Tokyo", "regex:^a"]
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 def test_page_logic() -> None:
     refs = [{"raw": raw, **parse_model_ref(raw).model_dump(include={"kind", "host", "path"})} for raw in REFS]
-    checks = {c: _build_check_from_shorthand(c)[0].model_dump(include={"type", "value", "pattern"}) for c in CHECKS}
+    checks = {c: check_from_shorthand(c)[0].model_dump(include={"type", "value", "pattern"}) for c in CHECKS}
     unmatched = [
         UnmatchedPrompt(prompt_id=f"q{side}", side=side, prompt="Name a color.", answer="Blue").model_dump() for side in "ab"
     ]

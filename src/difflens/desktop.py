@@ -24,8 +24,9 @@ from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
 from difflens import EXIT_OK, EXIT_RUNTIME_ERROR, __version__
-from difflens.api import WEB_DIR, create_app, unload_active_engine
+from difflens.api import create_app, unload_active_engine
 from difflens.app_install import APP_NAME, render_icon_png
+from difflens.export_html import WEB_DIR
 from difflens.storage import _atomic_write_json, get_difflens_home, load_prefs
 
 logger = logging.getLogger(__name__)
