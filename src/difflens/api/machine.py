@@ -66,7 +66,7 @@ def api_describe_file(kind: Literal["suite", "results"], path: str = Query(min_l
 @router.get("/api/hosts")
 def api_hosts() -> dict[str, Any]:
     from difflens.preflight import detect_local_gpus
-    from difflens.remote.ssh import list_ssh_hosts
+    from difflens.remote.hosts_config import list_ssh_hosts
 
     gpus = [g.model_dump() for g in detect_local_gpus()]
     ssh_hosts = list_ssh_hosts()

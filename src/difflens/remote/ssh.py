@@ -19,9 +19,6 @@ from difflens.remote.hosts_config import (
     get_host_config,
     save_host_config,
 )
-from difflens.remote.hosts_config import (
-    list_ssh_hosts as list_ssh_hosts,
-)
 from difflens.remote.scripts import (
     _REMOTE_BROWSE_SCRIPT,
     _REMOTE_CHECKPOINT_PROBE_SCRIPT,
