@@ -6,10 +6,12 @@ from contextlib import contextmanager
 import importlib.util
 import json
 import os
+import platform
 import re
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -83,10 +85,9 @@ def _sanitize_gpu_key(gpu_key: str) -> str:
 
 def _detect_default_backend() -> str:
     """Detect the local compute backend ('cuda', 'mps', or 'cpu') for canonical lease keys."""
-    if importlib.util.find_spec("torch") is not None:
+    torch = sys.modules.get("torch")
+    if torch is not None:
         try:
-            import torch  # type: ignore[import-not-found]
-
             if torch.cuda.is_available():
                 return "cuda"
             mps = getattr(torch.backends, "mps", None)
@@ -95,8 +96,22 @@ def _detect_default_backend() -> str:
             return "cpu"
         except Exception:
             pass
+
+    # Avoid cold-importing PyTorch during preflight/lease acquisition.
     if shutil.which("nvidia-smi"):
         return "cuda"
+    if sys.platform == "darwin":
+        if platform.machine().lower() == "arm64" and importlib.util.find_spec("torch") is not None:
+            return "mps"
+        return "cpu"
+    if (shutil.which("rocm-smi") or Path("/dev/kfd").exists()) and importlib.util.find_spec("torch") is not None:
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            if torch.cuda.is_available():
+                return "cuda"
+        except Exception:
+            pass
     return "cpu"
 
 

@@ -358,6 +358,26 @@ def test_gpu_lease_not_stolen_while_local_pid_alive_and_canonical_key(tmp_path: 
     assert resolve_gpu_lease_key(0) != resolve_gpu_lease_key(1)
 
 
+def test_detect_default_backend_avoids_cold_torch_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    import difflens.remote.leases as leases_mod
+
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.setattr(leases_mod.shutil, "which", lambda name: "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None)
+    assert leases_mod._detect_default_backend() == "cuda"
+    assert "torch" not in sys.modules
+
+    monkeypatch.setattr(leases_mod.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(leases_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(leases_mod.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(leases_mod.importlib.util, "find_spec", lambda name: object() if name == "torch" else None)
+    assert leases_mod._detect_default_backend() == "mps"
+    assert "torch" not in sys.modules
+
+    monkeypatch.setattr(leases_mod.platform, "machine", lambda: "x86_64")
+    assert leases_mod._detect_default_backend() == "cpu"
+    assert "torch" not in sys.modules
+
+
 def test_pid_is_alive_returns_false_for_zombie() -> None:
     # Spawn a short-lived child and intentionally do NOT wait() yet so it enters zombie (Z) state
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
