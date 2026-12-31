@@ -51,6 +51,9 @@ FL.RunView = class RunView {
     // A tiling window manager can resize the window at any time, and the headline must keep its room.
     this.storySize = new ResizeObserver(() => this.fitStory());
     this.storySize.observe(story);
+    // The row of the open prompt stays in view while the list gets a new order or size, until the user scrolls it away
+    // (`isRowFollowed`).
+    this.listSize = new ResizeObserver(() => this.followRow());
     // The page fades in when a run opens. Parts that open with it do not fade on their own, so there is one fade.
     this.isSettling = true;
     container.classList.add("is-settling");
@@ -62,6 +65,7 @@ FL.RunView = class RunView {
   destroy() {
     this.life.abort();
     this.storySize.disconnect();
+    this.listSize.disconnect();
     this.xray.cancelRequest();
     FL.hideTip();
     // No way out for the panel: WebKit keeps an element that is removed while its own animation runs, about 0.7 MB
@@ -93,6 +97,7 @@ FL.RunView = class RunView {
       this.rows.clear();
       this.detailKey = null;
       this.progressShare = 0;
+      this.isRowFollowed = true;
     }
     // A run that ended with no results has nothing to list or show: the story and its panel take the page.
     this.root.classList.toggle("has-no-results", !this.isRunning && !run.prompts.length);
@@ -521,6 +526,11 @@ FL.RunView = class RunView {
         list: h("div", { class: "prompt-list" }),
       };
       els.head = h("div", { class: "prompts-head" }, els.filter, els.sort);
+      els.list.addEventListener("scroll", () => {
+        // A resize scrolls the list, too, before `followRow` runs. That is not the user.
+        if (this.listShape === RunView.shapeOf(els.list)) this.isRowFollowed = this.isRowInView();
+      }, { passive: true });
+      this.listSize.observe(els.list);
       FL.fill(this.els.prompts, els.head, els.list);
     }
     const { head, list } = this.listEls;
@@ -536,12 +546,31 @@ FL.RunView = class RunView {
     else if (rows.length) list.replaceChildren(...rows.map((p) => this.promptRow(p)));
     else FL.fill(list, h("p", { class: "empty" }, empty));
     list.scrollTop = scroll;
+    this.followRow();
     if (focused?.isConnected) focused.focus({ preventScroll: true });
     // The count in the bar over the prompt follows the filter and the order.
     const nav = this.els.detail.querySelector(".prompt-nav");
     const next = this.prompt && !this.onlyRow && this.promptNav(this.prompt);
     if (nav) nav.replaceWith(next || "");
     else if (next) this.els.detail.prepend(next);
+  }
+
+  static shapeOf(list) { return `${list.clientWidth}x${list.clientHeight}`; }
+
+  /** Whether any of the open prompt's row shows in the list. True for a list that is hidden or has no such row. */
+  isRowInView() {
+    const row = this.rows.get(this.state.promptId)?.el;
+    const list = this.listEls.list;
+    if (!row?.isConnected || !list.clientHeight) return true;
+    const [box, view] = [row.getBoundingClientRect(), list.getBoundingClientRect()];
+    return box.bottom > view.top && box.top < view.bottom;
+  }
+
+  followRow() {
+    const row = this.rows.get(this.state.promptId)?.el;
+    const list = this.listEls.list;
+    this.listShape = RunView.shapeOf(list);
+    if (this.isRowFollowed && row?.isConnected && list.clientHeight && list.scrollHeight > list.clientHeight) this.reveal(row, list);
   }
 
   /** A row from the cache if its prompt shows the same, else a new one. */
@@ -574,6 +603,7 @@ FL.RunView = class RunView {
     if (!this.promptById(id)) return;
     const row = this.rows.get(id)?.el;
     if (row?.isConnected) this.reveal(row, this.listEls.list);
+    this.isRowFollowed = true;
     const wasOnly = Boolean(this.state.onlyKey);
     this.state.onlyKey = null;
     if (id !== this.state.promptId || isForced || wasOnly) {
