@@ -339,12 +339,8 @@ def test_dual_and_sequential_diff_match_and_identify_perturbed_layer(
         assert len(first_internals.block_dla) == 3
         assert first_internals.inflection_layer == 2
         assert 2 in first_internals.peak_layer_band
-        assert abs(first_internals.block_dla[2].mlp_delta_logit) > abs(
-            first_internals.block_dla[0].mlp_delta_logit
-        )
-        assert abs(first_internals.block_dla[2].mlp_delta_logit) > abs(
-            first_internals.block_dla[1].mlp_delta_logit
-        )
+        assert abs(first_internals.block_dla[2].mlp_delta_logit) > abs(first_internals.block_dla[0].mlp_delta_logit)
+        assert abs(first_internals.block_dla[2].mlp_delta_logit) > abs(first_internals.block_dla[1].mlp_delta_logit)
         assert "MLP" in first_internals.dla_summary
 
         # Test rebranch
@@ -569,6 +565,7 @@ def test_corrupted_lora_adapter_keys_raise_runtime_error(
 ) -> None:
     """P0-2: Renamed/corrupted LoRA checkpoint keys must raise RuntimeError, never silent KL=0."""
     import shutil
+
     from safetensors.torch import load_file, save_file
 
     bad_lora_dir = tmp_path / "corrupted_lora"
@@ -610,6 +607,7 @@ def test_lora_hot_swap_fallback_on_bias_modules_to_save_and_revision_mismatch(
     """P0-3 & P2-6: Non-none bias, modules_to_save, or mismatched base revisions disable hot-swap."""
     import json
     import shutil
+
     from difflens.engine.loader import _detect_lora_hot_swap
 
     ref_base = parse_model_ref(str(tiny_checkpoints["model_a"]))
@@ -1009,14 +1007,121 @@ def test_ssm_hybrid_and_modern_transformer_hooks_and_conservation() -> None:
     )
 
     passing_models = [
-        ("Mamba", MambaForCausalLM(MambaConfig(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2, expand=2, conv_kernel=4))),
-        ("Mamba2", Mamba2ForCausalLM(Mamba2Config(vocab_size=64, hidden_size=32, num_heads=4, head_dim=16, state_size=8, num_hidden_layers=2, expand=2, conv_kernel=4, n_groups=1, chunk_size=8))),
-        ("RecurrentGemma", RecurrentGemmaForCausalLM(RecurrentGemmaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=2, lru_width=32, attention_window_size=8, block_types=["recurrent", "attention"]))),
-        ("Jamba", JambaForCausalLM(JambaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=2, attn_layer_offset=1, attn_layer_period=2, expert_layer_period=2, expert_layer_offset=1, num_experts=2, num_experts_per_tok=1, mamba_d_state=8, mamba_d_conv=4, mamba_expand=2))),
-        ("Bamba", BambaForCausalLM(BambaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=2, attn_layer_indices=[1], mamba_n_heads=4, mamba_d_head=16, mamba_n_groups=1, mamba_d_state=8, mamba_d_conv=4, mamba_expand=2, mamba_chunk_size=8))),
-        ("RWKV", RwkvForCausalLM(RwkvConfig(vocab_size=64, hidden_size=32, num_hidden_layers=2, attention_hidden_size=32, intermediate_size=64))),
-        ("Qwen3", Qwen3ForCausalLM(Qwen3Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2))),
-        ("Gemma2", Gemma2ForCausalLM(Gemma2Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=8))),
+        (
+            "Mamba",
+            MambaForCausalLM(
+                MambaConfig(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2, expand=2, conv_kernel=4)
+            ),
+        ),
+        (
+            "Mamba2",
+            Mamba2ForCausalLM(
+                Mamba2Config(
+                    vocab_size=64,
+                    hidden_size=32,
+                    num_heads=4,
+                    head_dim=16,
+                    state_size=8,
+                    num_hidden_layers=2,
+                    expand=2,
+                    conv_kernel=4,
+                    n_groups=1,
+                    chunk_size=8,
+                )
+            ),
+        ),
+        (
+            "RecurrentGemma",
+            RecurrentGemmaForCausalLM(
+                RecurrentGemmaConfig(
+                    vocab_size=64,
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_hidden_layers=2,
+                    num_attention_heads=2,
+                    num_key_value_heads=2,
+                    lru_width=32,
+                    attention_window_size=8,
+                    block_types=["recurrent", "attention"],
+                )
+            ),
+        ),
+        (
+            "Jamba",
+            JambaForCausalLM(
+                JambaConfig(
+                    vocab_size=64,
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_hidden_layers=2,
+                    num_attention_heads=2,
+                    num_key_value_heads=2,
+                    attn_layer_offset=1,
+                    attn_layer_period=2,
+                    expert_layer_period=2,
+                    expert_layer_offset=1,
+                    num_experts=2,
+                    num_experts_per_tok=1,
+                    mamba_d_state=8,
+                    mamba_d_conv=4,
+                    mamba_expand=2,
+                )
+            ),
+        ),
+        (
+            "Bamba",
+            BambaForCausalLM(
+                BambaConfig(
+                    vocab_size=64,
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_hidden_layers=2,
+                    num_attention_heads=2,
+                    num_key_value_heads=2,
+                    attn_layer_indices=[1],
+                    mamba_n_heads=4,
+                    mamba_d_head=16,
+                    mamba_n_groups=1,
+                    mamba_d_state=8,
+                    mamba_d_conv=4,
+                    mamba_expand=2,
+                    mamba_chunk_size=8,
+                )
+            ),
+        ),
+        (
+            "RWKV",
+            RwkvForCausalLM(
+                RwkvConfig(vocab_size=64, hidden_size=32, num_hidden_layers=2, attention_hidden_size=32, intermediate_size=64)
+            ),
+        ),
+        (
+            "Qwen3",
+            Qwen3ForCausalLM(
+                Qwen3Config(
+                    vocab_size=64,
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_hidden_layers=2,
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                )
+            ),
+        ),
+        (
+            "Gemma2",
+            Gemma2ForCausalLM(
+                Gemma2Config(
+                    vocab_size=64,
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_hidden_layers=2,
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                    head_dim=8,
+                )
+            ),
+        ),
     ]
 
     inp = torch.tensor([[1, 5, 9, 12]])
@@ -1032,7 +1137,9 @@ def test_ssm_hybrid_and_modern_transformer_hooks_and_conservation() -> None:
         assert tr.dla_residual_rel_error <= 0.15, f"{name} DLA conservation error too high: {tr.dla_residual_rel_error}"
 
     # OPT (ungrouped fc1/fc2 MLP) must still fail conservation check so bogus DLA is never emitted
-    opt = OPTForCausalLM(OPTConfig(vocab_size=64, hidden_size=32, ffn_dim=64, num_hidden_layers=2, num_attention_heads=4, word_embed_proj_dim=32)).eval()
+    opt = OPTForCausalLM(
+        OPTConfig(vocab_size=64, hidden_size=32, ffn_dim=64, num_hidden_layers=2, num_attention_heads=4, word_embed_proj_dim=32)
+    ).eval()
     opt_acc = ModelAccessor(opt)
     with torch.no_grad():
         opt_tr = capture_position_trace(opt, inp, target_pos=3, accessor=opt_acc)
@@ -1047,9 +1154,7 @@ def test_ssm_hybrid_and_modern_transformer_hooks_and_conservation() -> None:
 
 
 @pytest.fixture(scope="module")
-def model_b_with_added_tokens(
-    tiny_checkpoints: dict[str, Path | int], tmp_path_factory: pytest.TempPathFactory
-) -> Path:
+def model_b_with_added_tokens(tiny_checkpoints: dict[str, Path | int], tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Model B with two chat tokens (IDs 256 and 257) that Model A does not have, used in every prompt."""
     out = tmp_path_factory.mktemp("added_tokens") / "model_b_chat"
     model = LlamaForCausalLM.from_pretrained(str(tiny_checkpoints["model_b"])).eval()
@@ -1109,9 +1214,7 @@ def test_snippet_runs_when_the_prefix_has_tokens_that_model_a_lacks(
         device="cpu",
     )
     try:
-        bundle = engine.run_diff(
-            [PromptItem(id="p_oov", prompt="hello world")], sampling=SamplingConfig(max_new_tokens=2)
-        )
+        bundle = engine.run_diff([PromptItem(id="p_oov", prompt="hello world")], sampling=SamplingConfig(max_new_tokens=2))
     finally:
         engine.unload()
     snippet = generate_repro_snippet(bundle, bundle.prompts[0], token_pos=0, side="b")
@@ -1165,9 +1268,7 @@ def _spy_on_generate(model: torch.nn.Module, seen: list[tuple[object, object]]) 
 
 
 @pytest.mark.parametrize("mode", ["greedy", "sampled"])
-def test_model_generation_config_never_reaches_generate(
-    tiny_checkpoints: dict[str, Path | int], mode: str
-) -> None:
+def test_model_generation_config_never_reaches_generate(tiny_checkpoints: dict[str, Path | int], mode: str) -> None:
     """P0-2 and P1-2: `generate()` takes values from the model's own config, even when the caller passes one.
 
     On transformers 4.50 to 4.57, this turned a greedy run into a random one.
@@ -1205,9 +1306,7 @@ def test_generation_config_override_restores_peft_models(tiny_checkpoints: dict[
             had_own_attribute = "generation_config" in vars(peft_model)
             seen: list[tuple[object, object]] = []
             _spy_on_generate(base, seen)
-            _generate_one(
-                peft_model, engine.handle.tokenizer_b, [6, 7], SamplingConfig(max_new_tokens=2), torch.device("cpu")
-            )
+            _generate_one(peft_model, engine.handle.tokenizer_b, [6, 7], SamplingConfig(max_new_tokens=2), torch.device("cpu"))
             passed, during_call = seen[0]
             assert during_call is passed and passed.do_sample is False
             assert base.generation_config is own
@@ -1263,9 +1362,7 @@ def test_internals_and_rebranch_refuse_a_changed_checkpoint(
         later.unload()
 
 
-def test_failed_load_of_model_b_frees_model_a(
-    tiny_checkpoints: dict[str, Path | int], monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_failed_load_of_model_b_frees_model_a(tiny_checkpoints: dict[str, Path | int], monkeypatch: pytest.MonkeyPatch) -> None:
     """P0-4: when B does not fit, A must not stay in memory while the error is handled."""
     import difflens.engine.loader as loader
 
@@ -1329,9 +1426,7 @@ def test_out_of_memory_during_a_run_unloads_the_models(
 
 
 @pytest.mark.parametrize("sequential", [False, True])
-def test_one_bad_prompt_does_not_stop_the_run(
-    tiny_checkpoints: dict[str, Path | int], tmp_path: Path, sequential: bool
-) -> None:
+def test_one_bad_prompt_does_not_stop_the_run(tiny_checkpoints: dict[str, Path | int], tmp_path: Path, sequential: bool) -> None:
     """P1-6: for example, a chat template that rejects the system role."""
     dirs = []
     for side in ("model_a", "model_b"):
@@ -1346,9 +1441,7 @@ def test_one_bad_prompt_does_not_stop_the_run(
         dirs.append(dst)
 
     bad = PromptItem(id="bad", messages=[{"role": "system", "content": "Be brief."}])
-    good = PromptItem(
-        id="good", prompt="hello world", checks=[CheckSpec(type="regex", pattern="[unclosed", name="bad_regex")]
-    )
+    good = PromptItem(id="good", prompt="hello world", checks=[CheckSpec(type="regex", pattern="[unclosed", name="bad_regex")])
     events: list[tuple[RunProgress, object]] = []
     engine = DiffEngine(
         parse_model_ref(str(dirs[0])), parse_model_ref(str(dirs[1])), dtype="fp32", device="cpu", sequential=sequential
@@ -1478,12 +1571,12 @@ def test_dla_summary_tells_blocks_that_oppose_the_shift_from_blocks_that_cause_i
     )
 
 
-def test_read_adapter_config_checks_hf_cache_without_importing_peft(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_read_adapter_config_checks_hf_cache_without_importing_peft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Cached Hub models avoid importing peft just to check for adapter_config.json."""
     import sys
+
     import huggingface_hub
+
     from difflens.engine import loader as loader_mod
     from difflens.schemas import ModelRef
 
@@ -1512,6 +1605,7 @@ def test_read_adapter_config_checks_hf_cache_without_importing_peft(
 
 def test_batched_projection_and_two_row_dla_match_per_row(tiny_checkpoints: dict[str, Path | int]) -> None:
     """Batched residual projection and 2-row DLA match per-row projection across edge cases."""
+    from difflens.engine.diff_engine import _project_trace_data
     from difflens.engine.hooks import (
         ModelAccessor,
         capture_position_trace,
@@ -1519,7 +1613,6 @@ def test_batched_projection_and_two_row_dla_match_per_row(tiny_checkpoints: dict
         project_linear_deltas_for_tokens,
         project_to_vocab,
     )
-    from difflens.engine.diff_engine import _project_trace_data
     from difflens.engine.loader import load_model_pair
 
     ref_a = parse_model_ref(str(tiny_checkpoints["model_a"]))
@@ -1552,10 +1645,12 @@ def test_batched_projection_and_two_row_dla_match_per_row(tiny_checkpoints: dict
 
             # Fallback path when lm_head is wrapped (non-plain nn.Linear)
             orig_head = acc.lm_head
+
             class _WrappedHead(torch.nn.Module):
                 def __init__(self, inner: torch.nn.Module) -> None:
                     super().__init__()
                     self.inner = inner
+
                 def forward(self, x: torch.Tensor) -> torch.Tensor:
                     return self.inner(x)
 
@@ -1708,9 +1803,11 @@ def test_forward_completion_logits_with_logits_to_keep_matches_full_forward_on_c
             ):
                 got = _forward_completion_logits(model, prompt_ids, comp_ids, torch.device("cpu"))
                 with torch.no_grad():
-                    full = model(input_ids=torch.tensor([prompt_ids + comp_ids]), use_cache=False).logits[
-                        0, len(prompt_ids) - 1 : len(prompt_ids) - 1 + len(comp_ids), :
-                    ].float()
+                    full = (
+                        model(input_ids=torch.tensor([prompt_ids + comp_ids]), use_cache=False)
+                        .logits[0, len(prompt_ids) - 1 : len(prompt_ids) - 1 + len(comp_ids), :]
+                        .float()
+                    )
                 assert torch.equal(got, full)
 
             # On MPS (when available), short completions (<= 8) AND long completions (>= 16) are bit-identical
@@ -1725,9 +1822,12 @@ def test_forward_completion_logits_with_logits_to_keep_matches_full_forward_on_c
                     ):
                         got_m = _forward_completion_logits(model_mps, prompt_ids, comp_ids, mps_dev)
                         with torch.no_grad():
-                            full_m = model_mps(
-                                input_ids=torch.tensor([prompt_ids + comp_ids], device=mps_dev), use_cache=False
-                            ).logits[0, len(prompt_ids) - 1 : len(prompt_ids) - 1 + len(comp_ids), :].float().cpu()
+                            full_m = (
+                                model_mps(input_ids=torch.tensor([prompt_ids + comp_ids], device=mps_dev), use_cache=False)
+                                .logits[0, len(prompt_ids) - 1 : len(prompt_ids) - 1 + len(comp_ids), :]
+                                .float()
+                                .cpu()
+                            )
                         assert torch.equal(got_m, full_m)
                 finally:
                     model.to("cpu")
@@ -1747,9 +1847,11 @@ def test_forward_completion_logits_with_logits_to_keep_matches_full_forward_on_c
             prompt_ids, comp_ids = [1, 2, 3, 4, 5, 6], [7, 8, 9, 10]
             fallback = _forward_completion_logits(wrapped, prompt_ids, comp_ids, torch.device("cpu"))
             with torch.no_grad():
-                full_short = model(input_ids=torch.tensor([prompt_ids + comp_ids]), use_cache=False).logits[
-                    0, len(prompt_ids) - 1 : len(prompt_ids) - 1 + len(comp_ids), :
-                ].float()
+                full_short = (
+                    model(input_ids=torch.tensor([prompt_ids + comp_ids]), use_cache=False)
+                    .logits[0, len(prompt_ids) - 1 : len(prompt_ids) - 1 + len(comp_ids), :]
+                    .float()
+                )
             assert torch.equal(fallback, full_short)
     finally:
         handle.unload()
@@ -1773,9 +1875,7 @@ def test_chunked_token_diffs_rounding_and_binary_search_segment_mapping(
     lb[19, 1] = float("inf")
     ids = [i % v_a for i in range(n_tok)]
 
-    diffs, has_nf, nf_side = _compute_lockstep_token_diffs_with_health(
-        ids, la, lb, tok, tok, "b", ThresholdConfig()
-    )
+    diffs, has_nf, nf_side = _compute_lockstep_token_diffs_with_health(ids, la, lb, tok, tok, "b", ThresholdConfig())
     assert len(diffs) == n_tok
     assert has_nf is True and nf_side == "both"
     assert diffs[5].kl == 100.0 and diffs[19].kl == 100.0
@@ -1794,9 +1894,18 @@ def test_chunked_token_diffs_rounding_and_binary_search_segment_mapping(
     segs_ref = segment_completion(decoded)
     tds_fast = [
         TokenDiff(
-            pos=i, token_id=tid, token_text="", kl=round(0.1 * (i + 1), 3),
-            prob_a=0.5, prob_b=0.5, top1_id_a=tid, top1_text_a="", top1_prob_a=0.5,
-            top1_id_b=tid, top1_text_b="", top1_prob_b=0.5,
+            pos=i,
+            token_id=tid,
+            token_text="",
+            kl=round(0.1 * (i + 1), 3),
+            prob_a=0.5,
+            prob_b=0.5,
+            top1_id_a=tid,
+            top1_text_a="",
+            top1_prob_a=0.5,
+            top1_id_b=tid,
+            top1_text_b="",
+            top1_prob_b=0.5,
         )
         for i, tid in enumerate(sample_ids)
     ]
@@ -1834,7 +1943,10 @@ def test_segment_mapping_fuzz_exact_for_byte_level_and_byte_fallback_tokenizers(
     """Segment mapping matches exact prefix decoding across both ByteLevel (fast path) and ByteFallback (exact path)."""
     import copy
     import random
-    from tokenizers import Tokenizer as HFTokenizer, decoders, models, pre_tokenizers
+
+    from tokenizers import Tokenizer as HFTokenizer
+    from tokenizers import decoders, models, pre_tokenizers
+
     from difflens.checks import segment_completion
     from difflens.engine.diff_engine import (
         _is_monotonic_byte_level_tokenizer,
@@ -1853,9 +1965,18 @@ def test_segment_mapping_fuzz_exact_for_byte_level_and_byte_fallback_tokenizers(
             segs = segment_completion(tok.decode(ids, skip_special_tokens=True))
             tds = [
                 TokenDiff(
-                    pos=i, token_id=tid, token_text="", kl=round(rng.random(), 6),
-                    prob_a=0.5, prob_b=0.5, top1_id_a=0, top1_text_a="", top1_prob_a=0.5,
-                    top1_id_b=0, top1_text_b="", top1_prob_b=0.5,
+                    pos=i,
+                    token_id=tid,
+                    token_text="",
+                    kl=round(rng.random(), 6),
+                    prob_a=0.5,
+                    prob_b=0.5,
+                    top1_id_a=0,
+                    top1_text_a="",
+                    top1_prob_a=0.5,
+                    top1_id_b=0,
+                    top1_text_b="",
+                    top1_prob_b=0.5,
                 )
                 for i, tid in enumerate(ids)
             ]
@@ -1878,9 +1999,9 @@ def test_segment_mapping_fuzz_exact_for_byte_level_and_byte_fallback_tokenizers(
     bl_tk.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     bl_tk.decoder = decoders.ByteLevel()
     bl_tok = PreTrainedTokenizerFast(tokenizer_object=bl_tk, eos_token="</s>", clean_up_tokenization_spaces=False)
-    bl_chunks = [
-        [bl_vocab[w]] for w in ("hello", "world", "<think>", "</think>", "<tool_call>", "</tool_call>", "</s>")
-    ] + [bl_tok.encode(ch, add_special_tokens=False) for ch in ("日", "😀", "é", "語", " ")]
+    bl_chunks = [[bl_vocab[w]] for w in ("hello", "world", "<think>", "</think>", "<tool_call>", "</tool_call>", "</s>")] + [
+        bl_tok.encode(ch, add_special_tokens=False) for ch in ("日", "😀", "é", "語", " ")
+    ]
     _run_fuzz(bl_tok, bl_chunks, n_cases=400, expect_fast=True)
 
     # 2. Llama/Mistral-style ByteFallback tokenizer (must use exact fallback; prefixes shrink on UTF-8 collapse)
@@ -1893,9 +2014,11 @@ def test_segment_mapping_fuzz_exact_for_byte_level_and_byte_fallback_tokenizers(
         [decoders.Replace("▁", " "), decoders.ByteFallback(), decoders.Fuse(), decoders.Strip(" ", 1, 0)]
     )
     bf_tok = PreTrainedTokenizerFast(tokenizer_object=bf_tk, eos_token="</s>", clean_up_tokenization_spaces=False)
-    bf_chunks = [[bf_vocab[w]] for w in bf_words] + [
-        [bf_vocab[f"<0x{b:02X}>"] for b in ch.encode("utf-8")] for ch in ("日", "😀", "é", "語", "ẞ")
-    ] + [[bf_vocab[f"<0x{b:02X}>"] for b in "😀".encode("utf-8")[:2]]]
+    bf_chunks = (
+        [[bf_vocab[w]] for w in bf_words]
+        + [[bf_vocab[f"<0x{b:02X}>"] for b in ch.encode("utf-8")] for ch in ("日", "😀", "é", "語", "ẞ")]
+        + [[bf_vocab[f"<0x{b:02X}>"] for b in "😀".encode()[:2]]]
+    )
     _run_fuzz(bf_tok, bf_chunks, n_cases=400, expect_fast=False)
 
 
@@ -2136,6 +2259,7 @@ def test_hub_download_progress_fake_client_xet_throttling_lora_offline_and_error
 ) -> None:
     """Fake hub client tests aggregate byte progress (HTTP & xet), unknown totals, LoRA+base, offline, and errors."""
     import json
+
     import difflens.engine.hub_download as hd_mod
     import difflens.engine.loader as loader_mod
     from difflens.engine.hub_download import RepoFileEntry, ensure_side_downloaded
@@ -2346,9 +2470,7 @@ def test_hub_download_progress_fake_client_xet_throttling_lora_offline_and_error
     monkeypatch.setattr(
         hd_mod,
         "ensure_side_downloaded",
-        lambda ref, on_progress, **kw: (on_progress(50, 100), on_progress(100, 100), True)[-1]
-        if ref.path == "org/a"
-        else False,
+        lambda ref, on_progress, **kw: (on_progress(50, 100), on_progress(100, 100), True)[-1] if ref.path == "org/a" else False,
     )
     loader_mod.load_model_pair(
         ModelRef(raw="org/a", kind="hf_hub", path="org/a"),
@@ -2392,7 +2514,9 @@ def test_hub_download_progress_fake_client_xet_throttling_lora_offline_and_error
             super().__init__(repos)
             self._dl_error = dl_error
 
-        def hf_hub_download(self, repo_id: str, filename: str, *, revision: str | None = None, tqdm_class: type[Any] | None = None) -> str:
+        def hf_hub_download(
+            self, repo_id: str, filename: str, *, revision: str | None = None, tqdm_class: type[Any] | None = None
+        ) -> str:
             raise self._dl_error
 
     client_dl_fail = _FailingDownloadClient(repos_xet, RuntimeError("mirror file error"))

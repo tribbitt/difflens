@@ -24,7 +24,7 @@ def get_smoke_pack() -> list[PromptItem]:
             id="g2",
             tag="guard",
             category="json",
-            prompt='Output a JSON array of 3 prime numbers greater than 10. Output raw JSON only.',
+            prompt="Output a JSON array of 3 prime numbers greater than 10. Output raw JSON only.",
             checks=[
                 CheckSpec(type="json", name="json_valid"),
                 CheckSpec(type="stop_reason", disallow=["max_tokens", "loop"], name="clean_stop"),

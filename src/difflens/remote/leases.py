@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -13,10 +12,12 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 try:
     import fcntl
@@ -42,8 +43,7 @@ class LeaseConflictError(RuntimeError):
         holder_owner = holder.get("owner", "unknown")
         holder_pid = holder.get("pid", "unknown")
         super().__init__(
-            f"GPU lease '{gpu_key}' is currently held by run '{holder_run}' "
-            f"(owner={holder_owner}, pid={holder_pid})."
+            f"GPU lease '{gpu_key}' is currently held by run '{holder_run}' (owner={holder_owner}, pid={holder_pid})."
         )
 
 

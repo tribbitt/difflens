@@ -31,8 +31,8 @@ from difflens.export_html import export_run_html
 from difflens.schemas import (
     Annotation,
     CheckOutcome,
-    CheckSpec,
     CheckpointInspectInfo,
+    CheckSpec,
     CoverageSummary,
     ExecutionPlan,
     GpuInfo,
@@ -259,9 +259,7 @@ def _make_rich_bundle(run_id: str = "run_test01", *, include_xss_payload: bool =
         ),
         noise_floor_kl=0.01,
         prompts=[p1, p2],
-        annotations=[
-            Annotation(prompt_id="g1", label="regression", note="Preamble broke JSON output", author="tester")
-        ],
+        annotations=[Annotation(prompt_id="g1", label="regression", note="Preamble broke JSON output", author="tester")],
     )
 
 
@@ -292,7 +290,14 @@ def _write_fake_checkpoint(path: Path) -> None:
 def _write_results_pair(tmp_path: Path, *, with_regression: bool = True, huge_text: bool = False) -> tuple[Path, Path]:
     filler = (" word" * 1200) if huge_text else ""
     rows_a = [
-        {"id": "g1", "tag": "guard", "prompt": "Return JSON", "output": '{"ok": true}' + filler, "passed": True, "stop_reason": "eos"},
+        {
+            "id": "g1",
+            "tag": "guard",
+            "prompt": "Return JSON",
+            "output": '{"ok": true}' + filler,
+            "passed": True,
+            "stop_reason": "eos",
+        },
         {"id": "g2", "tag": "guard", "prompt": "Say hi", "output": "hi" + filler, "passed": True, "stop_reason": "eos"},
         {"id": "g3", "tag": "guard", "prompt": "Compute 2+2", "output": "4" + filler, "passed": True, "stop_reason": "eos"},
         {"id": "g4", "tag": "guard", "prompt": "Color", "output": "blue" + filler, "passed": True, "stop_reason": "eos"},
@@ -546,9 +551,7 @@ def test_cli_diff_plan_from_run_async_and_cross_host(tmp_path: Path, monkeypatch
     assert json.loads(res_wt.stdout)["status"] == "completed"
 
 
-def test_cli_show_lens_snippet_annotate_pin_export_doctor_skill(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cli_show_lens_snippet_annotate_pin_export_doctor_skill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "home"
     monkeypatch.setenv("DIFFLENS_HOME", str(home))
     store = RunStore(home=home)
@@ -857,9 +860,7 @@ def test_cli_show_rich_markup_escaping(tmp_path: Path, monkeypatch: pytest.Monke
         assert res.exit_code == EXIT_OK, f"Failed for {args}: {res.output}"
 
 
-def test_cli_show_full_and_lens_json_untrusted_wrappers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cli_show_full_and_lens_json_untrusted_wrappers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """P1-15: show --full --json and show <token_ref> --lens --json wrap all untrusted strings."""
     home = tmp_path / "home"
     monkeypatch.setenv("DIFFLENS_HOME", str(home))
@@ -904,9 +905,7 @@ def test_cli_show_full_and_lens_json_untrusted_wrappers(
     assert layer1["top_demoted_token"]["untrusted_model_output"] == '{"city":'
 
 
-def test_cli_max_guard_regressions_threshold_and_non_finite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cli_max_guard_regressions_threshold_and_non_finite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """P1-11: --fail-on-regression honors thresholds.max_guard_regressions and non_finite_prompts."""
     monkeypatch.setenv("DIFFLENS_HOME", str(tmp_path / "home"))
     pa, pb = _write_results_pair(tmp_path, with_regression=True)
@@ -934,9 +933,7 @@ def test_cli_max_guard_regressions_threshold_and_non_finite(
     assert r_fail.exit_code == EXIT_REGRESSION_BREACH
 
 
-def test_cli_json_errors_never_dump_traceback_and_oom_exits_11(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cli_json_errors_never_dump_traceback_and_oom_exits_11(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """P1-12: --json emits StructuredError JSON on missing suite / OOM / LeaseConflictError."""
     import difflens.preflight as preflight_mod
 
@@ -983,9 +980,7 @@ def test_cli_json_errors_never_dump_traceback_and_oom_exits_11(
     assert oom_data["error"]["error_code"] == "OUT_OF_MEMORY"
 
 
-def test_cli_wait_fail_on_regression_and_infra_exit_codes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cli_wait_fail_on_regression_and_infra_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """P1-13: wait --fail-on-regression exits 10 on breach, 11 on infra error, 1 on runtime error."""
     import difflens.jobs as jobs_mod
 
@@ -1048,9 +1043,7 @@ def test_cli_wait_fail_on_regression_and_infra_exit_codes(
     assert r_rt.exit_code == EXIT_RUNTIME_ERROR
 
 
-def test_cli_force_yaml_sampling_preflight_plan_lease_and_remote_restore(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cli_force_yaml_sampling_preflight_plan_lease_and_remote_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """P0-4, P0-5, P0-7, P1-5, P1-17: --force, fp_a/fp_b, YAML sampling, plan resolution, lease, remote restore."""
     import difflens.jobs as jobs_mod
     import difflens.preflight as preflight_mod
@@ -1168,9 +1161,7 @@ def test_cli_force_yaml_sampling_preflight_plan_lease_and_remote_restore(
     assert saved.preflight is not None
 
 
-def test_cli_and_api_pin_and_from_run_preserve_original_prompt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cli_and_api_pin_and_from_run_preserve_original_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """P0-6: pin and --from-run rebuild prompts from original_prompt preserving checks & messages."""
     home = tmp_path / "home"
     monkeypatch.setenv("DIFFLENS_HOME", str(home))
@@ -1227,11 +1218,17 @@ def test_cli_and_api_pin_and_from_run_preserve_original_prompt(
     # and a broken one is refused with the reason and writes nothing.
     headers = {"X-DiffLens-Token": "tok_pin_123456789012345678901234"}
     regex_jsonl = tmp_path / "regex_pinned.jsonl"
-    r_ok = client.post("/api/runs/run_orig01/pin", headers=headers, json={"prompt_id": "g1", "suite_path": str(regex_jsonl), "check": r"regex:(?i)\Atokyo\Z"})
+    r_ok = client.post(
+        "/api/runs/run_orig01/pin",
+        headers=headers,
+        json={"prompt_id": "g1", "suite_path": str(regex_jsonl), "check": r"regex:(?i)\Atokyo\Z"},
+    )
     assert r_ok.status_code == 200, r_ok.text
     assert json.loads(regex_jsonl.read_text(encoding="utf-8").splitlines()[0])["checks"][-1]["pattern"] == r"(?i)\Atokyo\Z"
     bad_jsonl = tmp_path / "bad_pinned.jsonl"
-    r_bad = client.post("/api/runs/run_orig01/pin", headers=headers, json={"prompt_id": "g1", "suite_path": str(bad_jsonl), "check": "regex:["})
+    r_bad = client.post(
+        "/api/runs/run_orig01/pin", headers=headers, json={"prompt_id": "g1", "suite_path": str(bad_jsonl), "check": "regex:["}
+    )
     assert r_bad.status_code == 400
     assert "This pattern does not work" in r_bad.json()["detail"]
     assert not bad_jsonl.exists()
@@ -1247,9 +1244,7 @@ def test_cli_and_api_pin_and_from_run_preserve_original_prompt(
     assert (loose["type"], loose["value"]) == ("contains", "contians:4")
 
 
-def test_api_p2_8_error_codes_and_engine_cache_key_and_sse_zombie(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_api_p2_8_error_codes_and_engine_cache_key_and_sse_zombie(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """P1-2, P1-19, P1-20, P1-21, P1-17, P2-8: API 401/400/404/502 handling, cache key, lazy attach, SSE zombie."""
     import difflens.jobs as jobs_mod
     import difflens.remote.ssh as ssh_mod
@@ -1454,9 +1449,7 @@ def test_api_p2_8_error_codes_and_engine_cache_key_and_sse_zombie(
     assert "WORKER_EXITED_UNEXPECTEDLY" in body
 
 
-def test_b1_b2_b3_run_summary_outcomes_prefs_and_recent_models(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_b1_b2_b3_run_summary_outcomes_prefs_and_recent_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = RunStore(home=tmp_path / "difflens_home")
     bundle = _make_rich_bundle("run_b1test")
     ckpt_a = tmp_path / "ckpt_a"
@@ -1608,7 +1601,11 @@ def test_model_list_has_each_model_once_and_finds_neighbors(model_client: tuple[
     models = {m["ref"]: m for m in client.get("/api/models/recent").json()["models"]}
     # The cache folder of the run has its Hugging Face name, which an adapter also uses for its base.
     assert set(models) == {
-        "org/base", "h100:runs/a", str(run_dir / "checkpoint-500"), str(run_dir / "checkpoint-1000"), str(adapter),
+        "org/base",
+        "h100:runs/a",
+        str(run_dir / "checkpoint-500"),
+        str(run_dir / "checkpoint-1000"),
+        str(adapter),
     }
     assert models["org/base"]["path"] == str(snapshot.resolve())
     assert models["org/base"]["last_used"] == bundle.created_at
@@ -1736,10 +1733,13 @@ def test_describe_file_says_what_a_run_would_reject(model_client: tuple[TestClie
     assert "nope" in describe("suite", "check.jsonl", '{"id": "a", "prompt": "x", "checks": ["nope"]}\n')["problem"]
     assert describe("suite", "row.json", '[{"prompt": "x"}]')["problem"].startswith("id: ")
     assert describe("suite", "plain.yaml", "sampling: {k: 1}\n")["note"] == "Uses the built-in prompts"
-    assert "gone.jsonl" in client.get(
-        "/api/files/describe",
-        params={"kind": "suite", "path": str(_write_text(tmp_path / "names.yaml", "suite: gone.jsonl\n"))},
-    ).json()["problem"]
+    assert (
+        "gone.jsonl"
+        in client.get(
+            "/api/files/describe",
+            params={"kind": "suite", "path": str(_write_text(tmp_path / "names.yaml", "suite: gone.jsonl\n"))},
+        ).json()["problem"]
+    )
     assert describe("suite", "empty.jsonl", "")["problem"] == "The file has no rows."
     assert describe("suite", "notes.txt", "x")["problem"].startswith("Unsupported suite file format")
     assert describe("suite", "bytes.jsonl", b"\xff\xfe\x00")["problem"] == "The file is not UTF-8 text."
@@ -1752,7 +1752,10 @@ def test_describe_file_says_what_a_run_would_reject(model_client: tuple[TestClie
     assert (results["count"], results["note"], results["problem"]) == (2, "1 without an output", None)
     assert "line 1" in describe("results", "eval-broken.jsonl", "nope\n")["problem"]
     assert client.get("/api/files/describe", params={"kind": "other", "path": "x"}).status_code == 422
-    assert client.get("/api/files/describe", params={"kind": "suite", "path": "x"}, headers={"X-DiffLens-Token": "x"}).status_code == 401
+    assert (
+        client.get("/api/files/describe", params={"kind": "suite", "path": "x"}, headers={"X-DiffLens-Token": "x"}).status_code
+        == 401
+    )
 
 
 def _write_text(path: Path, text: str) -> Path:
@@ -1928,7 +1931,14 @@ def test_cli_show_unknown_ref_fails(cli_store: RunStore, ref: str, suggested: st
 
 def test_cli_errors_share_one_envelope(cli_store: RunStore, tmp_path: Path) -> None:
     cli_store.save_run(_make_rich_bundle("run_env"))
-    for args in (["show", "nope"], ["status", "nope"], ["wait", "nope"], ["export", "nope"], ["annotate", "nope", "g1"], ["pin", "nope", "g1"]):
+    for args in (
+        ["show", "nope"],
+        ["status", "nope"],
+        ["wait", "nope"],
+        ["export", "nope"],
+        ["annotate", "nope", "g1"],
+        ["pin", "nope", "g1"],
+    ):
         code, data = _invoke_json(*args)
         assert code == EXIT_RUNTIME_ERROR, args
         _assert_error(data, "RUN_NOT_FOUND")
@@ -1979,7 +1989,9 @@ def test_cli_wait_failed_run_keeps_remedies(cli_store: RunStore) -> None:
     assert data["run_id"] == "run_oom" and data["status"] == "failed"
 
 
-def test_cli_check_is_never_ok_and_unsafe(cli_store: RunStore, fake_gpu: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_check_is_never_ok_and_unsafe(
+    cli_store: RunStore, fake_gpu: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
     ckpt = tmp_path / "ckpt"
     _write_fake_checkpoint(ckpt)
@@ -2043,7 +2055,9 @@ def _make_deep_internals(
         inflection_layer=split,
         inflection_summary=summary,
         residual_shift=[LayerResidualPoint(layer=i, norm_a=1.0, norm_b=1.0, l2_delta=float(i)) for i in range(n)],
-        block_dla=[LayerDLAPoint(layer=i, attn_delta_logit=0.0, mlp_delta_logit=t, total_delta_logit=t) for i, t in enumerate(totals)],
+        block_dla=[
+            LayerDLAPoint(layer=i, attn_delta_logit=0.0, mlp_delta_logit=t, total_delta_logit=t) for i, t in enumerate(totals)
+        ],
         dla_summary=f"Peak: L{n - 1} MLP (16% of logit shift)",
         peak_layer_band=[n - 1],
     )
@@ -2055,7 +2069,18 @@ def test_cli_lens_json_is_bounded_and_full_is_complete(cli_store: RunStore) -> N
     pairs = (
         [(3.0, 3.0 + 0.1 * i) for i in range(14)]
         + [(3.0, 5.8), (4.4, 7.3), (5.2, 8.9), (5.6, 9.4), (3.7, 10.2), (3.7, 9.2)]
-        + [(-1.3, 8.8), (-5.7, 9.9), (-6.8, 9.2), (-5.8, 8.4), (-7.3, 9.2), (-7.2, 10.7), (-7.8, 11.5), (-4.6, 12.1), (-4.9, 11.1), (-2.1, 9.8)]
+        + [
+            (-1.3, 8.8),
+            (-5.7, 9.9),
+            (-6.8, 9.2),
+            (-5.8, 8.4),
+            (-7.3, 9.2),
+            (-7.2, 10.7),
+            (-7.8, 11.5),
+            (-4.6, 12.1),
+            (-4.9, 11.1),
+            (-2.1, 9.8),
+        ]
     )
     bundle.prompts[0].internals = {
         "g1.b.t1": _make_deep_internals(pairs, summary="Flat L0-L20 -> Splits at L21 (+5.50 logit)", split=21)
@@ -2115,11 +2140,13 @@ def test_old_runs_get_the_same_inflection_as_new_runs() -> None:
     for _ in range(300):
         scale = rng.choice([0.1, 1.0, 20.0])
         pairs = [(rng.uniform(-scale, scale), rng.uniform(-scale, scale)) for _ in range(rng.randint(1, 12))]
-        old_summary = rng.choice([
-            "Flat L0 -> Splits at L1 (+1.00 logit)",
-            "Not flat L0-L1 (gap up to 1.00) -> Splits at L2 (gap +2.00 logit)",
-            "No meaningful split: the largest gap is +0.20 logit at L0",
-        ])
+        old_summary = rng.choice(
+            [
+                "Flat L0 -> Splits at L1 (+1.00 logit)",
+                "Not flat L0-L1 (gap up to 1.00) -> Splits at L2 (gap +2.00 logit)",
+                "No meaningful split: the largest gap is +0.20 logit at L0",
+            ]
+        )
         cached = _make_deep_internals(pairs, summary=old_summary, split=0)
         assert _describe_inflection(cached) == summarize_inflection(cached.delta_logit_lens)
 
@@ -2230,10 +2257,18 @@ def test_cli_from_run_preserves_distinct_lora_bases_ssh_hub_revisions_and_explic
     _invoke_json("diff", "--from-run", "run_ssh_loras", "--plan")
     [(ref_a, ref_b, base_kw)] = checked
     assert (ref_a.kind, ref_a.host, ref_a.path, ref_a.base_model, ref_a.is_lora) == (
-        "ssh", "h100", "runs/lora_a", "h100:runs/base_a", True
+        "ssh",
+        "h100",
+        "runs/lora_a",
+        "h100:runs/base_a",
+        True,
     )
     assert (ref_b.kind, ref_b.host, ref_b.path, ref_b.base_model, ref_b.is_lora) == (
-        "ssh", "h100", "runs/lora_b", "h100:runs/base_b", True
+        "ssh",
+        "h100",
+        "runs/lora_b",
+        "h100:runs/base_b",
+        True,
     )
     assert base_kw is None
 
@@ -2357,7 +2392,9 @@ def api_client(api_store: RunStore) -> TestClient:
     return client
 
 
-def test_api_bad_input_returns_4xx(api_store: RunStore, api_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_api_bad_input_returns_4xx(
+    api_store: RunStore, api_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """P1-13: each of these requests returned a plain 500."""
     api_store.save_run(_make_rich_bundle("run_bad"))
     pa, pb = _write_results_pair(tmp_path)

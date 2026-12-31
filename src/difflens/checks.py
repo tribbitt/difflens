@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import json
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -153,9 +153,7 @@ def normalize_token_internals_inflection(
     """Return `(inflection_layer, largest_step_layer, summary)`, upgrading legacy runs via `summarize_inflection`."""
     eff_a = internals.num_layers_a if internals.num_layers_a is not None else num_layers_a
     eff_b = internals.num_layers_b if internals.num_layers_b is not None else num_layers_b
-    mismatch = bool(internals.layer_count_mismatch) or (
-        eff_a is not None and eff_b is not None and eff_a != eff_b
-    )
+    mismatch = bool(internals.layer_count_mismatch) or (eff_a is not None and eff_b is not None and eff_a != eff_b)
     if not is_legacy_inflection(internals, layer_count_mismatch=mismatch):
         return internals.inflection_layer, internals.largest_step_layer, internals.inflection_summary
 
@@ -173,23 +171,13 @@ def normalize_token_internals_inflection(
 
 def normalize_bundle_inflection(bundle: RunBundle) -> RunBundle:
     """Upgrade legacy `TokenInternals` inflection fields on load so GUI, CLI, and old runs agree."""
-    preflight_a = (
-        bundle.preflight.model_a.num_hidden_layers
-        if (bundle.preflight and bundle.preflight.model_a)
-        else None
-    )
-    preflight_b = (
-        bundle.preflight.model_b.num_hidden_layers
-        if (bundle.preflight and bundle.preflight.model_b)
-        else None
-    )
+    preflight_a = bundle.preflight.model_a.num_hidden_layers if (bundle.preflight and bundle.preflight.model_a) else None
+    preflight_b = bundle.preflight.model_b.num_hidden_layers if (bundle.preflight and bundle.preflight.model_b) else None
     for prompt in bundle.prompts:
         for ti in prompt.internals.values():
             eff_a = ti.num_layers_a if ti.num_layers_a is not None else preflight_a
             eff_b = ti.num_layers_b if ti.num_layers_b is not None else preflight_b
-            mismatch = bool(ti.layer_count_mismatch) or (
-                eff_a is not None and eff_b is not None and eff_a != eff_b
-            )
+            mismatch = bool(ti.layer_count_mismatch) or (eff_a is not None and eff_b is not None and eff_a != eff_b)
             if not is_legacy_inflection(ti, layer_count_mismatch=mismatch):
                 continue
             if ti._legacy_inflection is None:
@@ -208,9 +196,7 @@ def normalize_bundle_inflection(bundle: RunBundle) -> RunBundle:
                 ti.num_layers_b = eff_b
             if mismatch:
                 ti.layer_count_mismatch = True
-            split, step_layer, summary = normalize_token_internals_inflection(
-                ti, num_layers_a=eff_a, num_layers_b=eff_b
-            )
+            split, step_layer, summary = normalize_token_internals_inflection(ti, num_layers_a=eff_a, num_layers_b=eff_b)
             ti.inflection_layer = split
             ti.largest_step_layer = step_layer
             ti.inflection_summary = summary
@@ -250,14 +236,14 @@ def detect_loop(
     if not text:
         return False
 
-    tail = text[-min(len(text), 1200):]
+    tail = text[-min(len(text), 1200) :]
     n = len(tail)
 
     # 1. Exact character-level repeated suffix at the tail (>= 96 chars by default)
     has_md_table = bool(_MD_TABLE_SEP_RE.search(tail))
     if n >= min_phrase_chars * min_repeats:
         for period in range(min_phrase_chars, min(220, n // min_repeats) + 1):
-            unit = tail[n - period:]
+            unit = tail[n - period :]
             if not unit.strip():
                 continue
             repeats = 1
@@ -653,9 +639,7 @@ def load_prompts_from_jsonl(jsonl_path: Path, named_checks: dict[str, CheckSpec]
         try:
             row = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"Invalid JSON in '{jsonl_path}' at line {idx} (column {exc.colno}): {exc.msg}"
-            ) from exc
+            raise ValueError(f"Invalid JSON in '{jsonl_path}' at line {idx} (column {exc.colno}): {exc.msg}") from exc
         if not isinstance(row, dict):
             raise ValueError(f"Line {idx} of {jsonl_path} is not a JSON object.")
         pid = str(row.get("id") or f"p{idx}")
@@ -716,9 +700,7 @@ def load_suite(path: str | Path | None) -> tuple[list[PromptItem], DiffLensConfi
         try:
             raw = json.loads(p.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"Invalid JSON in '{p}' at line {exc.lineno} (column {exc.colno}): {exc.msg}"
-            ) from exc
+            raise ValueError(f"Invalid JSON in '{p}' at line {exc.lineno} (column {exc.colno}): {exc.msg}") from exc
         rows = raw if isinstance(raw, list) else raw.get("prompts", [])
         items = [PromptItem.model_validate(r) for r in rows]
         return items, None, str(p)

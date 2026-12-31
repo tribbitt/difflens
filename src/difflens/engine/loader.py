@@ -6,9 +6,10 @@ import gc
 import json
 import threading
 import traceback
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
@@ -57,7 +58,7 @@ def resolve_dtype(dtype: str, device: torch.device) -> torch.dtype:
     """
     key = (dtype or "auto").strip().lower()
     if key.startswith("torch."):
-        key = key[len("torch."):]
+        key = key[len("torch.") :]
     if key in {"bf16", "bfloat16"}:
         return torch.bfloat16
     if key in {"fp16", "float16"}:
@@ -492,9 +493,7 @@ def _peft_from_pretrained_verified(
         except TypeError:
             peft_model = PeftModel.from_pretrained(base_model, adapter_path, **kwargs)
     except RuntimeError as exc:
-        raise RuntimeError(
-            f"LoRA adapter keys failed to load for '{adapter_name}' from '{adapter_path}': {exc}"
-        ) from exc
+        raise RuntimeError(f"LoRA adapter keys failed to load for '{adapter_name}' from '{adapter_path}': {exc}") from exc
 
     _verify_lora_adapter_loaded(peft_model, adapter_path, adapter_name, revision=revision)
     return peft_model
@@ -525,9 +524,7 @@ def _peft_load_adapter_verified(
         except TypeError:
             load_result = peft_model.load_adapter(adapter_path, **kwargs)
     except RuntimeError as exc:
-        raise RuntimeError(
-            f"LoRA adapter keys failed to load for '{adapter_name}' from '{adapter_path}': {exc}"
-        ) from exc
+        raise RuntimeError(f"LoRA adapter keys failed to load for '{adapter_name}' from '{adapter_path}': {exc}") from exc
 
     _verify_lora_adapter_loaded(
         peft_model,
@@ -581,8 +578,7 @@ def _load_single_model(
         base_src = _resolve_lora_base(ref)
         if not base_src:
             raise ValueError(
-                f"LoRA checkpoint '{ref.raw}' does not specify base_model_name_or_path; "
-                "pass an explicit base_model."
+                f"LoRA checkpoint '{ref.raw}' does not specify base_model_name_or_path; pass an explicit base_model."
             )
         base_rev = _resolve_lora_base_revision(ref)
         base_model = _from_pretrained_causal_lm(
@@ -658,7 +654,7 @@ def _tag_load_side(side: Literal["a", "b"] | None) -> Iterator[None]:
     except BaseException as exc:
         if side in ("a", "b") and getattr(exc, "_difflens_side", None) is None:
             try:
-                setattr(exc, "_difflens_side", side)
+                exc._difflens_side = side
             except Exception:
                 pass
         raise
@@ -694,13 +690,9 @@ class ModelHandle:
         self._lock = threading.RLock()
 
         with _tag_load_side("a"):
-            self.tokenizer_a: PreTrainedTokenizerBase = load_tokenizer(
-                ref_a, trust_remote_code=trust_remote_code
-            )
+            self.tokenizer_a: PreTrainedTokenizerBase = load_tokenizer(ref_a, trust_remote_code=trust_remote_code)
         with _tag_load_side("b"):
-            self.tokenizer_b: PreTrainedTokenizerBase = load_tokenizer(
-                ref_b, trust_remote_code=trust_remote_code
-            )
+            self.tokenizer_b: PreTrainedTokenizerBase = load_tokenizer(ref_b, trust_remote_code=trust_remote_code)
 
         self._model_a: nn.Module | None = None
         self._model_b: nn.Module | None = None
@@ -757,9 +749,7 @@ class ModelHandle:
 
         assert self._shared_base_source is not None
         base_side: Literal["a", "b"] | None = (
-            "a"
-            if self._lora_mode == "base_vs_lora"
-            else ("b" if self._lora_mode == "lora_vs_base" else None)
+            "a" if self._lora_mode == "base_vs_lora" else ("b" if self._lora_mode == "lora_vs_base" else None)
         )
         self._notify_load_side(base_side)
         with _tag_load_side(base_side):
@@ -847,9 +837,7 @@ class ModelHandle:
                     with torch.no_grad(), peft_model.disable_adapter():
                         yield peft_model
                 else:
-                    adapter_name = (
-                        _ADAPTER_B if (self._lora_mode == "base_vs_lora" or side == "b") else _ADAPTER_A
-                    )
+                    adapter_name = _ADAPTER_B if (self._lora_mode == "base_vs_lora" or side == "b") else _ADAPTER_A
                     peft_model.set_adapter(adapter_name)
                     with torch.no_grad():
                         yield peft_model

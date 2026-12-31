@@ -44,7 +44,6 @@ from difflens.specs import (
     parse_model_ref,
 )
 
-
 # ---------------------------------------------------------------------------
 # Helpers to build synthetic checkpoints on disk (zero VRAM, milliseconds)
 # ---------------------------------------------------------------------------
@@ -154,9 +153,7 @@ def _make_lora_ckpt(
             },
         }
         hdr_bytes = json.dumps(header).encode("utf-8")
-        (ckpt_dir / "adapter_model.safetensors").write_bytes(
-            struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + b_a + b_b
-        )
+        (ckpt_dir / "adapter_model.safetensors").write_bytes(struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + b_a + b_b)
     else:
         save_file(
             {
@@ -299,9 +296,7 @@ def test_active_lora_hot_swap_execution_plan_and_base_mismatch(tmp_path: Path) -
     lora_active = _make_lora_ckpt(
         tmp_path / "lora_active", base_model=str(base), lora_alpha=32.0, zero_lora_b=False, bf16_raw=True
     )
-    lora_other = _make_lora_ckpt(
-        tmp_path / "lora_other", base_model=str(other_base), lora_alpha=32.0, zero_lora_b=False
-    )
+    lora_other = _make_lora_ckpt(tmp_path / "lora_other", base_model=str(other_base), lora_alpha=32.0, zero_lora_b=False)
 
     gpu_24g = [GpuInfo(index=0, name="RTX 4090", total_vram_gb=24.0, free_vram_gb=22.0, used_vram_gb=2.0)]
     with patch("difflens.preflight.detect_local_gpus", return_value=gpu_24g):
@@ -827,15 +822,11 @@ def test_preflight_ambiguous_missing_local_path_inside_existing_dir_is_fatal(
 
     assert report.ok is False
     assert report.has_fatal is True
-    assert any(
-        f.code == "AMBIGUOUS_LOCAL_PATH_AS_HUB" and f.severity == "fatal" and f.side == "b"
-        for f in report.findings
-    )
+    assert any(f.code == "AMBIGUOUS_LOCAL_PATH_AS_HUB" and f.severity == "fatal" and f.side == "b" for f in report.findings)
 
     # Common local dir prefix whose parent doesn't exist locally emits a warning (does not break valid Hub IDs)
     assert any(
-        f.code == "AMBIGUOUS_LOCAL_PATH_AS_HUB" and f.severity == "warning" and f.side == "b"
-        for f in report_warn.findings
+        f.code == "AMBIGUOUS_LOCAL_PATH_AS_HUB" and f.severity == "warning" and f.side == "b" for f in report_warn.findings
     )
 
 
@@ -855,6 +846,7 @@ def test_preflight_merged_ckpt_with_zero_to_fp32_not_flagged_deepspeed(tmp_path:
 
 def test_preflight_remote_corruption_and_unknown_format_fatal() -> None:
     from types import SimpleNamespace
+
     from difflens.schemas import CheckpointInspectInfo
 
     good_remote = CheckpointInspectInfo(
@@ -1111,11 +1103,7 @@ def test_changed_local_checkpoint_is_detected_for_an_old_run(tmp_path: Path) -> 
     from_prompt = bundle.model_copy(
         update={
             "preflight": None,
-            "prompts": [
-                PromptDiffResult(
-                    prompt_id="p1", prompt_text="x", checkpoint_fingerprint_b=fingerprint_model_ref(ref_b)
-                )
-            ],
+            "prompts": [PromptDiffResult(prompt_id="p1", prompt_text="x", checkpoint_fingerprint_b=fingerprint_model_ref(ref_b))],
         }
     )
     check_checkpoints_unchanged(bundle)
@@ -1138,9 +1126,7 @@ def _write_hf_cache_ref(cache: Path, repo_id: str, sha: str) -> Path:
     return snapshot
 
 
-def test_hub_fingerprint_is_the_same_everywhere_and_follows_the_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_hub_fingerprint_is_the_same_everywhere_and_follows_the_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """P1-9: preflight and job submission must give one Hub model one fingerprint."""
     from huggingface_hub import constants
 
@@ -1551,6 +1537,7 @@ def test_preflight_handles_long_names_null_bytes_and_symlink_loops_without_500(
 ) -> None:
     """500-char paths (ENAMETOOLONG), embedded null bytes, and symlink loops report CHECKPOINT_NOT_FOUND, never crash."""
     from fastapi.testclient import TestClient
+
     from difflens.api import create_app
 
     good = _make_hf_safetensors_ckpt(tmp_path / "good")
@@ -1603,9 +1590,7 @@ def test_skill_md_error_codes_exist_in_source() -> None:
     assert not missing, f"SKILL.md names error codes not found in src/difflens: {missing}"
 
 
-def test_uncached_hub_main_does_not_match_arbitrary_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_uncached_hub_main_does_not_match_arbitrary_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A bare Hub ID whose `main` ref is not cached must not match an arbitrary snapshot SHA."""
     from difflens.specs import compare_model_identities
 
@@ -1626,6 +1611,7 @@ def test_ssh_remote_probe_collects_v5_added_tokens_and_tokenizer_inspected(tmp_p
     """The SSH remote probe script collects transformers 5.x added tokens and reports tokenizer_inspected."""
     import subprocess
     import sys
+
     from difflens.remote.ssh import _REMOTE_CHECKPOINT_PROBE_SCRIPT
 
     ckpt = _make_hf_safetensors_ckpt(tmp_path / "v5_ckpt")
@@ -1645,9 +1631,7 @@ def test_ssh_remote_probe_collects_v5_added_tokens_and_tokenizer_inspected(tmp_p
     assert set(data["added_tokens"]) >= {"<|v5_extra|>", "<|map_tok|>", "<|tok_json_tok|>"}
 
 
-def test_execution_plan_usable_and_requested_peak_vram_fields(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_execution_plan_usable_and_requested_peak_vram_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """GpuInfo.usable_vram_gb, ExecutionPlan.usable_vram_gb, and requested_peak_vram_gb across all modes."""
     from difflens.schemas import ExecutionPlan, compute_usable_vram_gb
 
@@ -1704,7 +1688,9 @@ def test_execution_plan_usable_and_requested_peak_vram_fields(
         rep_lora = run_preflight(str(ckpt_a), str(lora_b), dtype="bf16", sequential=False)
     assert rep_lora.ok is True
     assert rep_lora.execution_plan is not None
-    expected_lora = round(max(rep_lora.execution_plan.estimated_model_a_gb, rep_lora.execution_plan.estimated_model_b_gb) + 0.2, 2)
+    expected_lora = round(
+        max(rep_lora.execution_plan.estimated_model_a_gb, rep_lora.execution_plan.estimated_model_b_gb) + 0.2, 2
+    )
     assert rep_lora.execution_plan.strategy == "lora_hot_swap"
     assert rep_lora.execution_plan.estimated_peak_vram_gb == expected_lora
     assert rep_lora.execution_plan.requested_peak_vram_gb == expected_lora
@@ -1822,10 +1808,7 @@ def test_results_diff_records_bounded_unmatched_prompts_and_keeps_cli_json_bound
         encoding="utf-8",
     )
     pos_b.write_text(
-        json.dumps({"prompt": "q1", "output": "b1"})
-        + "\n"
-        + json.dumps({"prompt": "q2", "output": "b2"})
-        + "\n",
+        json.dumps({"prompt": "q1", "output": "b1"}) + "\n" + json.dumps({"prompt": "q2", "output": "b2"}) + "\n",
         encoding="utf-8",
     )
     pos_bundle = run_results_diff(pos_a, pos_b)

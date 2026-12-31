@@ -33,6 +33,7 @@ window = ["pywebview[pyside6]>=6.2,<7; sys_platform == 'linux'"]
 dev = [
     "pytest>=8.0",
     "httpx>=0.27",
+    "ruff>=0.14,<1",
 ]
 
 [project.scripts]
@@ -44,3 +45,11 @@ packages = ["src/difflens"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 130
+
+[tool.ruff.lint]
+select = ["B", "C4", "E4", "E7", "E9", "F", "I", "RUF100", "UP", "W"]
+# B008: how typer declares options. B905: `strict=` on each `zip` adds noise and no safety here.
+ignore = ["B008", "B905"]

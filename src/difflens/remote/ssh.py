@@ -14,8 +14,9 @@ import sys
 import tempfile
 import threading
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from difflens.schemas import (
     CheckpointInspectInfo,
@@ -344,10 +345,7 @@ def parse_nvidia_smi_output(stdout: str) -> list[GpuInfo]:
 
 def probe_remote_gpus(host: str, *, timeout: int = 15) -> list[GpuInfo]:
     """Query GPUs on an SSH host via nvidia-smi."""
-    cmd = (
-        "nvidia-smi --query-gpu=index,name,memory.total,memory.free,memory.used "
-        "--format=csv,noheader,nounits"
-    )
+    cmd = "nvidia-smi --query-gpu=index,name,memory.total,memory.free,memory.used --format=csv,noheader,nounits"
     proc = run_ssh_command(host, cmd, timeout=timeout)
     if proc.returncode != 0:
         return []
@@ -865,9 +863,7 @@ def probe_remote_checkpoint(
     path_str = ref_in.path if ref_in is not None else str(remote_path)
     base_arg = (ref_in.base_model or "") if ref_in is not None else ""
     remote_cmd = (
-        f"python3 - {shlex.quote(path_str)} {shlex.quote(base_arg)}"
-        if base_arg
-        else f"python3 - {shlex.quote(path_str)}"
+        f"python3 - {shlex.quote(path_str)} {shlex.quote(base_arg)}" if base_arg else f"python3 - {shlex.quote(path_str)}"
     )
     proc = run_ssh_command(
         host,
@@ -1011,10 +1007,7 @@ MAX_BROWSE_CONFIG_BYTES = 16 * 1024 * 1024  # matches model_catalog.MAX_JSON_BYT
 
 def _is_ml_config(cfg_data: Any) -> bool:
     return isinstance(cfg_data, dict) and (
-        "model_type" in cfg_data
-        or "architectures" in cfg_data
-        or "num_hidden_layers" in cfg_data
-        or "hidden_size" in cfg_data
+        "model_type" in cfg_data or "architectures" in cfg_data or "num_hidden_layers" in cfg_data or "hidden_size" in cfg_data
     )
 
 
@@ -1524,11 +1517,7 @@ def run_remote_diff_job(
                         structured = StructuredError.model_validate(err_obj)
                     except Exception:
                         structured = None
-                msg = str(
-                    evt.get("message")
-                    or (structured.message if structured else None)
-                    or "Remote worker returned an error"
-                )
+                msg = str(evt.get("message") or (structured.message if structured else None) or "Remote worker returned an error")
                 worker_error = RemoteWorkerError(msg, structured=structured)
         stream_finished = True
     finally:

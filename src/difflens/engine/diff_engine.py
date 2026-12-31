@@ -7,10 +7,11 @@ import math
 import tempfile
 import time
 import uuid
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
@@ -411,9 +412,7 @@ def _generate_one(
     pad_id = getattr(tokenizer, "pad_token_id", None)
     if pad_id is None:
         pad_id = next(iter(eos_ids), 0)
-    eos_cfg: int | list[int] | None = (
-        (sorted(eos_ids) if len(eos_ids) > 1 else next(iter(eos_ids))) if eos_ids else None
-    )
+    eos_cfg: int | list[int] | None = (sorted(eos_ids) if len(eos_ids) > 1 else next(iter(eos_ids))) if eos_ids else None
 
     if sampling.mode == "sampled":
         seed = int(sampling.seed) + int(sample_idx)
@@ -454,10 +453,7 @@ def _generate_for_prompt(
     device: torch.device,
 ) -> _PromptSideGen:
     num_samples = max(1, int(sampling.k)) if sampling.mode == "sampled" else 1
-    outputs = [
-        _generate_one(model, tokenizer, prompt_ids, sampling, device, sample_idx=i)
-        for i in range(num_samples)
-    ]
+    outputs = [_generate_one(model, tokenizer, prompt_ids, sampling, device, sample_idx=i) for i in range(num_samples)]
     return _PromptSideGen(primary=outputs[0], all_outputs=outputs)
 
 
@@ -647,11 +643,7 @@ def _map_tokens_to_segments_exact(
         lockstep_tokens[pos].segment = assigned
 
     for sp in segments:
-        indices = [
-            pos
-            for pos, mid in enumerate(token_midpoints)
-            if sp.start_char <= mid < sp.end_char
-        ]
+        indices = [pos for pos, mid in enumerate(token_midpoints) if sp.start_char <= mid < sp.end_char]
         if indices:
             sp.token_start = indices[0]
             sp.token_end = indices[-1] + 1
@@ -791,7 +783,9 @@ def _compute_lockstep_token_diffs_with_health(
         if non_finite_mask_b is not None:
             nf_end = min(chunk_end, int(non_finite_mask_b.shape[0]))
             if nf_end > chunk_start:
-                bad_b_mask[: nf_end - chunk_start] = bad_b_mask[: nf_end - chunk_start] | non_finite_mask_b[chunk_start:nf_end].bool()
+                bad_b_mask[: nf_end - chunk_start] = (
+                    bad_b_mask[: nf_end - chunk_start] | non_finite_mask_b[chunk_start:nf_end].bool()
+                )
 
         has_bad_a = bool(bad_a_mask.any().item())
         has_bad_b = bool(bad_b_mask.any().item())
@@ -822,8 +816,10 @@ def _compute_lockstep_token_diffs_with_health(
         m = (0.5 * (pa_s + pb_s)).clamp(min=1e-30)
         log_m = m.log()
         js_vec = (
-            0.5 * (pa_s * (log_pa_s - log_m)).sum(dim=-1) + 0.5 * (pb_s * (log_pb_s - log_m)).sum(dim=-1)
-        ).clamp(min=0.0).tolist()
+            (0.5 * (pa_s * (log_pa_s - log_m)).sum(dim=-1) + 0.5 * (pb_s * (log_pb_s - log_m)).sum(dim=-1))
+            .clamp(min=0.0)
+            .tolist()
+        )
 
         top_probs_a_c, top_ids_a_c = torch.topk(pa_full, ka, dim=-1)
         top_probs_b_c, top_ids_b_c = torch.topk(pb_full, kb, dim=-1)
@@ -1042,9 +1038,7 @@ def _summarize_block_dla(block_dla: list[LayerDLAPoint], *, shift: float) -> tup
     opposing = min(range(len(pushes)), key=lambda l: pushes[l])
     if pushes[opposing] <= -0.35 * pushes[peak]:
         p = block_dla[opposing]
-        opp_comp = _dla_component_label(
-            p.attn_delta_logit or 0.0, p.mlp_delta_logit or 0.0, -direction, _seq_label([p])
-        )
+        opp_comp = _dla_component_label(p.attn_delta_logit or 0.0, p.mlp_delta_logit or 0.0, -direction, _seq_label([p]))
         summary += (
             f"; opposed by L{opposing} {opp_comp}, which pushes {against if direction > 0 else toward} "
             f"({totals[opposing]:+.2f} logit)"
@@ -1452,9 +1446,7 @@ def _assemble_token_internals(
                 f"showing unaligned shared prefix L0-L{num_layers - 1} without peak share."
             )
         else:
-            peak_layer_band, dla_summary = _summarize_block_dla(
-                block_dla, shift=delta_logit_lens[-1].delta_logit_diff
-            )
+            peak_layer_band, dla_summary = _summarize_block_dla(block_dla, shift=delta_logit_lens[-1].delta_logit_diff)
             if peak_layer_band:
                 dla_summary += missing_note
 
@@ -1723,16 +1715,8 @@ class DiffEngine:
 
         if k_samples > 1:
             if item.checks:
-                pass_count_a = sum(
-                    1
-                    for o in gen_a.all_outputs
-                    if evaluate_checks(item.checks, o.text, o.stop_reason)[1] is True
-                )
-                pass_count_b = sum(
-                    1
-                    for o in gen_b.all_outputs
-                    if evaluate_checks(item.checks, o.text, o.stop_reason)[1] is True
-                )
+                pass_count_a = sum(1 for o in gen_a.all_outputs if evaluate_checks(item.checks, o.text, o.stop_reason)[1] is True)
+                pass_count_b = sum(1 for o in gen_b.all_outputs if evaluate_checks(item.checks, o.text, o.stop_reason)[1] is True)
                 passed_a = pass_count_a >= (k_samples + 1) // 2
                 passed_b = pass_count_b >= (k_samples + 1) // 2
                 if k_samples < 10:
@@ -1743,8 +1727,7 @@ class DiffEngine:
                     )
             elif k_samples < 10:
                 sample_caution = (
-                    f"Small sample size (k={k_samples}): stochastic sampling variance "
-                    "may account for surface differences."
+                    f"Small sample size (k={k_samples}): stochastic sampling variance may account for surface differences."
                 )
 
         check_delta = compute_check_delta(passed_a, passed_b)
@@ -1853,9 +1836,7 @@ class DiffEngine:
             else prompt_result.completion_token_ids_a
         )
         if token_pos < 0 or token_pos > len(completion_ids):
-            raise IndexError(
-                f"token_pos={token_pos} out of range for completion length {len(completion_ids)}"
-            )
+            raise IndexError(f"token_pos={token_pos} out of range for completion length {len(completion_ids)}")
         prefix = self._prompt_ids_for_side(prompt_result, side) + completion_ids[:token_pos]
         if not prefix:
             raise ValueError("Cannot compute internals on an empty token prefix.")
@@ -1941,9 +1922,7 @@ class DiffEngine:
         with h.use_model(side) as model:
             safe_prefix, oov = clamp_token_ids(model, h.get_tokenizer(side), prefix)
             inp = torch.tensor([safe_prefix], dtype=torch.long)
-            trace = capture_position_trace(
-                model, inp, target_pos=len(safe_prefix) - 1, accessor=ModelAccessor(model)
-            )
+            trace = capture_position_trace(model, inp, target_pos=len(safe_prefix) - 1, accessor=ModelAccessor(model))
             return trace, oov
 
     def compute_internals_for_prompt(
@@ -1958,9 +1937,7 @@ class DiffEngine:
         produced `prompt_result`. Any other failure of the forward pass unloads the models.
         """
         with self._unload_on_failure(keep_loaded=(IndexError, ValueError)):
-            self._check_fingerprints(
-                prompt_result.checkpoint_fingerprint_a, prompt_result.checkpoint_fingerprint_b
-            )
+            self._check_fingerprints(prompt_result.checkpoint_fingerprint_a, prompt_result.checkpoint_fingerprint_b)
             return self._compute_internals(prompt_result, token_pos, side)
 
     def _compute_internals(
@@ -2075,9 +2052,7 @@ class DiffEngine:
                     with self._isolate_prompt_errors(idx, prompt_errors):
                         gen_b = _generate_for_prompt(model_b, h.tokenizer_b, ids_b, sampling, h.device)
                         if gen_b.primary.token_ids:
-                            logits_b, oovs_b[idx] = self._score_completion(
-                                model_b, "b", ids_b, gen_b.primary.token_ids
-                            )
+                            logits_b, oovs_b[idx] = self._score_completion(model_b, "b", ids_b, gen_b.primary.token_ids)
                         gens_b[idx] = gen_b
                 logits_b_store.append(logits_b)
                 pass1_durations.append(time.monotonic() - t_prompt0)
@@ -2155,19 +2130,13 @@ class DiffEngine:
                         if plan.source == "a":
                             # Rare fallback: Model B produced 0 tokens while A produced >= 1.
                             # Score A now and finish scoring B in Pass 3.
-                            logits_a, oov_a = self._score_completion(
-                                model_a, "a", plan.prompt_ids, plan.completion_ids
-                            )
+                            logits_a, oov_a = self._score_completion(model_a, "a", plan.prompt_ids, plan.completion_ids)
                             deferred_a_logits_store.append(logits_a)
-                            deferred_a.append(
-                                _DeferredSideAPrompt(idx, item, rendered_list[idx], gen_a, gen_b, plan, oov_a)
-                            )
+                            deferred_a.append(_DeferredSideAPrompt(idx, item, rendered_list[idx], gen_a, gen_b, plan, oov_a))
                             del logits_a, logits_b, nf_mask_b
                             continue
                         plan.oov_b = oovs_b[idx]
-                        logits_a, oov_a = self._score_completion(
-                            model_a, "a", plan.prompt_ids, plan.completion_ids
-                        )
+                        logits_a, oov_a = self._score_completion(model_a, "a", plan.prompt_ids, plan.completion_ids)
                         pr = self._build_prompt_result(
                             item=item,
                             rendered_a=ra,
@@ -2260,9 +2229,7 @@ class DiffEngine:
                 ra, ids_a, rb, ids_b = entry.rendered
                 pr: PromptDiffResult | None = None
                 with self._isolate_prompt_errors(entry.idx, prompt_errors):
-                    logits_b, oov_b = self._score_completion(
-                        model_b, "b", entry.plan.prompt_ids, entry.plan.completion_ids
-                    )
+                    logits_b, oov_b = self._score_completion(model_b, "b", entry.plan.prompt_ids, entry.plan.completion_ids)
                     pr = self._build_prompt_result(
                         item=entry.item,
                         rendered_a=ra,
@@ -2325,9 +2292,7 @@ class DiffEngine:
                 try:
                     prefix = self._build_prefix_for_internals(pr, cap.token_pos, cap.side)
                     safe_prefix, oov_b = clamp_token_ids(model_b, h.tokenizer_b, prefix)
-                    data_b = _extract_side_internals(
-                        model_b, safe_prefix, cap.token_a_id, cap.token_b_id, accessor=acc_b
-                    )
+                    data_b = _extract_side_internals(model_b, safe_prefix, cap.token_a_id, cap.token_b_id, accessor=acc_b)
                     internals = _assemble_token_internals(
                         prompt_id=pr.prompt_id,
                         side=cap.side,
@@ -2500,9 +2465,7 @@ class DiffEngine:
                 ),
             )
 
-        def _notify_download_progress(
-            side: Literal["a", "b"], downloaded_bytes: int, download_bytes: int | None
-        ) -> None:
+        def _notify_download_progress(side: Literal["a", "b"], downloaded_bytes: int, download_bytes: int | None) -> None:
             if on_progress is None:
                 return
             label = "Model A" if side == "a" else "Model B"
@@ -2568,22 +2531,20 @@ class DiffEngine:
                     )
 
                     # Phase 2 (Model A): unload B, load A -> noise floor + generate A + score A + A internals
-                    noise_floor_kl, prompt_results, side_a_cache, deferred_a = (
-                        self._seq_phase_a_generate_score_and_internals(
-                            prompts=prompts,
-                            rendered_list=rendered_list,
-                            sample_noise_ids=sample_noise_ids,
-                            gens_b=gens_b,
-                            oovs_b=oovs_b,
-                            logits_b_store=logits_b_store,
-                            deferred_a_logits_store=deferred_a_logits_store,
-                            sampling=sampling,
-                            thresholds=thresholds,
-                            top_n_internals=top_n_internals,
-                            prompt_durations=prompt_durations,
-                            on_progress=on_progress,
-                            prompt_errors=prompt_errors,
-                        )
+                    noise_floor_kl, prompt_results, side_a_cache, deferred_a = self._seq_phase_a_generate_score_and_internals(
+                        prompts=prompts,
+                        rendered_list=rendered_list,
+                        sample_noise_ids=sample_noise_ids,
+                        gens_b=gens_b,
+                        oovs_b=oovs_b,
+                        logits_b_store=logits_b_store,
+                        deferred_a_logits_store=deferred_a_logits_store,
+                        sampling=sampling,
+                        thresholds=thresholds,
+                        top_n_internals=top_n_internals,
+                        prompt_durations=prompt_durations,
+                        on_progress=on_progress,
+                        prompt_errors=prompt_errors,
                     )
 
                     # Phase 3 (Model B): finish any empty-B fallback prompts and/or top-N internals
@@ -2637,9 +2598,7 @@ class DiffEngine:
                     pr: PromptDiffResult | None = None
                     if idx not in prompt_errors:
                         with self._isolate_prompt_errors(idx, prompt_errors):
-                            pr = self._diff_prompt_coresident(
-                                item, rendered_list[idx], sampling, thresholds, noise_floor_kl
-                            )
+                            pr = self._diff_prompt_coresident(item, rendered_list[idx], sampling, thresholds, noise_floor_kl)
                     if pr is None:
                         pr = _failed_prompt_result(item, prompt_errors[idx])
                     prompt_results.append(pr)
@@ -2741,9 +2700,7 @@ class DiffEngine:
         with h.use_model(side) as model:
             vocab_size = _token_id_limit(model)
             if forced_token_id < 0 or forced_token_id >= vocab_size:
-                raise ValueError(
-                    f"forced_token_id={forced_token_id} out of range for side '{side}' vocab_size={vocab_size}"
-                )
+                raise ValueError(f"forced_token_id={forced_token_id} out of range for side '{side}' vocab_size={vocab_size}")
             safe_prefix, oov = clamp_token_ids(model, tok, prefix)
             return _generate_one(model, tok, safe_prefix, greedy_cfg, h.device), oov
 
@@ -2774,15 +2731,9 @@ class DiffEngine:
         if side not in ("a", "b"):
             raise ValueError(f"side must be 'a' or 'b', got {side!r}")
 
-        comp_ids = (
-            prompt_result.completion_token_ids_a
-            if side == "a"
-            else prompt_result.completion_token_ids_b
-        )
+        comp_ids = prompt_result.completion_token_ids_a if side == "a" else prompt_result.completion_token_ids_b
         if token_pos < 0 or token_pos > len(comp_ids):
-            raise ValueError(
-                f"token_pos={token_pos} out of range for side '{side}' completion length {len(comp_ids)}"
-            )
+            raise ValueError(f"token_pos={token_pos} out of range for side '{side}' completion length {len(comp_ids)}")
 
         forced_id = int(forced_token_id)
         if forced_id < 0:

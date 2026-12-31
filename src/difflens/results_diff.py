@@ -126,9 +126,7 @@ def load_results_jsonl(path: Path) -> list[dict[str, Any]]:
         try:
             raw = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"Invalid JSON in '{p}' at line {line_no} (column {exc.colno}): {exc.msg}"
-            ) from exc
+            raise ValueError(f"Invalid JSON in '{p}' at line {line_no} (column {exc.colno}): {exc.msg}") from exc
         if not isinstance(raw, dict):
             continue
 
@@ -152,9 +150,7 @@ def load_results_jsonl(path: Path) -> list[dict[str, Any]]:
                 samples_raw = raw[sk]
                 break
 
-        samples: list[dict[str, Any]] = (
-            [_normalize_sample_entry(s) for s in samples_raw] if samples_raw is not None else []
-        )
+        samples: list[dict[str, Any]] = [_normalize_sample_entry(s) for s in samples_raw] if samples_raw is not None else []
 
         if has_out:
             output_text = str(out_val)
@@ -445,9 +441,7 @@ def _pair_rows(
     unmatched_a = 0
     for pid in order_a:
         if pid in groups_b:
-            paired_by_id.append(
-                (pid, _merge_duplicate_rows(groups_a[pid]), _merge_duplicate_rows(groups_b[pid]))
-            )
+            paired_by_id.append((pid, _merge_duplicate_rows(groups_a[pid]), _merge_duplicate_rows(groups_b[pid])))
         else:
             unmatched_a += 1
             if unmatched_a <= _MAX_UNMATCHED_PER_SIDE:
@@ -515,16 +509,8 @@ def run_results_diff(
     for pid, row_a, row_b in paired:
         suite_item = suite_by_id.get(pid)
         tag = suite_item.tag if suite_item else (row_a["tag"] or row_b["tag"] or "guard")
-        category = (
-            suite_item.category
-            if (suite_item and suite_item.category)
-            else (row_a["category"] or row_b["category"])
-        )
-        prompt_text = (
-            row_a["prompt"]
-            or row_b["prompt"]
-            or (suite_item.display_prompt() if suite_item else "")
-        )
+        category = suite_item.category if (suite_item and suite_item.category) else (row_a["category"] or row_b["category"])
+        prompt_text = row_a["prompt"] or row_b["prompt"] or (suite_item.display_prompt() if suite_item else "")
 
         text_a, stop_a, checks_a, passed_a, k_a, pass_count_a = _evaluate_side(row_a, suite_item)
         text_b, stop_b, checks_b, passed_b, k_b, pass_count_b = _evaluate_side(row_b, suite_item)
@@ -559,24 +545,16 @@ def run_results_diff(
             raw_messages = row_a["messages"] or row_b["messages"]
             clean_messages: list[dict[str, str]] | None = None
             if isinstance(raw_messages, list):
-                parsed_msgs = [
-                    {str(k): str(v) for k, v in m.items()}
-                    for m in raw_messages
-                    if isinstance(m, dict)
-                ]
+                parsed_msgs = [{str(k): str(v) for k, v in m.items()} for m in raw_messages if isinstance(m, dict)]
                 if parsed_msgs:
                     clean_messages = parsed_msgs
             explicit_prompt = (
-                row_a.get("prompt_explicit")
-                if row_a.get("prompt_explicit") is not None
-                else row_b.get("prompt_explicit")
+                row_a.get("prompt_explicit") if row_a.get("prompt_explicit") is not None else row_b.get("prompt_explicit")
             )
             original_prompt = PromptItem(
                 id=pid,
                 prompt=(
-                    explicit_prompt
-                    if explicit_prompt is not None
-                    else (None if clean_messages is not None else prompt_text)
+                    explicit_prompt if explicit_prompt is not None else (None if clean_messages is not None else prompt_text)
                 ),
                 messages=clean_messages,
                 tag=tag,  # type: ignore[arg-type]
@@ -623,17 +601,11 @@ def run_results_diff(
             prompt_id=pid,
             side=side,
             prompt=_truncate_preview(
-                str(
-                    row["prompt"]
-                    or (suite_by_id[pid].display_prompt() if pid in suite_by_id else "")
-                ),
+                str(row["prompt"] or (suite_by_id[pid].display_prompt() if pid in suite_by_id else "")),
                 _MAX_UNMATCHED_PROMPT_CHARS,
             ),
             answer=_truncate_preview(
-                str(
-                    row["output"]
-                    or (row["samples"][0]["output"] if row["samples"] else "")
-                ),
+                str(row["output"] or (row["samples"][0]["output"] if row["samples"] else "")),
                 _MAX_UNMATCHED_ANSWER_CHARS,
             ),
         )
@@ -645,9 +617,7 @@ def run_results_diff(
             unmatched_parts.append(f"{unmatched_a} prompt ID(s) only in A")
         if unmatched_b > 0:
             unmatched_parts.append(f"{unmatched_b} prompt ID(s) only in B")
-        coverage.untested_note = (
-            f"{coverage.untested_note} Unmatched prompts excluded: {', '.join(unmatched_parts)}."
-        ).strip()
+        coverage.untested_note = (f"{coverage.untested_note} Unmatched prompts excluded: {', '.join(unmatched_parts)}.").strip()
 
     sampling_cfg = SamplingConfig(mode="sampled" if max_k > 1 else "greedy", k=max_k)
     fp = compute_run_fingerprint(

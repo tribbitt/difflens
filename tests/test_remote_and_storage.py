@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import UTC
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -50,8 +51,8 @@ from difflens.remote.ssh import (
 from difflens.remote.worker import _coerce_local_model_ref, run_worker_payload
 from difflens.schemas import (
     Annotation,
-    CheckSpec,
     CheckpointInspectInfo,
+    CheckSpec,
     ExecutionPlan,
     GpuInfo,
     ModelRef,
@@ -362,6 +363,7 @@ def test_detect_default_backend_avoids_cold_torch_import_on_macos_and_uses_torch
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import types
+
     import difflens.remote.leases as leases_mod
 
     # On macOS, arm64/x86_64 resolve without cold-importing torch
@@ -505,10 +507,7 @@ def test_run_store_full_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 
 def test_probe_remote_gpus_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_stdout = (
-        "0, NVIDIA H100 80GB HBM3, 81559, 75000, 6559\n"
-        "1, NVIDIA H100 80GB HBM3, 81559, 80000, 1559\n"
-    )
+    fake_stdout = "0, NVIDIA H100 80GB HBM3, 81559, 75000, 6559\n1, NVIDIA H100 80GB HBM3, 81559, 80000, 1559\n"
 
     def fake_run_ssh(host: str, remote_cmd: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         assert host == "h100"
@@ -524,9 +523,7 @@ def test_probe_remote_gpus_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
     assert gpus[1].free_vram_gb > gpus[0].free_vram_gb
 
 
-def test_probe_remote_checkpoint_executes_inline_probe_end_to_end(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_probe_remote_checkpoint_executes_inline_probe_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ckpt = tmp_path / "lora_ckpt"
     ckpt.mkdir()
     (ckpt / "adapter_config.json").write_text(
@@ -597,24 +594,29 @@ def test_probe_remote_checkpoint_executes_inline_probe_end_to_end(
 
 def test_run_remote_diff_job_streams_jsonl_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bundle = _make_sample_bundle(run_id="run_remote99")
-    events_jsonl = "\n".join(
-        [
-            "Welcome to Ubuntu SSH banner (non-JSON ignored)",
-            json.dumps(
-                {
-                    "event": "progress",
-                    "progress": RunProgress(stage="running", message="1/1", completed_prompts=0, total_prompts=1).model_dump(),
-                }
-            ),
-            json.dumps(
-                {
-                    "event": "prompt_done",
-                    "prompt_result": bundle.prompts[0].model_dump(),
-                }
-            ),
-            json.dumps({"event": "complete", "bundle": bundle.model_dump()}),
-        ]
-    ) + "\n"
+    events_jsonl = (
+        "\n".join(
+            [
+                "Welcome to Ubuntu SSH banner (non-JSON ignored)",
+                json.dumps(
+                    {
+                        "event": "progress",
+                        "progress": RunProgress(
+                            stage="running", message="1/1", completed_prompts=0, total_prompts=1
+                        ).model_dump(),
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "prompt_done",
+                        "prompt_result": bundle.prompts[0].model_dump(),
+                    }
+                ),
+                json.dumps({"event": "complete", "bundle": bundle.model_dump()}),
+            ]
+        )
+        + "\n"
+    )
 
     written_stdin: list[str] = []
 
@@ -653,13 +655,16 @@ def test_run_remote_diff_job_streams_jsonl_events(tmp_path: Path, monkeypatch: p
 
 
 def test_run_remote_diff_job_propagates_error_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    err_jsonl = json.dumps(
-        {
-            "event": "error",
-            "message": "GPU lease conflict",
-            "error": {"error_code": "GPU_LEASE_CONFLICT", "message": "GPU lease conflict"},
-        }
-    ) + "\n"
+    err_jsonl = (
+        json.dumps(
+            {
+                "event": "error",
+                "message": "GPU lease conflict",
+                "error": {"error_code": "GPU_LEASE_CONFLICT", "message": "GPU lease conflict"},
+            }
+        )
+        + "\n"
+    )
 
     class FakeErrPopen:
         def __init__(self, cmd: list[str], **kwargs: Any) -> None:
@@ -771,9 +776,7 @@ def test_async_job_idempotency_status_and_cancel(tmp_path: Path, monkeypatch: py
 # ---------------------------------------------------------------------------
 
 
-def test_ssh_option_injection_rejected_and_double_dash_in_argv(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_ssh_option_injection_rejected_and_double_dash_in_argv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="Invalid SSH host"):
         run_ssh_command("-oProxyCommand=evil", "true")
 
@@ -819,9 +822,7 @@ def test_ssh_option_injection_rejected_and_double_dash_in_argv(
     assert remote_cmds[0][r_dash_idx + 1] == "h100-box"
 
 
-def test_run_remote_diff_job_large_stderr_does_not_deadlock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_run_remote_diff_job_large_stderr_does_not_deadlock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bundle = _make_sample_bundle(run_id="run_big_stderr")
     complete_line = json.dumps({"event": "complete", "bundle": bundle.model_dump(mode="json")})
 
@@ -852,9 +853,7 @@ def test_run_remote_diff_job_large_stderr_does_not_deadlock(
     assert elapsed < 10.0
 
 
-def test_remote_probe_truncated_safetensors_and_merged_zero_to_fp32(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_remote_probe_truncated_safetensors_and_merged_zero_to_fp32(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def make_fake_ssh(target_dir: Path):
         def fake_run_ssh(
             host: str,
@@ -872,6 +871,7 @@ def test_remote_probe_truncated_safetensors_and_merged_zero_to_fp32(
                 timeout=timeout,
                 check=False,
             )
+
         return fake_run_ssh
 
     # Case 1: Truncated safetensors payload -> format="unknown" and architecture starts with "CORRUPT:"
@@ -928,9 +928,7 @@ def test_remote_probe_truncated_safetensors_and_merged_zero_to_fp32(
     assert "model-00002-of-00002.safetensors" in ms_info.architecture
 
 
-def test_jobs_empty_prompts_from_run_force_and_thresholds_fingerprint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_jobs_empty_prompts_from_run_force_and_thresholds_fingerprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = RunStore(home=tmp_path / "store")
 
     # 1. Explicit empty prompts=[] must NOT fall back to the 15-prompt smoke pack
@@ -1042,6 +1040,7 @@ def test_jobs_empty_prompts_from_run_force_and_thresholds_fingerprint(
 
     class DummyProc:
         pid = 123456
+
         def poll(self) -> int | None:
             return None
 
@@ -1070,9 +1069,7 @@ def test_jobs_empty_prompts_from_run_force_and_thresholds_fingerprint(
     assert forced.run_id != "run_cached_force"
 
 
-def test_jobs_yaml_suite_merges_config_and_execute_adopts_preflight_plan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_jobs_yaml_suite_merges_config_and_execute_adopts_preflight_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = RunStore(home=tmp_path / "store")
     suite_jsonl = tmp_path / "suite.jsonl"
     suite_jsonl.write_text('{"id": "y1", "prompt": "hello"}\n', encoding="utf-8")
@@ -1092,6 +1089,7 @@ thresholds:
 
     class DummyProc:
         pid = 234567
+
         def poll(self) -> int | None:
             return None
 
@@ -1124,7 +1122,9 @@ thresholds:
     captured_engine_kwargs: dict[str, Any] = {}
 
     class SpyDiffEngine:
-        def __init__(self, ref_a: ModelRef, ref_b: ModelRef, gpu_index: int | None = None, sequential: bool = False, **kwargs: Any) -> None:
+        def __init__(
+            self, ref_a: ModelRef, ref_b: ModelRef, gpu_index: int | None = None, sequential: bool = False, **kwargs: Any
+        ) -> None:
             captured_engine_kwargs["gpu_index"] = gpu_index
             captured_engine_kwargs["sequential"] = sequential
 
@@ -1192,9 +1192,7 @@ def test_run_store_save_run_preserves_existing_annotations(tmp_path: Path) -> No
     assert loaded.annotations[0].note == "Keep me"
 
 
-def test_doctor_host_returns_ok_false_when_required_packages_missing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_doctor_host_returns_ok_false_when_required_packages_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Local host missing torch and difflens
     monkeypatch.setattr(
         "difflens.remote.ssh._check_local_packages",
@@ -1270,7 +1268,7 @@ def test_remote_job_stops_ssh_when_the_callback_fails(tmp_path: Path, monkeypatc
     hosts_cfg, started = _use_child_as_ssh(
         tmp_path,
         monkeypatch,
-        "import sys, time; print('{\"event\": \"progress\"}', flush=True); time.sleep(60)",
+        'import sys, time; print(\'{"event": "progress"}\', flush=True); time.sleep(60)',
     )
 
     def _full_disk(_evt: dict[str, Any]) -> None:
@@ -1285,9 +1283,7 @@ def test_remote_job_stops_ssh_when_the_callback_fails(tmp_path: Path, monkeypatc
     assert proc.stdin.closed and proc.stdout.closed and proc.stderr.closed
 
 
-def test_remote_job_reports_stderr_when_ssh_exits_before_the_payload(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_remote_job_reports_stderr_when_ssh_exits_before_the_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hosts_cfg, _ = _use_child_as_ssh(
         tmp_path,
         monkeypatch,
@@ -1334,9 +1330,7 @@ def test_remote_probe_lora_uses_the_tokenizer_of_its_base(tmp_path: Path, monkey
 
     def fake_run_ssh(host: str, remote_cmd: str, *, stdin_data: str, timeout: int = 30) -> Any:
         target = str(lora) if str(lora) in remote_cmd else str(base)
-        return subprocess.run(
-            [sys.executable, "-", target], input=stdin_data, capture_output=True, text=True, timeout=timeout
-        )
+        return subprocess.run([sys.executable, "-", target], input=stdin_data, capture_output=True, text=True, timeout=timeout)
 
     monkeypatch.setattr("difflens.remote.ssh.run_ssh_command", fake_run_ssh)
     base_info, lora_info = probe_remote_checkpoint("h100", str(base)), probe_remote_checkpoint("h100", str(lora))
@@ -1576,9 +1570,7 @@ def test_finished_hub_run_is_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert parse_model_ref("org/a").kind == "hf_hub"
 
 
-def test_finished_job_keeps_the_settings_that_live_inspection_needs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_finished_job_keeps_the_settings_that_live_inspection_needs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     class _Engine:
         def __init__(self, ref_a: ModelRef, ref_b: ModelRef) -> None:
             pass
@@ -1658,9 +1650,7 @@ def test_progress_updates_do_not_rewrite_earlier_results(tmp_path: Path, monkeyp
     assert [p.prompt_id for p in loaded.prompts] == [f"p{i}" for i in range(30)]
 
     # A repeated prompt replaces its result and keeps its place
-    store.update_progress(
-        "run_active", RunProgress(stage="running"), prompt_result=_prompt_result(3, check_delta="pass->fail")
-    )
+    store.update_progress("run_active", RunProgress(stage="running"), prompt_result=_prompt_result(3, check_delta="pass->fail"))
     loaded = store.load_run("run_active")
     assert len(loaded.prompts) == 30
     assert loaded.prompts[3].check_delta == "pass->fail"
@@ -1755,9 +1745,7 @@ def test_failed_prompt_is_not_shown_as_unchanged(tmp_path: Path) -> None:
     assert row["non_finite_prompts"] == 0
 
 
-def test_read_status_and_get_job_status_avoid_full_run_parse(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_read_status_and_get_job_status_avoid_full_run_parse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Status polling reads status.json + live.json without loading full run.json or prompt files."""
     store = RunStore(home=tmp_path / "store")
     _start_active_run(store)
@@ -1943,10 +1931,28 @@ def test_load_run_normalizes_legacy_inflection_and_preflight_layer_mismatch(tmp_
         token_b_id=2,
         token_b_text="Here",
         delta_logit_lens=[
-            LayerLensPoint(layer=0, logit_a_token_a=0.0, logit_a_token_b=3.0, logit_b_token_a=0.0, logit_b_token_b=9.0, delta_logit_diff=6.0),
-            LayerLensPoint(layer=1, logit_a_token_a=0.0, logit_a_token_b=0.2, logit_b_token_a=0.0, logit_b_token_b=9.6, delta_logit_diff=9.4),
-            LayerLensPoint(layer=2, logit_a_token_a=0.0, logit_a_token_b=-2.8, logit_b_token_a=0.0, logit_b_token_b=9.3, delta_logit_diff=12.1),
-            LayerLensPoint(layer=3, logit_a_token_a=0.0, logit_a_token_b=-8.1, logit_b_token_a=0.0, logit_b_token_b=12.7, delta_logit_diff=20.8),
+            LayerLensPoint(
+                layer=0, logit_a_token_a=0.0, logit_a_token_b=3.0, logit_b_token_a=0.0, logit_b_token_b=9.0, delta_logit_diff=6.0
+            ),
+            LayerLensPoint(
+                layer=1, logit_a_token_a=0.0, logit_a_token_b=0.2, logit_b_token_a=0.0, logit_b_token_b=9.6, delta_logit_diff=9.4
+            ),
+            LayerLensPoint(
+                layer=2,
+                logit_a_token_a=0.0,
+                logit_a_token_b=-2.8,
+                logit_b_token_a=0.0,
+                logit_b_token_b=9.3,
+                delta_logit_diff=12.1,
+            ),
+            LayerLensPoint(
+                layer=3,
+                logit_a_token_a=0.0,
+                logit_a_token_b=-8.1,
+                logit_b_token_a=0.0,
+                logit_b_token_b=12.7,
+                delta_logit_diff=20.8,
+            ),
         ],
         inflection_layer=1,
         largest_step_layer=3,
@@ -1977,7 +1983,14 @@ def test_load_run_normalizes_legacy_inflection_and_preflight_layer_mismatch(tmp_
         token_b_id=2,
         token_b_text="b",
         delta_logit_lens=[
-            LayerLensPoint(layer=0, logit_a_token_a=0.0, logit_a_token_b=-6.0, logit_b_token_a=0.0, logit_b_token_b=11.0, delta_logit_diff=17.0),
+            LayerLensPoint(
+                layer=0,
+                logit_a_token_a=0.0,
+                logit_a_token_b=-6.0,
+                logit_b_token_a=0.0,
+                logit_b_token_b=11.0,
+                delta_logit_diff=17.0,
+            ),
         ],
         inflection_layer=0,
         inflection_summary="Diverges at L0 (+17.00 logit)",
@@ -1995,6 +2008,7 @@ def test_load_run_normalizes_legacy_inflection_and_preflight_layer_mismatch(tmp_
 def test_annotation_stable_ids_legacy_load_update_delete_and_api_routes(tmp_path: Path) -> None:
     """Annotations have stable IDs, load from legacy ID-less files, and support PUT/DELETE with Unicode and newlines."""
     from fastapi.testclient import TestClient
+
     from difflens.api import create_app
 
     store = RunStore(home=tmp_path / "store")
@@ -2082,9 +2096,7 @@ def test_annotation_stable_ids_legacy_load_update_delete_and_api_routes(tmp_path
         ).status_code
         == 404
     )
-    assert (
-        client.delete("/api/runs/run_missing/annotations/ann_missing", headers=hdrs).status_code == 404
-    )
+    assert client.delete("/api/runs/run_missing/annotations/ann_missing", headers=hdrs).status_code == 404
 
 
 def test_legacy_run_json_is_never_mutated_by_read_export_annotate_pin_or_xray(
@@ -2092,11 +2104,13 @@ def test_legacy_run_json_is_never_mutated_by_read_export_annotate_pin_or_xray(
 ) -> None:
     """Old run.json stays byte-identical after show, export, X-ray view, annotate, and pin; uncached X-ray adds only the new token."""
     import hashlib
+
     from fastapi.testclient import TestClient
     from typer.testing import CliRunner
+
+    import difflens.cli as cli_mod
     from difflens.api import create_app
     from difflens.checks import INFLECTION_RULE_VERSION
-    import difflens.cli as cli_mod
     from difflens.schemas import LayerLensPoint, TokenInternals
 
     home = tmp_path / "home"
@@ -2115,8 +2129,17 @@ def test_legacy_run_json_is_never_mutated_by_read_export_annotate_pin_or_xray(
         token_b_id=2,
         token_b_text="Here",
         delta_logit_lens=[
-            LayerLensPoint(layer=0, logit_a_token_a=0.0, logit_a_token_b=3.0, logit_b_token_a=0.0, logit_b_token_b=9.0, delta_logit_diff=6.0),
-            LayerLensPoint(layer=1, logit_a_token_a=0.0, logit_a_token_b=-2.8, logit_b_token_a=0.0, logit_b_token_b=9.3, delta_logit_diff=12.1),
+            LayerLensPoint(
+                layer=0, logit_a_token_a=0.0, logit_a_token_b=3.0, logit_b_token_a=0.0, logit_b_token_b=9.0, delta_logit_diff=6.0
+            ),
+            LayerLensPoint(
+                layer=1,
+                logit_a_token_a=0.0,
+                logit_a_token_b=-2.8,
+                logit_b_token_a=0.0,
+                logit_b_token_b=9.3,
+                delta_logit_diff=12.1,
+            ),
         ],
         inflection_layer=0,
         largest_step_layer=None,
@@ -2310,13 +2333,10 @@ def test_run_records_started_at_and_duration_sec_while_old_runs_stay_none(
 def test_remote_scripts_parse_on_python_36() -> None:
     """All inline SSH scripts must parse on Python 3.6 (system python3 on older Linux hosts)."""
     import ast
+
     from difflens.remote import ssh as ssh_mod
 
-    scripts = [
-        (name, val)
-        for name, val in vars(ssh_mod).items()
-        if name.endswith("_SCRIPT") and isinstance(val, str)
-    ]
+    scripts = [(name, val) for name, val in vars(ssh_mod).items() if name.endswith("_SCRIPT") and isinstance(val, str)]
     assert len(scripts) >= 3
     for name, src in scripts:
         ast.parse(src, filename=name, feature_version=(3, 6))
@@ -2324,7 +2344,8 @@ def test_remote_scripts_parse_on_python_36() -> None:
 
 def test_duration_sec_for_cancelled_and_dead_worker_runs(tmp_path: Path) -> None:
     """Cancelled runs set duration_sec when started_at is known; queued cancels and dead workers leave it None."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
+
     from difflens.jobs import cancel_job, get_job_status
 
     store = RunStore(home=tmp_path / "store")
@@ -2332,7 +2353,7 @@ def test_duration_sec_for_cancelled_and_dead_worker_runs(tmp_path: Path) -> None
     # 1. Cancelled while running with known started_at -> sets duration_sec
     running = _make_sample_bundle(run_id="run_cancel_run", fingerprint="fp_cr")
     running.status = "running"
-    running.started_at = (datetime.now(timezone.utc) - timedelta(seconds=12)).isoformat()
+    running.started_at = (datetime.now(UTC) - timedelta(seconds=12)).isoformat()
     store.save_run(running)
     assert cancel_job("run_cancel_run", store=store) is True
     cancelled = store.load_run("run_cancel_run")
@@ -2350,7 +2371,7 @@ def test_duration_sec_for_cancelled_and_dead_worker_runs(tmp_path: Path) -> None
     # 3. Dead worker detected later -> end time unknown, so duration_sec stays None
     dead = _make_sample_bundle(run_id="run_dead_worker", fingerprint="fp_dw")
     dead.status = "running"
-    dead.started_at = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
+    dead.started_at = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
     dead.worker_pid = 999999999
     store.save_run(dead)
     st = get_job_status("run_dead_worker", store=store)
@@ -2440,9 +2461,7 @@ def test_delete_run_holds_run_lock_and_late_xray_save_is_noop(tmp_path: Path) ->
     assert "run_del_xray" not in store._read_index()["runs"]
 
 
-def test_browse_local_config_size_limit_and_single_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_browse_local_config_size_limit_and_single_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """browse_remote_dir caps config.json size, supports inspect_config=False, and browse_folder reads once."""
     import difflens.model_catalog as catalog_mod
     from difflens.remote.ssh import MAX_BROWSE_CONFIG_BYTES
@@ -2452,9 +2471,7 @@ def test_browse_local_config_size_limit_and_single_read(
     # 1) Valid ML checkpoint
     ml_dir = tmp_path / "llama-ckpt"
     ml_dir.mkdir()
-    (ml_dir / "config.json").write_text(
-        '{"model_type": "llama", "architectures": ["LlamaForCausalLM"]}', encoding="utf-8"
-    )
+    (ml_dir / "config.json").write_text('{"model_type": "llama", "architectures": ["LlamaForCausalLM"]}', encoding="utf-8")
     (ml_dir / "model.safetensors").write_bytes(b"weights")
 
     # 2) Non-ML config.json
@@ -2514,9 +2531,7 @@ def test_browse_local_config_size_limit_and_single_read(
     assert resolved_reads.count((huge_dir / "config.json").resolve()) == 0
 
 
-def test_bundle_summary_includes_error_code_and_preserves_legacy_index(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_bundle_summary_includes_error_code_and_preserves_legacy_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """_bundle_summary stores error_code for failed runs; old index rows without it are not refilled."""
     from difflens.schemas import StructuredError
 
@@ -2547,9 +2562,7 @@ def test_bundle_summary_includes_error_code_and_preserves_legacy_index(
     assert "error_code" not in store._read_index()["runs"]["run_fail_ec"]
 
 
-def test_model_load_failure_records_side_in_error_details(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_model_load_failure_records_side_in_error_details(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Model/tokenizer load failures tag side 'a' or 'b' and surface it in error.details['side']."""
     import difflens.engine.loader as loader_mod
     from difflens.cli import _classify_exception
@@ -2610,9 +2623,7 @@ def test_model_load_failure_records_side_in_error_details(
     monkeypatch.setattr(
         loader_mod,
         "_from_pretrained_causal_lm",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            OSError("401 Client Error: Gated repo for shared-base")
-        ),
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("401 Client Error: Gated repo for shared-base")),
     )
     shared_handle = ModelHandle(
         ref_a=ref_a,
@@ -2689,9 +2700,7 @@ def test_spawned_worker_processes_are_reaped_without_zombies(tmp_path: Path) -> 
     )
     _register_spawned_proc("run_reap_done", proc_done)
     deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline and (
-        "run_reap_done" in jobs_mod._SPAWNED_PROCS or _is_zombie_or_alive(proc_done.pid)
-    ):
+    while time.monotonic() < deadline and ("run_reap_done" in jobs_mod._SPAWNED_PROCS or _is_zombie_or_alive(proc_done.pid)):
         time.sleep(0.02)
     assert "run_reap_done" not in jobs_mod._SPAWNED_PROCS
     assert proc_done.returncode == 0
@@ -2715,9 +2724,7 @@ def test_spawned_worker_processes_are_reaped_without_zombies(tmp_path: Path) -> 
 
     assert cancel_job("run_reap_cancel", store=store) is True
     deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline and (
-        "run_reap_cancel" in jobs_mod._SPAWNED_PROCS or _is_zombie_or_alive(proc_cancel.pid)
-    ):
+    while time.monotonic() < deadline and ("run_reap_cancel" in jobs_mod._SPAWNED_PROCS or _is_zombie_or_alive(proc_cancel.pid)):
         time.sleep(0.02)
     assert "run_reap_cancel" not in jobs_mod._SPAWNED_PROCS
     assert proc_cancel.returncode is not None
@@ -2773,20 +2780,13 @@ def test_remote_doctor_finds_uv_tool_python_with_precedence(tmp_path: Path) -> N
     # 3) $UV_TOOL_DIR/difflens/bin/python takes precedence over XDG_DATA_HOME and ~/.local/share
     uv_dir = tmp_path / "custom_uv_tools"
     _make_fake_python(uv_dir / "difflens" / "bin" / "python", "uv_tool_dir")
-    assert (
-        _run_doctor(home_default, {"UV_TOOL_DIR": str(uv_dir), "XDG_DATA_HOME": str(xdg_dir)})["python_path"]
-        == "uv_tool_dir"
-    )
+    assert _run_doctor(home_default, {"UV_TOOL_DIR": str(uv_dir), "XDG_DATA_HOME": str(xdg_dir)})["python_path"] == "uv_tool_dir"
 
     # 4) ~/venv and ~/.venv take precedence over uv tool python
     _make_fake_python(home_default / "venv" / "bin" / "python", "home_venv")
-    assert (
-        _run_doctor(home_default, {"UV_TOOL_DIR": str(uv_dir)})["python_path"] == "home_venv"
-    )
+    assert _run_doctor(home_default, {"UV_TOOL_DIR": str(uv_dir)})["python_path"] == "home_venv"
     _make_fake_python(home_default / ".venv" / "bin" / "python", "home_dot_venv")
-    assert (
-        _run_doctor(home_default, {"UV_TOOL_DIR": str(uv_dir)})["python_path"] == "home_dot_venv"
-    )
+    assert _run_doctor(home_default, {"UV_TOOL_DIR": str(uv_dir)})["python_path"] == "home_dot_venv"
 
 
 def test_model_catalog_finds_the_same_cache_as_huggingface_hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from itertools import islice
 from pathlib import Path
 from typing import Any, Literal
@@ -38,7 +38,7 @@ def list_files(folder: Path, kind: FileKind) -> list[dict[str, Any]]:
                     "is_file": True,
                     "is_checkpoint": False,
                     "size_bytes": stat.st_size,
-                    "saved_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+                    "saved_at": datetime.fromtimestamp(stat.st_mtime, UTC).isoformat(),
                 }
             )
     return files

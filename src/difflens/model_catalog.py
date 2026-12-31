@@ -10,7 +10,7 @@ import json
 import os
 import re
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -34,7 +34,14 @@ _OTHER_WEIGHTS = re.compile(r"\.(?:safetensors|pt|pth|ckpt|distcp|gguf)$|^(?:glo
 _NOT_WEIGHTS = re.compile(r"^(?:optimizer|scheduler|scaler|rng_state.*|training_args)\.")
 
 _NO_FACTS: dict[str, Any] = {
-    "state": "unknown", "model_type": None, "is_lora": False, "is_lm": False, "base": None, "rank": None, "size_bytes": None, "saved_at": None,
+    "state": "unknown",
+    "model_type": None,
+    "is_lora": False,
+    "is_lm": False,
+    "base": None,
+    "rank": None,
+    "size_bytes": None,
+    "saved_at": None,
 }
 
 
@@ -89,7 +96,7 @@ def _inspect_weights(folder: Path) -> dict[str, Any]:
     return {
         "state": "ready" if is_complete and len(present) == len(expected) else "partial",
         "size_bytes": sum(st.st_size for st in present),
-        "saved_at": datetime.fromtimestamp(saved_at, timezone.utc).isoformat() if saved_at is not None else None,
+        "saved_at": datetime.fromtimestamp(saved_at, UTC).isoformat() if saved_at is not None else None,
     }
 
 
@@ -284,7 +291,15 @@ def _neighbors(folders: list[Path]) -> Iterator[dict[str, Any]]:
                 continue
             facts = _inspect_folder(child)
             if facts["is_lm"] or facts["is_lora"]:
-                yield {**facts, "ref": str(child), "kind": "local", "host": None, "path": str(child), "repo": None, "source": "folder"}
+                yield {
+                    **facts,
+                    "ref": str(child),
+                    "kind": "local",
+                    "host": None,
+                    "path": str(child),
+                    "repo": None,
+                    "source": "folder",
+                }
 
 
 def list_models(store: Any) -> list[dict[str, Any]]:

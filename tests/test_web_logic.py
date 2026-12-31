@@ -26,7 +26,9 @@ CHECKS = ["json", "no_loop", "contains:Tokyo", "not_contains:Tokyo", "regex:^a"]
 def test_page_logic() -> None:
     refs = [{"raw": raw, **parse_model_ref(raw).model_dump(include={"kind", "host", "path"})} for raw in REFS]
     checks = {c: _build_check_from_shorthand(c)[0].model_dump(include={"type", "value", "pattern"}) for c in CHECKS}
-    unmatched = [UnmatchedPrompt(prompt_id=f"q{side}", side=side, prompt="Name a color.", answer="Blue").model_dump() for side in "ab"]
+    unmatched = [
+        UnmatchedPrompt(prompt_id=f"q{side}", side=side, prompt="Name a color.", answer="Blue").model_dump() for side in "ab"
+    ]
     env = {**os.environ, "DIFFLENS_FACTS": json.dumps({"refs": refs, "checks": checks, "unmatched": unmatched})}
     script = Path(__file__).parent / "js" / "logic.test.mjs"
     result = subprocess.run(["node", "--test", str(script)], env=env, capture_output=True, text=True, timeout=60)

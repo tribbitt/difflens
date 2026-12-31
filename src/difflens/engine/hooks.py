@@ -141,9 +141,7 @@ def _discover_layers(base_model: nn.Module) -> list[nn.Module]:
     if best:
         return best
 
-    raise ValueError(
-        f"Could not discover transformer layer list on model of type '{type(base_model).__name__}'."
-    )
+    raise ValueError(f"Could not discover transformer layer list on model of type '{type(base_model).__name__}'.")
 
 
 def _discover_final_norm(base_model: nn.Module) -> nn.Module | None:
@@ -163,9 +161,7 @@ def _discover_lm_head(base_model: nn.Module) -> nn.Module:
         candidate = getattr(base_model, attr, None)
         if isinstance(candidate, nn.Module):
             return candidate
-    raise ValueError(
-        f"Could not discover output projection (`lm_head`) on model of type '{type(base_model).__name__}'."
-    )
+    raise ValueError(f"Could not discover output projection (`lm_head`) on model of type '{type(base_model).__name__}'.")
 
 
 def _discover_submodule_with_name(layer: nn.Module, attrs: tuple[str, ...]) -> tuple[nn.Module | None, str | None]:
@@ -209,9 +205,7 @@ def _discover_post_sublayer_norms(layer: nn.Module) -> tuple[nn.Module | None, n
     BOTH `post_attention_layernorm` and `post_feedforward_layernorm` are applied
     directly to the sublayer outputs before residual addition.
     """
-    post_ff = getattr(layer, "post_feedforward_layernorm", None) or getattr(
-        layer, "post_mlp_layernorm", None
-    )
+    post_ff = getattr(layer, "post_feedforward_layernorm", None) or getattr(layer, "post_mlp_layernorm", None)
     if isinstance(post_ff, nn.Module):
         post_attn = getattr(layer, "post_attention_layernorm", None)
         return (post_attn if isinstance(post_attn, nn.Module) else None), post_ff
@@ -249,17 +243,13 @@ class ModelAccessor:
         attn_pairs = [_discover_submodule_with_name(layer, _ATTN_ATTRS) for layer in self.layers]
         self.attn_modules: list[nn.Module | None] = [p[0] for p in attn_pairs]
         self.attn_component_kinds: list[str | None] = [_component_kind_from_attr(p[1]) for p in attn_pairs]
-        self.mlp_modules: list[nn.Module | None] = [
-            _discover_submodule(layer, _MLP_ATTRS) for layer in self.layers
-        ]
+        self.mlp_modules: list[nn.Module | None] = [_discover_submodule(layer, _MLP_ATTRS) for layer in self.layers]
         post_norms = [_discover_post_sublayer_norms(layer) for layer in self.layers]
         self.attn_post_norms: list[nn.Module | None] = [p[0] for p in post_norms]
         self.mlp_post_norms: list[nn.Module | None] = [p[1] for p in post_norms]
 
         cfg = getattr(self.base_model, "config", None)
-        self.residual_multipliers: list[float] = [
-            _discover_residual_multiplier(layer, cfg) for layer in self.layers
-        ]
+        self.residual_multipliers: list[float] = [_discover_residual_multiplier(layer, cfg) for layer in self.layers]
 
     @property
     def num_layers(self) -> int:
@@ -408,9 +398,7 @@ def _estimate_frozen_norm_params(
     w = weight.detach().to(device="cpu", dtype=torch.float32)
     bias = getattr(final_norm, "bias", None)
     b = bias.detach().to(device="cpu", dtype=torch.float32) if isinstance(bias, torch.Tensor) else None
-    eps = float(
-        getattr(final_norm, "eps", getattr(final_norm, "variance_epsilon", 1e-6))
-    )
+    eps = float(getattr(final_norm, "eps", getattr(final_norm, "variance_epsilon", 1e-6)))
 
     is_layernorm = isinstance(final_norm, nn.LayerNorm) or b is not None
     if is_layernorm:
@@ -511,6 +499,7 @@ def capture_position_trace(
             t = _extract_hidden_tensor(out)
             if t is not None:
                 layer_residuals[idx] = _slice_position_device(t, pos)
+
         return _hook
 
     def _make_sub_hook(store: list[torch.Tensor | None], idx: int):
@@ -518,6 +507,7 @@ def capture_position_trace(
             t = _extract_hidden_tensor(out)
             if t is not None:
                 store[idx] = _slice_position_device(t, pos)
+
         return _hook
 
     def _final_norm_hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
@@ -583,9 +573,7 @@ def capture_position_trace(
 
     pre_norm_final = captured_residuals[-1]
     final_hidden = final_hidden_cpu if final_hidden_cpu is not None else pre_norm_final.clone()
-    norm_scale, norm_gain_vec, norm_center_mean = _estimate_frozen_norm_params(
-        acc.final_norm, pre_norm_final, final_hidden
-    )
+    norm_scale, norm_gain_vec, norm_center_mean = _estimate_frozen_norm_params(acc.final_norm, pre_norm_final, final_hidden)
     rel_err = _compute_residual_conservation_error(
         embed_residual_cpu,
         captured_residuals,
@@ -692,11 +680,7 @@ def _apply_lm_head_fp32(lm_head: nn.Module, x_f32: torch.Tensor, *, include_bias
         for start in range(0, vocab_size, _LINEAR_FP32_CHUNK_ROWS):
             end = min(start + _LINEAR_FP32_CHUNK_ROWS, vocab_size)
             w_chunk = weight[start:end].detach().to(dtype=torch.float32)
-            b_chunk = (
-                bias[start:end].detach().to(dtype=torch.float32)
-                if isinstance(bias, torch.Tensor)
-                else None
-            )
+            b_chunk = bias[start:end].detach().to(dtype=torch.float32) if isinstance(bias, torch.Tensor) else None
             chunks.append(F.linear(x_dev, w_chunk, b_chunk))
         return torch.cat(chunks, dim=-1)
 

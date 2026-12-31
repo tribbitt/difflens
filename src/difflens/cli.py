@@ -11,7 +11,7 @@ import sys
 import threading
 import webbrowser
 from pathlib import Path
-from typing import Any, Literal, NoReturn, Optional
+from typing import Any, Literal, NoReturn
 
 import typer
 from rich.console import Console
@@ -419,12 +419,9 @@ def _wrap_internals_dict(int_dict: dict[str, Any]) -> dict[str, Any]:
     out["token_a_text"] = wrap_untrusted(str(out.get("token_a_text", "")))
     out["token_b_text"] = wrap_untrusted(str(out.get("token_b_text", "")))
     out["top_k_delta"] = [
-        {**item, "token_text": wrap_untrusted(str(item.get("token_text", "")))}
-        for item in (out.get("top_k_delta") or [])
+        {**item, "token_text": wrap_untrusted(str(item.get("token_text", "")))} for item in (out.get("top_k_delta") or [])
     ]
-    out["delta_logit_lens"] = [
-        _wrap_lens_point_dict(pt) for pt in (out.get("delta_logit_lens") or [])
-    ]
+    out["delta_logit_lens"] = [_wrap_lens_point_dict(pt) for pt in (out.get("delta_logit_lens") or [])]
     return out
 
 
@@ -439,10 +436,7 @@ def _wrap_bundle_for_full_json(bundle: RunBundle) -> dict[str, Any]:
             if orig.get("prompt") is not None:
                 orig["prompt"] = wrap_untrusted(str(orig["prompt"]))
             if orig.get("messages"):
-                orig["messages"] = [
-                    {**m, "content": wrap_untrusted(str(m.get("content", "")))}
-                    for m in orig["messages"]
-                ]
+                orig["messages"] = [{**m, "content": wrap_untrusted(str(m.get("content", "")))} for m in orig["messages"]]
             p_out["original_prompt"] = orig
         p_out["prompt_text"] = wrap_untrusted(str(p_out.get("prompt_text", "")))
         p_out["text_a"] = wrap_untrusted(str(p_out.get("text_a", "")))
@@ -452,12 +446,10 @@ def _wrap_bundle_for_full_json(bundle: RunBundle) -> dict[str, Any]:
         if p_out.get("rendered_prompt_b") is not None:
             p_out["rendered_prompt_b"] = wrap_untrusted(str(p_out["rendered_prompt_b"]))
         p_out["segments_a"] = [
-            {**seg, "text": wrap_untrusted(str(seg.get("text", "")))}
-            for seg in (p_out.get("segments_a") or [])
+            {**seg, "text": wrap_untrusted(str(seg.get("text", "")))} for seg in (p_out.get("segments_a") or [])
         ]
         p_out["segments_b"] = [
-            {**seg, "text": wrap_untrusted(str(seg.get("text", "")))}
-            for seg in (p_out.get("segments_b") or [])
+            {**seg, "text": wrap_untrusted(str(seg.get("text", "")))} for seg in (p_out.get("segments_b") or [])
         ]
         wrapped_tokens: list[dict[str, Any]] = []
         for tok in p_out.get("lockstep_tokens") or []:
@@ -466,19 +458,14 @@ def _wrap_bundle_for_full_json(bundle: RunBundle) -> dict[str, Any]:
             t_out["top1_text_a"] = wrap_untrusted(str(t_out.get("top1_text_a", "")))
             t_out["top1_text_b"] = wrap_untrusted(str(t_out.get("top1_text_b", "")))
             t_out["top_k_a"] = [
-                {**c, "token_text": wrap_untrusted(str(c.get("token_text", "")))}
-                for c in (t_out.get("top_k_a") or [])
+                {**c, "token_text": wrap_untrusted(str(c.get("token_text", "")))} for c in (t_out.get("top_k_a") or [])
             ]
             t_out["top_k_b"] = [
-                {**c, "token_text": wrap_untrusted(str(c.get("token_text", "")))}
-                for c in (t_out.get("top_k_b") or [])
+                {**c, "token_text": wrap_untrusted(str(c.get("token_text", "")))} for c in (t_out.get("top_k_b") or [])
             ]
             wrapped_tokens.append(t_out)
         p_out["lockstep_tokens"] = wrapped_tokens
-        p_out["internals"] = {
-            k: _wrap_internals_dict(v)
-            for k, v in (p_out.get("internals") or {}).items()
-        }
+        p_out["internals"] = {k: _wrap_internals_dict(v) for k, v in (p_out.get("internals") or {}).items()}
         wrapped_prompts.append(p_out)
     data["prompts"] = wrapped_prompts
     return data
@@ -571,6 +558,7 @@ def _start_server(host: str, port: int, *, no_browser: bool = False, initial_has
     console.print(f"[bold green]DiffLens v{__version__}[/bold green] listening on [cyan]{url}[/cyan]")
 
     if not no_browser:
+
         def _open() -> None:
             try:
                 webbrowser.open(url)
@@ -839,7 +827,9 @@ def default_entry(
     host: str = typer.Option("127.0.0.1", "--host", help="Bind host for the web UI. Other hosts than loopback use the browser."),
     port: int = typer.Option(7842, "--port", help="Port for the web UI. The desktop window uses any free port by default."),
     browser: bool = typer.Option(False, "--browser", help="Open in the default web browser instead of a desktop window."),
-    no_open: bool = typer.Option(False, "--no-open", "--no-browser", help="Only start the server. Open no window and no browser."),
+    no_open: bool = typer.Option(
+        False, "--no-open", "--no-browser", help="Only start the server. Open no window and no browser."
+    ),
 ) -> None:
     """Open the DiffLens desktop app when invoked with no subcommand."""
     if ctx.invoked_subcommand is None:
@@ -866,7 +856,9 @@ def cmd_open(
     host: str = typer.Option("127.0.0.1", "--host", help="Bind host for the web UI. Other hosts than loopback use the browser."),
     port: int = typer.Option(7842, "--port", help="Port for the web UI. The desktop window uses any free port by default."),
     browser: bool = typer.Option(False, "--browser", help="Open in the default web browser instead of a desktop window."),
-    no_open: bool = typer.Option(False, "--no-open", "--no-browser", help="Only start the server. Open no window and no browser."),
+    no_open: bool = typer.Option(
+        False, "--no-open", "--no-browser", help="Only start the server. Open no window and no browser."
+    ),
 ) -> None:
     """Open a cached run directly in the DiffLens desktop app."""
     try:
@@ -881,7 +873,7 @@ def cmd_open(
 
 @app.command("install-app")
 def cmd_install_app(
-    dest: Optional[Path] = typer.Option(
+    dest: Path | None = typer.Option(
         None, "--dest", help="Folder for the app (default: ~/Applications, or the application menu on Linux)."
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
@@ -1042,9 +1034,9 @@ def cmd_check(
     ctx: typer.Context,
     model_a: str = typer.Argument(..., help="Model A path, HF Hub ID, or host:path."),
     model_b: str = typer.Argument(..., help="Model B path, HF Hub ID, or host:path."),
-    base: Optional[str] = typer.Option(None, "--base", help="Base model for LoRA adapters."),
+    base: str | None = typer.Option(None, "--base", help="Base model for LoRA adapters."),
     dtype: str = typer.Option("bf16", "--dtype", callback=_normalize_dtype, help="Target dtype (bf16, fp16, fp32, auto)."),
-    gpu: Optional[int] = typer.Option(None, "--gpu", help="Preferred GPU index."),
+    gpu: int | None = typer.Option(None, "--gpu", help="Preferred GPU index."),
     sequential: bool = typer.Option(False, "--sequential", help="Plan sequential loading to save VRAM."),
     json_output: bool = typer.Option(False, "--json", help="Emit structured JSON output."),
 ) -> None:
@@ -1074,7 +1066,9 @@ def cmd_check(
             console.print(f"Preflight: {status_str} ({report.elapsed_sec:.2f}s)")
             for f in report.findings:
                 color = {"fatal": "red", "warning": "yellow", "info": "cyan"}.get(f.severity, "white")
-                console.print(f"  [{color}][{rich_escape(f.severity.upper())}][/{color}] {rich_escape(f.code)}: {rich_escape(f.message)}")
+                console.print(
+                    f"  [{color}][{rich_escape(f.severity.upper())}][/{color}] {rich_escape(f.code)}: {rich_escape(f.message)}"
+                )
                 if f.fix_hint:
                     console.print(f"    [dim]Fix: {rich_escape(f.fix_hint)}[/dim]")
             if report.execution_plan:
@@ -1104,21 +1098,21 @@ def cmd_check(
 @app.command("diff")
 def cmd_diff(
     ctx: typer.Context,
-    model_a: Optional[str] = typer.Argument(None, help="Model A path, HF Hub ID, or host:path."),
-    model_b: Optional[str] = typer.Argument(None, help="Model B path, HF Hub ID, or host:path."),
-    base: Optional[str] = typer.Option(None, "--base", help="Base model for LoRA adapters."),
-    suite: Optional[Path] = typer.Option(None, "--suite", help="Path to difflens.yaml, .jsonl, or .json suite."),
-    results: Optional[tuple[Path, Path]] = typer.Option(
+    model_a: str | None = typer.Argument(None, help="Model A path, HF Hub ID, or host:path."),
+    model_b: str | None = typer.Argument(None, help="Model B path, HF Hub ID, or host:path."),
+    base: str | None = typer.Option(None, "--base", help="Base model for LoRA adapters."),
+    suite: Path | None = typer.Option(None, "--suite", help="Path to difflens.yaml, .jsonl, or .json suite."),
+    results: tuple[Path, Path] | None = typer.Option(
         None,
         "--results",
         metavar="A.jsonl B.jsonl",
         help="Zero-GPU diff of two eval JSONL files. Separate the two paths with a space.",
     ),
-    from_run: Optional[str] = typer.Option(None, "--from-run", help="Drill down on prompts from an earlier run ID."),
+    from_run: str | None = typer.Option(None, "--from-run", help="Drill down on prompts from an earlier run ID."),
     only_regressions: bool = typer.Option(
         False, "--only-regressions", help="With --from-run, run only regressed (pass->fail) prompts."
     ),
-    gpu: Optional[int] = typer.Option(None, "--gpu", help="Preferred GPU index."),
+    gpu: int | None = typer.Option(None, "--gpu", help="Preferred GPU index."),
     sequential: bool = typer.Option(False, "--sequential", help="Load models sequentially to fit lower VRAM."),
     plan: bool = typer.Option(False, "--plan", help="Run preflight and print execution plan without running inference."),
     run_async: bool = typer.Option(False, "--async", help="Start diff job in background and return run_id immediately."),
@@ -1179,6 +1173,7 @@ def cmd_diff(
         kept: dict[str, ModelRef] = {}
         if from_run is not None:
             from click.core import ParameterSource
+
             from difflens.jobs import apply_from_run_settings
 
             prev_bundle = _load_run_or_fail(store, from_run, json_output=json_output)
@@ -1253,10 +1248,7 @@ def cmd_diff(
             if only_regressions:
                 source_prompts = [p for p in source_prompts if p.check_delta == "pass->fail"]
             prompts = [
-                suite_map[p.prompt_id]
-                if p.prompt_id in suite_map
-                else _prompt_item_from_result(p)
-                for p in source_prompts
+                suite_map[p.prompt_id] if p.prompt_id in suite_map else _prompt_item_from_result(p) for p in source_prompts
             ]
             suite_source = f"from_run:{from_run}{':regressions' if only_regressions else ''}"
         else:
@@ -1295,14 +1287,8 @@ def cmd_diff(
             raise typer.Exit(EXIT_INFRA_OR_PREFLIGHT)
 
         # Resolve effective GPU and sequential strategy from preflight plan
-        effective_gpu = (
-            gpu
-            if gpu is not None
-            else (report.execution_plan.gpu_index if report.execution_plan else None)
-        )
-        effective_sequential = sequential or (
-            report.execution_plan.strategy == "sequential" if report.execution_plan else False
-        )
+        effective_gpu = gpu if gpu is not None else (report.execution_plan.gpu_index if report.execution_plan else None)
+        effective_sequential = sequential or (report.execution_plan.strategy == "sequential" if report.execution_plan else False)
 
         from difflens.jobs import _compute_job_fingerprint, start_async_diff_job
 
@@ -1387,8 +1373,12 @@ def cmd_diff(
                     }
                 )
             else:
-                console.print(f"Started async run [cyan]{rich_escape(bundle.run_id)}[/cyan] (status={rich_escape(bundle.status)})")
-                console.print(f"  Check: difflens status {rich_escape(bundle.run_id)} | Wait: difflens wait {rich_escape(bundle.run_id)}")
+                console.print(
+                    f"Started async run [cyan]{rich_escape(bundle.run_id)}[/cyan] (status={rich_escape(bundle.status)})"
+                )
+                console.print(
+                    f"  Check: difflens status {rich_escape(bundle.run_id)} | Wait: difflens wait {rich_escape(bundle.run_id)}"
+                )
             return
 
         # Synchronous execution (finished run with the same inputs, SSH remote, or local DiffEngine)
@@ -1482,9 +1472,7 @@ def cmd_diff(
             store.save_run(bundle)
 
         if json_output:
-            _emit_json(
-                {"ok": True, "reused_cache": cached_run is not None, **format_run_summary_json(bundle, store)}
-            )
+            _emit_json({"ok": True, "reused_cache": cached_run is not None, **format_run_summary_json(bundle, store)})
         else:
             if cached_run is not None:
                 console.print(f"Reused run {bundle.run_id}: same models and settings. Use --force to run again.", markup=False)
@@ -1506,7 +1494,7 @@ def cmd_diff(
 
 @app.command("status")
 def cmd_status(
-    run_id: Optional[str] = typer.Argument(None, help="Run ID to query. Without it, list recent runs."),
+    run_id: str | None = typer.Argument(None, help="Run ID to query. Without it, list recent runs."),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Check progress/status of a diff job, or list recent runs when no run ID is given."""
@@ -1829,7 +1817,7 @@ def _check_token_ref(
 @app.command("show")
 def cmd_show(
     run_id: str = typer.Argument(..., help="Run ID to inspect. `difflens list` shows the run IDs."),
-    token_ref: Optional[str] = typer.Argument(None, help="Optional prompt ID (e.g. g1) or token ref (e.g. g1.b.t4)."),
+    token_ref: str | None = typer.Argument(None, help="Optional prompt ID (e.g. g1) or token ref (e.g. g1.b.t4)."),
     lens: bool = typer.Option(False, "--lens", help="Add a summary of the layers for a token ref. With --full, add every layer."),
     annotations: bool = typer.Option(False, "--annotations", help="Include human annotations."),
     snippet: bool = typer.Option(False, "--snippet", help="Output minimal Python repro snippet for a token ref."),
@@ -1963,12 +1951,8 @@ def cmd_show(
         if full:
             prompt_payload["text_a"] = wrap_untrusted(p.text_a)
             prompt_payload["text_b"] = wrap_untrusted(p.text_b)
-            prompt_payload["segments_a"] = [
-                {**seg.model_dump(), "text": wrap_untrusted(seg.text)} for seg in p.segments_a
-            ]
-            prompt_payload["segments_b"] = [
-                {**seg.model_dump(), "text": wrap_untrusted(seg.text)} for seg in p.segments_b
-            ]
+            prompt_payload["segments_a"] = [{**seg.model_dump(), "text": wrap_untrusted(seg.text)} for seg in p.segments_a]
+            prompt_payload["segments_b"] = [{**seg.model_dump(), "text": wrap_untrusted(seg.text)} for seg in p.segments_b]
         if annotations or prompt_anns:
             prompt_payload["annotations"] = prompt_anns
 
@@ -2034,8 +2018,8 @@ def cmd_pin(
     run_id: str = typer.Argument(..., help="Run ID containing the prompt."),
     prompt_id: str = typer.Argument(..., help="Prompt ID to pin into a regression suite."),
     suite: Path = typer.Option(Path("difflens.yaml"), "--suite", help="Target difflens.yaml or .jsonl suite."),
-    tag: Optional[Literal["target", "guard", "neutral"]] = typer.Option(None, "--tag", help="Override prompt tag."),
-    check: Optional[str] = typer.Option(None, "--check", help="Optional check shorthand (json, no_loop, contains:..., regex:...)."),
+    tag: Literal["target", "guard", "neutral"] | None = typer.Option(None, "--tag", help="Override prompt tag."),
+    check: str | None = typer.Option(None, "--check", help="Optional check shorthand (json, no_loop, contains:..., regex:...)."),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Pin a prompt from a run into a suite file (difflens.yaml or JSONL)."""
@@ -2065,8 +2049,8 @@ def cmd_pin(
 @app.command("export")
 def cmd_export(
     run_id: str = typer.Argument(..., help="Run ID to export."),
-    html: Optional[Path] = typer.Option(None, "--html", help="Output path for self-contained offline HTML report."),
-    bundle_out: Optional[Path] = typer.Option(None, "--bundle", help="Output path for portable .difflens JSON bundle."),
+    html: Path | None = typer.Option(None, "--html", help="Output path for self-contained offline HTML report."),
+    bundle_out: Path | None = typer.Option(None, "--bundle", help="Output path for portable .difflens JSON bundle."),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Export a cached run as an offline HTML report and/or portable .difflens bundle."""
@@ -2104,7 +2088,7 @@ def cmd_export(
 
 @app.command("doctor")
 def cmd_doctor(
-    host: Optional[str] = typer.Argument(None, help="Optional SSH host alias (omit for local host)."),
+    host: str | None = typer.Argument(None, help="Optional SSH host alias (omit for local host)."),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Check Python, DiffLens, GPU, and SSH readiness on local or remote host."""

@@ -8,9 +8,10 @@ import os
 import re
 import threading
 import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Literal
+from typing import Any
 
 from difflens.schemas import ModelRef
 from difflens.specs import parse_model_ref, safe_path_is_file
@@ -67,9 +68,7 @@ class _DefaultHubClient:
         except Exception:
             return False
 
-    def try_to_load_from_cache(
-        self, repo_id: str, filename: str, *, revision: str | None = None
-    ) -> str | None:
+    def try_to_load_from_cache(self, repo_id: str, filename: str, *, revision: str | None = None) -> str | None:
         try:
             from huggingface_hub import try_to_load_from_cache
 
@@ -78,9 +77,7 @@ class _DefaultHubClient:
         except Exception:
             return None
 
-    def repo_info(
-        self, repo_id: str, *, revision: str | None = None
-    ) -> tuple[str | None, list[RepoFileEntry]]:
+    def repo_info(self, repo_id: str, *, revision: str | None = None) -> tuple[str | None, list[RepoFileEntry]]:
         from huggingface_hub import HfApi
 
         info = HfApi().repo_info(
@@ -266,9 +263,7 @@ def select_repo_files(
         else:
             matched = sorted(f for f in top_level if _SHARD_SAFETENSORS_RE.match(f))
             if not matched:
-                matched = sorted(
-                    f for f in top_level if f.endswith(".safetensors") and not f.startswith("consolidated")
-                )
+                matched = sorted(f for f in top_level if f.endswith(".safetensors") and not f.startswith("consolidated"))
             for fname in matched:
                 _add(fname)
     elif "model.safetensors" in top_set:
@@ -289,9 +284,7 @@ def select_repo_files(
             else:
                 matched = sorted(f for f in top_level if _SHARD_BIN_RE.match(f))
                 if not matched:
-                    matched = sorted(
-                        f for f in top_level if f.endswith(".bin") and f.startswith("pytorch_model")
-                    )
+                    matched = sorted(f for f in top_level if f.endswith(".bin") and f.startswith("pytorch_model"))
                 for fname in matched:
                     _add(fname)
         elif "pytorch_model.bin" in top_set:
@@ -371,9 +364,7 @@ class _AggregateDownloadTracker:
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 raw_total = kwargs.get("total")
                 self.total: int | None = (
-                    int(raw_total)
-                    if isinstance(raw_total, (int, float)) and raw_total > 0
-                    else expected_size
+                    int(raw_total) if isinstance(raw_total, (int, float)) and raw_total > 0 else expected_size
                 )
                 raw_initial = kwargs.get("initial", 0) or 0
                 init_int = max(0, int(raw_initial))

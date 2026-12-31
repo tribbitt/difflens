@@ -245,9 +245,7 @@ def _install_linux(dest: Path, python_path: Path) -> dict[str, str]:
     icon = _linux_data_home() / "difflens" / "icon.png"
     icon.parent.mkdir(parents=True, exist_ok=True)
     icon.write_bytes(render_icon_png(256))
-    variables = [
-        f"{name}={Path(os.environ[name]).expanduser().absolute()}" for name in _PATH_VARIABLES if os.environ.get(name)
-    ]
+    variables = [f"{name}={Path(os.environ[name]).expanduser().absolute()}" for name in _PATH_VARIABLES if os.environ.get(name)]
     command = [*(["env", *variables] if variables else []), str(python_path), "-m", "difflens.desktop"]
     entry = dest / LINUX_ENTRY
     dest.mkdir(parents=True, exist_ok=True)

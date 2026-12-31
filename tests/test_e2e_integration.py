@@ -122,12 +122,7 @@ def _make_tiny_checkpoints(root: Path) -> tuple[Path, Path, Path, Path]:
     )
     suite_yaml = root / "difflens.yaml"
     suite_yaml.write_text(
-        "suite: suite.jsonl\n"
-        "sampling:\n"
-        "  mode: greedy\n"
-        "  max_new_tokens: 10\n"
-        "thresholds:\n"
-        "  max_guard_regressions: 0\n",
+        "suite: suite.jsonl\nsampling:\n  mode: greedy\n  max_new_tokens: 10\nthresholds:\n  max_guard_regressions: 0\n",
         encoding="utf-8",
     )
 
@@ -274,6 +269,7 @@ def test_full_e2e_cli_async_lora_html_and_live_api(tmp_path: Path) -> None:
 def test_residual_r1_to_r7_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Explicit regression tests for every R1-R7 finding from the verification re-check."""
     from safetensors.torch import load_file, save_file
+
     from difflens.api import _engine_cache_key
     from difflens.engine.diff_engine import DiffEngine
     from difflens.engine.hooks import _apply_final_norm_fp32
@@ -393,9 +389,7 @@ def test_residual_r1_to_r7_regressions(tmp_path: Path, monkeypatch: pytest.Monke
     # R7: Custom nn.LayerNorm subclass (NemotronLayerNorm style weight + 1) matches exact forward in fp32
     class _NemotronLikeLayerNorm(torch.nn.LayerNorm):
         def forward(self, input: torch.Tensor) -> torch.Tensor:
-            return torch.nn.functional.layer_norm(
-                input, self.normalized_shape, self.weight + 1.0, self.bias, self.eps
-            )
+            return torch.nn.functional.layer_norm(input, self.normalized_shape, self.weight + 1.0, self.bias, self.eps)
 
     norm = _NemotronLikeLayerNorm(16)
     with torch.no_grad():
@@ -519,4 +513,3 @@ def test_final_review_p0_and_p1_regressions(tmp_path: Path) -> None:
     assert r_list.status_code == 200
     assert r_list.json()["runs"][0]["run_id"] == "run_p1test"
     assert "progress" in r_list.json()["runs"][0]
-

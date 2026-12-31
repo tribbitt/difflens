@@ -139,16 +139,8 @@ def _resolve_bundle_engine_params(bundle: RunBundle) -> tuple[str, int | None, b
     meta = bundle.metadata or {}
     ep = bundle.preflight.execution_plan if bundle.preflight else None
     dtype = str(meta.get("dtype") or (ep.dtype if ep else "bf16"))
-    gpu_idx = (
-        meta.get("gpu_index")
-        if meta.get("gpu_index") is not None
-        else (ep.gpu_index if ep else None)
-    )
-    sequential = bool(
-        meta.get("sequential")
-        if "sequential" in meta
-        else (ep.strategy == "sequential" if ep else False)
-    )
+    gpu_idx = meta.get("gpu_index") if meta.get("gpu_index") is not None else (ep.gpu_index if ep else None)
+    sequential = bool(meta.get("sequential") if "sequential" in meta else (ep.strategy == "sequential" if ep else False))
     trust_remote_code = bool(meta.get("trust_remote_code", False))
     return dtype, gpu_idx, sequential, trust_remote_code
 
@@ -468,9 +460,7 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
     def verify_token(request: Request) -> None:
         expected: str = request.app.state.auth_token
         candidate = (
-            request.headers.get("X-DiffLens-Token")
-            or request.query_params.get("token")
-            or request.cookies.get(COOKIE_NAME)
+            request.headers.get("X-DiffLens-Token") or request.query_params.get("token") or request.cookies.get(COOKIE_NAME)
         )
         if not _tokens_match(candidate, expected):
             raise HTTPException(
@@ -570,16 +560,15 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
     # ------------------------------------------------------------------
 
     @app.get("/", response_class=HTMLResponse)
-    def serve_index(request: Request, response: Response, token_q: str | None = Query(default=None, alias="token")) -> HTMLResponse:
+    def serve_index(
+        request: Request, response: Response, token_q: str | None = Query(default=None, alias="token")
+    ) -> HTMLResponse:
         from difflens.storage import load_prefs
 
         if WEB_INDEX_PATH.is_file():
             html = WEB_INDEX_PATH.read_text(encoding="utf-8")
             prefs = load_prefs(getattr(request.app.state.store, "home", None))
-            attrs = (
-                f' data-theme="{prefs["theme"]}"'
-                f' data-sidebar="{prefs["sidebar"]}"'
-            )
+            attrs = f' data-theme="{prefs["theme"]}" data-sidebar="{prefs["sidebar"]}"'
             html = html.replace("<html", f"<html{attrs}", 1)
         else:
             html = "<html><body><h1>DiffLens</h1><p>UI file not found.</p></body></html>"
@@ -638,9 +627,7 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
             raise HTTPException(status_code=400, detail=_printable(exc)) from exc
 
     @app.get("/api/files/describe", dependencies=[Depends(verify_token)])
-    def api_describe_file(
-        kind: Literal["suite", "results"], path: str = Query(min_length=1, max_length=4096)
-    ) -> dict[str, Any]:
+    def api_describe_file(kind: Literal["suite", "results"], path: str = Query(min_length=1, max_length=4096)) -> dict[str, Any]:
         from difflens.input_files import describe_file
 
         described = describe_file(path, kind, _read_suite if kind == "suite" else _read_results)
@@ -657,9 +644,7 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
 
         gpus = [g.model_dump() for g in detect_local_gpus()]
         ssh_hosts = list_ssh_hosts()
-        hosts = [{"host": "local", "kind": "local", "gpus": gpus}] + [
-            {"kind": "ssh", **h} for h in ssh_hosts
-        ]
+        hosts = [{"host": "local", "kind": "local", "gpus": gpus}] + [{"kind": "ssh", **h} for h in ssh_hosts]
         return {"hosts": hosts, "local_gpus": gpus}
 
     @app.get("/api/hosts/{host}/doctor", dependencies=[Depends(verify_token)])
@@ -756,16 +741,12 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
                     detail=_printable(f"Invalid suite '{req.suite}': {exc}"),
                 ) from exc
 
-        base_sampling = (
-            suite_cfg.sampling.model_dump() if suite_cfg is not None else SamplingConfig().model_dump()
-        )
+        base_sampling = suite_cfg.sampling.model_dump() if suite_cfg is not None else SamplingConfig().model_dump()
         if req.sampling is not None:
             base_sampling.update(req.sampling.model_dump(exclude_unset=True))
         effective_sampling = SamplingConfig.model_validate(base_sampling)
 
-        base_thresholds = (
-            suite_cfg.thresholds.model_dump() if suite_cfg is not None else ThresholdConfig().model_dump()
-        )
+        base_thresholds = suite_cfg.thresholds.model_dump() if suite_cfg is not None else ThresholdConfig().model_dump()
         if req.thresholds is not None:
             base_thresholds.update(req.thresholds.model_dump(exclude_unset=True))
         effective_thresholds = ThresholdConfig.model_validate(base_thresholds)
@@ -794,19 +775,10 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
                     merged_t.update(req.thresholds.model_dump(exclude_unset=True))
                 params["thresholds"] = ThresholdConfig.model_validate(merged_t).model_dump()
             suite_map = {item.id: item for item in (suite_prompts or [])}
-            selected = [
-                p
-                for p in prev_bundle.prompts
-                if (not req.only_regressions or p.check_delta == "pass->fail")
-            ]
-            rebuilt = [
-                suite_map[p.prompt_id] if p.prompt_id in suite_map else _prompt_item_from_result(p)
-                for p in selected
-            ]
+            selected = [p for p in prev_bundle.prompts if (not req.only_regressions or p.check_delta == "pass->fail")]
+            rebuilt = [suite_map[p.prompt_id] if p.prompt_id in suite_map else _prompt_item_from_result(p) for p in selected]
             params["prompts"] = [item.model_dump() for item in rebuilt]
-            params["suite_source"] = (
-                f"from_run:{req.from_run}{':regressions' if req.only_regressions else ''}"
-            )
+            params["suite_source"] = f"from_run:{req.from_run}{':regressions' if req.only_regressions else ''}"
         else:
             params.setdefault("dtype", "bf16")
             params["sampling"] = effective_sampling.model_dump()
@@ -1150,9 +1122,7 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
             _check_forced_token_bounds(req.forced_token_id, bundle, engine=engine)
             kwargs: dict[str, Any] = {"max_new_tokens": req.max_new_tokens}
             sig = inspect.signature(engine.rebranch)
-            if "side" in sig.parameters or any(
-                param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
-            ):
+            if "side" in sig.parameters or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()):
                 kwargs["side"] = side
             return engine.rebranch(prompt_result, pos, req.forced_token_id, **kwargs)
 
@@ -1200,9 +1170,7 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
         return ann.model_dump()
 
     @app.put("/api/runs/{run_id}/annotations/{annotation_id}", dependencies=[Depends(verify_token)])
-    def api_update_annotation(
-        run_id: str, annotation_id: str, req: AnnotationUpdateRequest
-    ) -> dict[str, Any]:
+    def api_update_annotation(run_id: str, annotation_id: str, req: AnnotationUpdateRequest) -> dict[str, Any]:
         try:
             updated = app.state.store.update_annotation(
                 run_id,
@@ -1214,9 +1182,7 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found") from exc
         except KeyError as exc:
-            raise HTTPException(
-                status_code=404, detail=f"Annotation '{annotation_id}' not found"
-            ) from exc
+            raise HTTPException(status_code=404, detail=f"Annotation '{annotation_id}' not found") from exc
         return updated.model_dump()
 
     @app.delete("/api/runs/{run_id}/annotations/{annotation_id}", dependencies=[Depends(verify_token)])
@@ -1226,9 +1192,7 @@ def create_app(store: Any | None = None, auth_token: str | None = None) -> FastA
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found") from exc
         if not deleted:
-            raise HTTPException(
-                status_code=404, detail=f"Annotation '{annotation_id}' not found"
-            )
+            raise HTTPException(status_code=404, detail=f"Annotation '{annotation_id}' not found")
         return {"deleted": True, "id": annotation_id}
 
     @app.post("/api/runs/{run_id}/pin", dependencies=[Depends(verify_token)])

@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any, Literal
 import uuid
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
 
 def utcnow_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _new_annotation_id() -> str:
@@ -107,7 +107,9 @@ class PreflightFinding(BaseModel):
 class CheckpointInspectInfo(BaseModel):
     ref: ModelRef
     exists: bool = False
-    format: Literal["hf_safetensors", "hf_pytorch", "lora_adapter", "fsdp_unmerged", "deepspeed_unmerged", "hf_hub", "unknown"] = "unknown"
+    format: Literal[
+        "hf_safetensors", "hf_pytorch", "lora_adapter", "fsdp_unmerged", "deepspeed_unmerged", "hf_hub", "unknown"
+    ] = "unknown"
     architecture: str | None = None
     model_type: str | None = None
     num_hidden_layers: int | None = None
@@ -332,7 +334,9 @@ class TokenInternals(BaseModel):
     lens_last_layer_error: float | None = None
     top_k_delta: list[TopKDeltaItem] = Field(default_factory=list)
     delta_logit_lens: list[LayerLensPoint] = Field(default_factory=list)
-    inflection_layer: int | None = None  # Earliest layer from which A and B continuously favor opposite tokens through the final layer
+    inflection_layer: int | None = (
+        None  # Earliest layer from which A and B continuously favor opposite tokens through the final layer
+    )
     largest_step_layer: int | None = None  # Layer with the largest one-layer change of the logit gap
     inflection_summary: str = ""
     inflection_rule_version: int | None = None

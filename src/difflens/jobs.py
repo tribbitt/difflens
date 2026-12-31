@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import inspect
 import json
 import os
@@ -13,6 +12,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -164,9 +164,7 @@ def _coerce_prompts_source_and_config(
     if from_run and store is not None:
         prev = store.load_run(str(from_run))
         only_reg = bool(params.get("only_regressions", False))
-        selected = [
-            p for p in prev.prompts if (not only_reg or p.check_delta == "pass->fail")
-        ]
+        selected = [p for p in prev.prompts if (not only_reg or p.check_delta == "pass->fail")]
         prompts = [
             p.original_prompt.model_copy(deep=True)
             if p.original_prompt is not None
@@ -267,11 +265,7 @@ def _compute_job_fingerprint(
     else:
         fp_b, _ = _quick_ref_fingerprint(ref_b, dtype=dtype)
 
-    eff_thresholds = (
-        thresholds
-        if thresholds is not None
-        else ThresholdConfig.model_validate(params.get("thresholds") or {})
-    )
+    eff_thresholds = thresholds if thresholds is not None else ThresholdConfig.model_validate(params.get("thresholds") or {})
     prompts_payload = [p.model_dump(mode="json") for p in prompts]
     extra = {
         "sequential": bool(params.get("sequential", False)),
@@ -462,8 +456,7 @@ def wait_for_job(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(
-                f"Job '{run_id}' did not reach terminal state within {timeout_sec}s "
-                f"(last status: {status_info['status']})."
+                f"Job '{run_id}' did not reach terminal state within {timeout_sec}s (last status: {status_info['status']})."
             )
         time.sleep(min(poll_interval, remaining))
 
@@ -496,8 +489,8 @@ def cancel_job(run_id: str, store: RunStore | None = None) -> bool:
         try:
             started_dt = datetime.fromisoformat(bundle.started_at.replace("Z", "+00:00"))
             if started_dt.tzinfo is None:
-                started_dt = started_dt.replace(tzinfo=timezone.utc)
-            bundle.duration_sec = round(max(0.0, (datetime.now(timezone.utc) - started_dt).total_seconds()), 2)
+                started_dt = started_dt.replace(tzinfo=UTC)
+            bundle.duration_sec = round(max(0.0, (datetime.now(UTC) - started_dt).total_seconds()), 2)
         except ValueError:
             pass
     bundle.progress = RunProgress(

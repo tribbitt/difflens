@@ -8,8 +8,9 @@ import os
 import signal
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, TextIO
+from typing import Any, TextIO
 
 from difflens.remote.leases import (
     Lease,
@@ -157,7 +158,17 @@ def _invoke_diff_engine(
                 k: v
                 for k, v in all_kwargs.items()
                 if k not in init_kwargs
-                and k not in {"ref_a", "ref_b", "model_a", "model_b", "progress_callback", "progress_cb", "prompt_callback", "prompt_cb"}
+                and k
+                not in {
+                    "ref_a",
+                    "ref_b",
+                    "model_a",
+                    "model_b",
+                    "progress_callback",
+                    "progress_cb",
+                    "prompt_callback",
+                    "prompt_cb",
+                }
             }
         else:
             run_kwargs = {k: v for k, v in all_kwargs.items() if k in run_params}
@@ -255,11 +266,7 @@ def run_worker_payload(
         ) -> None:
             prog_dict = prog.model_dump(mode="json") if isinstance(prog, RunProgress) else dict(prog)
             if prompt_res is not None:
-                res_dict = (
-                    prompt_res.model_dump(mode="json")
-                    if isinstance(prompt_res, PromptDiffResult)
-                    else dict(prompt_res)
-                )
+                res_dict = prompt_res.model_dump(mode="json") if isinstance(prompt_res, PromptDiffResult) else dict(prompt_res)
                 emit({"event": "prompt_done", "prompt_result": res_dict, "progress": prog_dict})
             else:
                 emit({"event": "progress", "progress": prog_dict})
@@ -268,16 +275,10 @@ def run_worker_payload(
             prompt_res: PromptDiffResult | dict[str, Any],
             prog: RunProgress | dict[str, Any] | None = None,
         ) -> None:
-            res_dict = (
-                prompt_res.model_dump(mode="json")
-                if isinstance(prompt_res, PromptDiffResult)
-                else dict(prompt_res)
-            )
+            res_dict = prompt_res.model_dump(mode="json") if isinstance(prompt_res, PromptDiffResult) else dict(prompt_res)
             evt: dict[str, Any] = {"event": "prompt_done", "prompt_result": res_dict}
             if prog is not None:
-                evt["progress"] = (
-                    prog.model_dump(mode="json") if isinstance(prog, RunProgress) else dict(prog)
-                )
+                evt["progress"] = prog.model_dump(mode="json") if isinstance(prog, RunProgress) else dict(prog)
             emit(evt)
 
         bundle = _invoke_diff_engine(
@@ -411,6 +412,7 @@ def main() -> int:
 
     stop_watcher = threading.Event()
     if not consumed_to_eof:
+
         def _watch_stdin_eof() -> None:
             try:
                 while not stop_watcher.is_set():

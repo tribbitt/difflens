@@ -137,7 +137,7 @@ def generate_repro_snippet(
     safe_prompt_preview = _safe_str(prompt_result.prompt_text[:120])
     safe_model_b_path = _safe_str(bundle.model_b.path)
 
-    return f'''# DiffLens repro: prompt_id={safe_prompt_id} @ token {pos} (side={safe_side})
+    return f"""# DiffLens repro: prompt_id={safe_prompt_id} @ token {pos} (side={safe_side})
 # Prompt: {safe_prompt_preview}
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -179,4 +179,4 @@ for l, (ra, rb, la, lb) in enumerate(zip(res_a, res_b, lens_a, lens_b)):
 # lm = LanguageModel({safe_model_b_path})
 # with lm.trace(PREFIX_IDS):
 #     h = [layer.output[0][0, -1].save() for layer in lm.model.layers]
-'''
+"""

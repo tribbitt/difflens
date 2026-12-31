@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -10,8 +9,10 @@ import os
 import shutil
 import tempfile
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 try:
     import fcntl
@@ -291,7 +292,9 @@ class RunStore:
             "non_finite_prompts": counts["non_finite_prompts"],
             "progress": bundle.progress.model_dump(mode="json"),
             # Eval files say nothing about how their answers were made.
-            "settings": None if bundle.mode == "results_diff" else {
+            "settings": None
+            if bundle.mode == "results_diff"
+            else {
                 "max_new_tokens": bundle.sampling.max_new_tokens,
                 "sampling": bundle.sampling.mode,
                 "dtype": str((bundle.metadata or {}).get("dtype") or "").replace("torch.", "") or None,
@@ -428,9 +431,7 @@ class RunStore:
             raw["updated_at"] = live["updated_at"]
             if live["prompts"]:
                 pdir = self.live_prompts_dir(run_id)
-                raw["prompts"] = [
-                    json.loads((pdir / e["file"]).read_text(encoding="utf-8")) for e in live["prompts"]
-                ]
+                raw["prompts"] = [json.loads((pdir / e["file"]).read_text(encoding="utf-8")) for e in live["prompts"]]
         return raw, version
 
     def _load_run_unlocked(self, run_id: str) -> RunBundle:
@@ -448,9 +449,7 @@ class RunStore:
         else:
             if isinstance(raw.get("annotations"), list):
                 patched_raw = dict(raw)
-                patched_raw["annotations"] = [
-                    a.model_dump(mode="json") for a in _parse_annotations(raw["annotations"])
-                ]
+                patched_raw["annotations"] = [a.model_dump(mode="json") for a in _parse_annotations(raw["annotations"])]
                 bundle = RunBundle.model_validate(patched_raw)
             else:
                 bundle = RunBundle.model_validate(raw)
@@ -648,9 +647,7 @@ class RunStore:
 
         # Fallback: scan indexed runs for matching fingerprint (preferring completed/running)
         candidates: list[dict[str, Any]] = [
-            meta
-            for meta in index.get("runs", {}).values()
-            if isinstance(meta, dict) and meta.get("fingerprint") == fingerprint
+            meta for meta in index.get("runs", {}).values() if isinstance(meta, dict) and meta.get("fingerprint") == fingerprint
         ]
         status_rank = {"completed": 0, "running": 1, "queued": 2, "failed": 3, "cancelled": 4}
         candidates.sort(
@@ -784,10 +781,7 @@ class RunStore:
             if sfile.is_file():
                 try:
                     status_data = json.loads(sfile.read_text(encoding="utf-8"))
-                    if (
-                        isinstance(status_data, dict)
-                        and status_data.get("run_version") == [old_version[0], old_version[1]]
-                    ):
+                    if isinstance(status_data, dict) and status_data.get("run_version") == [old_version[0], old_version[1]]:
                         st = rfile.stat()
                         status_data["run_version"] = [st.st_ino, st.st_mtime_ns]
                         _atomic_write_json(sfile, status_data, compact=True)
@@ -883,9 +877,7 @@ class RunStore:
         raw = json.loads(src_path.read_text(encoding="utf-8"))
         if isinstance(raw, dict) and isinstance(raw.get("annotations"), list):
             raw = dict(raw)
-            raw["annotations"] = [
-                a.model_dump(mode="json") for a in _parse_annotations(raw["annotations"])
-            ]
+            raw["annotations"] = [a.model_dump(mode="json") for a in _parse_annotations(raw["annotations"])]
         bundle = RunBundle.model_validate(raw)
         _validate_run_id(bundle.run_id)
         afile = self.annotations_file(bundle.run_id)

@@ -493,11 +493,7 @@ def _validate_safetensors_file(sf_path: Path) -> tuple[bool, str | None, dict[st
         if not isinstance(meta, dict) or "data_offsets" not in meta:
             return False, f"tensor '{tensor_name}' missing data_offsets metadata", None, hdr_len
         offsets = meta["data_offsets"]
-        if (
-            not isinstance(offsets, list)
-            or len(offsets) != 2
-            or not all(isinstance(x, int) for x in offsets)
-        ):
+        if not isinstance(offsets, list) or len(offsets) != 2 or not all(isinstance(x, int) for x in offsets):
             return False, f"tensor '{tensor_name}' has invalid data_offsets {offsets!r}", None, hdr_len
         start_off, end_off = offsets
         if start_off < 0 or end_off < start_off:
@@ -642,12 +638,7 @@ def _estimate_params_and_vram(
             mlp_mult = 2.0 if model_type in _NON_GATED_MLP_MODEL_TYPES else 3.0
 
             # Mixture-of-Experts accounting (Mixtral, Qwen MoE, DeepSeek, Jamba, etc.)
-            num_experts = (
-                cfg.get("num_local_experts")
-                or cfg.get("n_routed_experts")
-                or cfg.get("num_experts")
-                or 1
-            )
+            num_experts = cfg.get("num_local_experts") or cfg.get("n_routed_experts") or cfg.get("num_experts") or 1
             num_experts = int(num_experts) if isinstance(num_experts, int) and num_experts > 1 else 1
             moe_inter = cfg.get("moe_intermediate_size") or cfg.get("intermediate_size") or cfg.get("n_inner") or (4 * hidden)
             dense_inter = cfg.get("intermediate_size") or cfg.get("n_inner") or (4 * hidden)
@@ -953,10 +944,12 @@ def _inspect_local_checkpoint_detailed(
     if cfg is None and local_base_dir is not None:
         cfg = _read_json_if_exists(local_base_dir / "config.json")
     if cfg is None and is_lora:
-        base_candidate = ref.base_model or (
-            adapter_cfg.get("base_model_name_or_path") if adapter_cfg else None
-        )
-        if isinstance(base_candidate, str) and "/" in base_candidate and not safe_path_exists(Path(os.path.expanduser(base_candidate))):
+        base_candidate = ref.base_model or (adapter_cfg.get("base_model_name_or_path") if adapter_cfg else None)
+        if (
+            isinstance(base_candidate, str)
+            and "/" in base_candidate
+            and not safe_path_exists(Path(os.path.expanduser(base_candidate)))
+        ):
             cfg = _try_read_hf_cached_json(base_candidate, "config.json")
 
     gen_cfg = _read_json_if_exists(p / "generation_config.json") if p.is_dir() else None
@@ -1075,11 +1068,7 @@ def _inspect_local_checkpoint_detailed(
         if pad_token_id is None and isinstance(gen_cfg.get("pad_token_id"), int):
             pad_token_id = gen_cfg.get("pad_token_id")
 
-    weight_bytes = (
-        0
-        if is_lora
-        else sum(e.stat().st_size for e in file_entries if e.suffix in {".safetensors", ".bin"})
-    )
+    weight_bytes = 0 if is_lora else sum(e.stat().st_size for e in file_entries if e.suffix in {".safetensors", ".bin"})
     est_params_b, est_vram_gb = _estimate_params_and_vram(cfg, dtype, weight_bytes=weight_bytes)
 
     # LoRA metadata & zero-VRAM lora_B weight inspection
@@ -1497,18 +1486,12 @@ def run_preflight(
                     fix_hint=hint,
                 )
             )
-        elif (
-            info.ref.kind == "local"
-            and info.format in {"hf_safetensors", "hf_pytorch"}
-            and not extras.has_valid_config
-        ):
+        elif info.ref.kind == "local" and info.format in {"hf_safetensors", "hf_pytorch"} and not extras.has_valid_config:
             findings.append(
                 PreflightFinding(
                     severity="fatal",
                     code="CHECKPOINT_INVALID_FORMAT",
-                    message=(
-                        f"{label} directory ({info.ref.path}) has model weight files but no config.json."
-                    ),
+                    message=(f"{label} directory ({info.ref.path}) has model weight files but no config.json."),
                     side=side,
                     fix_hint=(
                         "Add config.json to this checkpoint directory so HuggingFace can load the model "
@@ -1531,9 +1514,7 @@ def run_preflight(
                             f"but local directory '{parent_dir}/' exists and '{info.ref.path}' was not found on disk."
                         ),
                         side=side,
-                        fix_hint=(
-                            f"Verify that local checkpoint '{info.ref.path}' exists, or prefix local paths with './'."
-                        ),
+                        fix_hint=(f"Verify that local checkpoint '{info.ref.path}' exists, or prefix local paths with './'."),
                         details={"parent_dir": str(parent_dir), "raw": info.ref.raw},
                     )
                 )
@@ -1547,9 +1528,7 @@ def run_preflight(
                             "that was not found on disk and was classified as a HuggingFace Hub ID."
                         ),
                         side=side,
-                        fix_hint=(
-                            f"If you meant a local checkpoint, check that '{info.ref.path}' exists (or prefix with './')."
-                        ),
+                        fix_hint=(f"If you meant a local checkpoint, check that '{info.ref.path}' exists (or prefix with './')."),
                         details={"first_segment": first_seg, "raw": info.ref.raw},
                     )
                 )
@@ -1585,8 +1564,7 @@ def run_preflight(
                     severity="fatal",
                     code="MISSING_SHARD_FILES",
                     message=(
-                        f"{label} shard index references {len(missing_shards)} missing file(s): "
-                        + ", ".join(missing_shards[:5])
+                        f"{label} shard index references {len(missing_shards)} missing file(s): " + ", ".join(missing_shards[:5])
                     ),
                     side=side,
                     fix_hint="Ensure all weight shard files listed in the index JSON are present in the checkpoint directory.",
@@ -1706,10 +1684,7 @@ def run_preflight(
                 PreflightFinding(
                     severity="warning",
                     code="EOS_TOKEN_DRIFT",
-                    message=(
-                        f"EOS/stop token drifted between Model A ({eos_a_label}) "
-                        f"and Model B ({eos_b_label})."
-                    ),
+                    message=(f"EOS/stop token drifted between Model A ({eos_a_label}) and Model B ({eos_b_label})."),
                     side="both",
                     fix_hint="Verify generation_config.json and tokenizer eos_token match your serving stop tokens.",
                     details={"eos_a": info_a.eos_token_id, "eos_b": info_b.eos_token_id},
@@ -1719,11 +1694,7 @@ def run_preflight(
         # Vocab size / added special tokens mismatch (never fire without two inspected sides)
         both_toks_inspected = _is_tokenizer_inspected(info_a) and _is_tokenizer_inspected(info_b)
         added_diff = both_toks_inspected and (set(info_a.added_tokens) != set(info_b.added_tokens))
-        vocab_diff = (
-            info_a.vocab_size is not None
-            and info_b.vocab_size is not None
-            and info_a.vocab_size != info_b.vocab_size
-        )
+        vocab_diff = info_a.vocab_size is not None and info_b.vocab_size is not None and info_a.vocab_size != info_b.vocab_size
         if vocab_diff or added_diff:
             only_b = sorted(set(info_b.added_tokens) - set(info_a.added_tokens))
             only_a = sorted(set(info_a.added_tokens) - set(info_b.added_tokens))
@@ -1809,8 +1780,7 @@ def run_preflight(
                                 severity="info",
                                 code="LORA_HOT_SWAP_DISABLED",
                                 message=(
-                                    "Single-base LoRA hot-swap disabled; loading separate models "
-                                    f"because {'; '.join(blockers)}."
+                                    f"Single-base LoRA hot-swap disabled; loading separate models because {'; '.join(blockers)}."
                                 ),
                                 side="both",
                             )
@@ -1863,8 +1833,7 @@ def run_preflight(
                             severity="info",
                             code="LORA_HOT_SWAP_DISABLED",
                             message=(
-                                "Single-base LoRA hot-swap disabled; loading separate models "
-                                f"because {'; '.join(blockers)}."
+                                f"Single-base LoRA hot-swap disabled; loading separate models because {'; '.join(blockers)}."
                             ),
                             side="both",
                         )
@@ -1891,8 +1860,7 @@ def run_preflight(
                                 severity="info",
                                 code="LORA_HOT_SWAP_DISABLED",
                                 message=(
-                                    "Single-base LoRA hot-swap disabled; loading separate models "
-                                    f"because {'; '.join(blockers)}."
+                                    f"Single-base LoRA hot-swap disabled; loading separate models because {'; '.join(blockers)}."
                                 ),
                                 side="both",
                             )
@@ -1929,8 +1897,7 @@ def run_preflight(
                             severity="warning",
                             code="LORA_BASE_MISMATCH",
                             message=(
-                                f"Model B LoRA base_model_name_or_path ('{b_base}') does not match "
-                                f"Model A ('{ref_a.path}')."
+                                f"Model B LoRA base_model_name_or_path ('{b_base}') does not match Model A ('{ref_a.path}')."
                             ),
                             side="b",
                             fix_hint="Diff the LoRA adapter against its actual base model or pass `--base` explicitly.",
@@ -1948,8 +1915,7 @@ def run_preflight(
                                 severity="info",
                                 code="LORA_HOT_SWAP_DISABLED",
                                 message=(
-                                    "Single-base LoRA hot-swap disabled; loading separate models "
-                                    f"because {'; '.join(blockers)}."
+                                    f"Single-base LoRA hot-swap disabled; loading separate models because {'; '.join(blockers)}."
                                 ),
                                 side="both",
                             )
@@ -1986,8 +1952,7 @@ def run_preflight(
                             severity="warning",
                             code="LORA_BASE_MISMATCH",
                             message=(
-                                f"Model A LoRA base_model_name_or_path ('{a_base}') does not match "
-                                f"Model B ('{ref_b.path}')."
+                                f"Model A LoRA base_model_name_or_path ('{a_base}') does not match Model B ('{ref_b.path}')."
                             ),
                             side="a",
                             fix_hint="Diff the LoRA adapter against its actual base model or pass `--base` explicitly.",
@@ -2151,18 +2116,13 @@ def run_preflight(
                     remedies=remedies,
                 )
             if known_exceeds:
-                plan_note = (
-                    f"LoRA hot-swap (~{peak_lora:.1f} GB) exceeds usable VRAM ({usable:.1f} GB) on {device}."
-                )
+                plan_note = f"LoRA hot-swap (~{peak_lora:.1f} GB) exceeds usable VRAM ({usable:.1f} GB) on {device}."
             elif vram_unknown:
                 plan_note = (
-                    f"{partial_prefix} — verify GPU headroom manually "
-                    f"({selected_gpu.free_vram_gb:.1f} GB free on {device})."
+                    f"{partial_prefix} — verify GPU headroom manually ({selected_gpu.free_vram_gb:.1f} GB free on {device})."
                 )
             else:
-                plan_note = (
-                    f"Single-base LoRA hot-swap fits (~{peak_lora:.1f} GB <= {usable:.1f} GB usable on {device})."
-                )
+                plan_note = f"Single-base LoRA hot-swap fits (~{peak_lora:.1f} GB <= {usable:.1f} GB usable on {device})."
             execution_plan = ExecutionPlan(
                 strategy="lora_hot_swap",
                 host=exec_host,
@@ -2215,18 +2175,13 @@ def run_preflight(
                     remedies=remedies,
                 )
             if known_exceeds:
-                plan_note = (
-                    f"Sequential load (~{peak_seq:.1f} GB) exceeds usable VRAM ({usable:.1f} GB) on {device}."
-                )
+                plan_note = f"Sequential load (~{peak_seq:.1f} GB) exceeds usable VRAM ({usable:.1f} GB) on {device}."
             elif vram_unknown:
                 plan_note = (
-                    f"{partial_prefix} — verify GPU headroom manually "
-                    f"({selected_gpu.free_vram_gb:.1f} GB free on {device})."
+                    f"{partial_prefix} — verify GPU headroom manually ({selected_gpu.free_vram_gb:.1f} GB free on {device})."
                 )
             else:
-                plan_note = (
-                    f"Sequential load fits (~{peak_seq:.1f} GB <= {usable:.1f} GB usable on {device})."
-                )
+                plan_note = f"Sequential load fits (~{peak_seq:.1f} GB <= {usable:.1f} GB usable on {device})."
             execution_plan = ExecutionPlan(
                 strategy="sequential",
                 host=exec_host,

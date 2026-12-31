@@ -169,7 +169,9 @@ def test_window_bounds_round_trip(tmp_path: Path) -> None:
     assert desktop.load_window_bounds(path) == saved
 
 
-@pytest.mark.parametrize("text", [None, "", "{", "[]", "null", "{}", '{"width": "wide", "height": 1}', '{"width": 1e999, "height": 1}'])
+@pytest.mark.parametrize(
+    "text", [None, "", "{", "[]", "null", "{}", '{"width": "wide", "height": 1}', '{"width": 1e999, "height": 1}']
+)
 def test_damaged_window_state_gives_defaults(tmp_path: Path, text: str | None) -> None:
     path = tmp_path / "window.json"
     if text is not None:
@@ -709,8 +711,8 @@ def test_launch_focus_never_takes_the_focus_twice(monkeypatch: pytest.MonkeyPatc
     appkit = pytest.importorskip("AppKit")
     blocks: dict[str, Any] = {}
     center = MagicMock()
-    center.defaultCenter().addObserverForName_object_queue_usingBlock_.side_effect = (
-        lambda name, _object, _queue, block: blocks.update({name: block})
+    center.defaultCenter().addObserverForName_object_queue_usingBlock_.side_effect = lambda name, _object, _queue, block: (
+        blocks.update({name: block})
     )
     monkeypatch.setattr(pytest.importorskip("Foundation"), "NSNotificationCenter", center)
     calls: list[Any] = []
@@ -778,8 +780,8 @@ def test_titlebar_has_an_empty_compact_toolbar_except_in_full_screen() -> None:
     frame = native.frame()
     posted: dict[str, Any] = {}
     center = MagicMock()
-    center.defaultCenter().addObserverForName_object_queue_usingBlock_.side_effect = (
-        lambda name, _window, _queue, block: posted.update({name: block})
+    center.defaultCenter().addObserverForName_object_queue_usingBlock_.side_effect = lambda name, _window, _queue, block: (
+        posted.update({name: block})
     )
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(pytest.importorskip("Foundation"), "NSNotificationCenter", center)
@@ -802,7 +804,11 @@ def test_titlebar_has_an_empty_compact_toolbar_except_in_full_screen() -> None:
 
 def test_background_follows_the_page_theme(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     tokens_file = desktop.WEB_DIR / "tokens.css"
-    css_text = tokens_file.read_text(encoding="utf-8") if tokens_file.is_file() else (desktop.WEB_DIR / "base.css").read_text(encoding="utf-8")
+    css_text = (
+        tokens_file.read_text(encoding="utf-8")
+        if tokens_file.is_file()
+        else (desktop.WEB_DIR / "base.css").read_text(encoding="utf-8")
+    )
     assert desktop.theme_background(theme="dark") in css_text
     monkeypatch.setattr(desktop, "WEB_DIR", tmp_path)
     assert desktop.theme_background(theme="dark") == desktop.FALLBACK_BACKGROUND
@@ -893,7 +899,9 @@ def test_cli_reports_used_port(launches: list[tuple[Any, ...]], monkeypatch: pyt
     assert launches == []
 
 
-def test_module_entry_shows_errors_from_the_app_bundle(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_module_entry_shows_errors_from_the_app_bundle(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     alerts: list[list[str]] = []
     monkeypatch.setattr(desktop, "desktop_unavailable_reason", lambda: "no display")
     monkeypatch.setattr(desktop.subprocess, "run", lambda cmd, **_: alerts.append(cmd))
@@ -985,9 +993,7 @@ def test_install_app_builds_a_complete_bundle(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the launcher is a bash script")
-def test_launcher_starts_the_desktop_module_with_a_clean_environment(
-    tmp_path: Path, trusted_python: None, macos: None
-) -> None:
+def test_launcher_starts_the_desktop_module_with_a_clean_environment(tmp_path: Path, trusted_python: None, macos: None) -> None:
     fake_python = tmp_path / "it's a venv" / "python"
     fake_python.parent.mkdir()
     fake_python.write_text('#!/bin/bash\necho "args: $*"\necho "pythonpath: ${PYTHONPATH-unset}"\necho "path: $PATH"\npwd\n')

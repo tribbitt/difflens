@@ -17,9 +17,10 @@ import time
 import traceback
 import urllib.request
 import webbrowser
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
 from difflens import EXIT_OK, EXIT_RUNTIME_ERROR, __version__
@@ -294,9 +295,7 @@ class DesktopBridge:
         # The macOS dialog rejects the empty extension list that pywebview builds for `*.*`.
         if sys.platform == "darwin" and any("*.*" in f for f in filters):
             filters = ()
-        return self._file_dialog(
-            webview.FileDialog.OPEN, directory=_dialog_directory(start_dir), file_types=filters
-        )
+        return self._file_dialog(webview.FileDialog.OPEN, directory=_dialog_directory(start_dir), file_types=filters)
 
     def save_file(self, default_name: str, content: str, file_types: list[str] | None = None) -> str | None:
         """Ask where to save, then write `content` as UTF-8. Returns the path, or None on cancel."""
@@ -522,7 +521,7 @@ def _macos_system_is_dark() -> bool:
 
 def _set_macos_dark_appearance(theme: str = "system") -> None:
     """Apply saved theme appearance on macOS; leave 'system' untouched so it follows macOS."""
-    from AppKit import NSAppearance, NSApplication, NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+    from AppKit import NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication
 
     app = NSApplication.sharedApplication()
     if theme == "dark":
@@ -848,11 +847,11 @@ def run_desktop(run_id: str | None = None, *, port: int = 0, store: Any | None =
             window.events.before_show += lambda: _configure_macos_inset_titlebar(window)
             window.events.before_show += macos_bounds.track
             window.events.shown += lambda: AppHelper.callAfter(focus.take)
-            window.events.shown += lambda: AppHelper.callAfter(
-                _extend_macos_menu, window.localization["cocoa.menu.edit"]
-            )
+            window.events.shown += lambda: AppHelper.callAfter(_extend_macos_menu, window.localization["cocoa.menu.edit"])
             window.events.loaded += lambda: AppHelper.callAfter(focus.take)
-            window.events.loaded += lambda: AppHelper.callAfter(_let_tab_reach_all_controls, window)  # the page is in the window now
+            window.events.loaded += lambda: AppHelper.callAfter(
+                _let_tab_reach_all_controls, window
+            )  # the page is in the window now
         else:
             frame = asdict(bounds)
             window.events.resized += lambda width, height: frame.update(width=int(width), height=int(height))

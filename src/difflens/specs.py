@@ -220,10 +220,7 @@ def fingerprint_local_checkpoint(
     # Hash safetensors headers, mtime/size, and full-file / per-tensor stride samples so
     # modifying weights anywhere in the file invalidates the fingerprint.
     try:
-        weight_files = sorted(
-            p for p in path.iterdir()
-            if safe_path_is_file(p) and p.suffix in {".safetensors", ".bin", ".pt"}
-        )
+        weight_files = sorted(p for p in path.iterdir() if safe_path_is_file(p) and p.suffix in {".safetensors", ".bin", ".pt"})
     except (OSError, ValueError):
         weight_files = []
     for wf in weight_files:
@@ -415,7 +412,7 @@ def compare_model_identities(
 def fingerprint_hub_model(repo_id: str, revision: str | None = None) -> str:
     """Fingerprint a Hub model by its commit SHA when the local cache knows it, else by repo and revision."""
     resolved = resolve_hub_commit(repo_id, revision) or revision or "main"
-    return hashlib.sha256(f"hf_hub:{repo_id}@{resolved}".encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(f"hf_hub:{repo_id}@{resolved}".encode()).hexdigest()[:16]
 
 
 def fingerprint_model_ref(ref: ModelRef) -> str:
@@ -506,18 +503,15 @@ def classify_model_load_error(
     if load_side is not None and "side" not in base_details:
         base_details["side"] = load_side
 
-    if (
-        class_names & {"GatedRepoError", "LocalTokenNotFoundError", "DisabledRepoError"}
-        or any(
-            marker in combined
-            for marker in (
-                "401 client error",
-                "403 client error",
-                "gated repo",
-                "cannot access gated repo",
-                "restricted and you are not in the authorized list",
-                "invalid username or password",
-            )
+    if class_names & {"GatedRepoError", "LocalTokenNotFoundError", "DisabledRepoError"} or any(
+        marker in combined
+        for marker in (
+            "401 client error",
+            "403 client error",
+            "gated repo",
+            "cannot access gated repo",
+            "restricted and you are not in the authorized list",
+            "invalid username or password",
         )
     ):
         return StructuredError(
@@ -534,18 +528,21 @@ def classify_model_load_error(
             ],
         )
 
-    if (
-        class_names & {"RepositoryNotFoundError", "RevisionNotFoundError", "EntryNotFoundError", "RemoteEntryNotFoundError", "HFValidationError"}
-        or any(
-            marker in combined
-            for marker in (
-                "404 client error",
-                "repository not found",
-                "is not a local folder and is not a valid model identifier",
-                "does not appear to have a file named",
-                "is not a valid git identifier",
-                "revision not found",
-            )
+    if class_names & {
+        "RepositoryNotFoundError",
+        "RevisionNotFoundError",
+        "EntryNotFoundError",
+        "RemoteEntryNotFoundError",
+        "HFValidationError",
+    } or any(
+        marker in combined
+        for marker in (
+            "404 client error",
+            "repository not found",
+            "is not a local folder and is not a valid model identifier",
+            "does not appear to have a file named",
+            "is not a valid git identifier",
+            "revision not found",
         )
     ):
         return StructuredError(
@@ -555,30 +552,26 @@ def classify_model_load_error(
             details=base_details,
         )
 
-    if (
-        class_names
-        & {
-            "OfflineModeIsEnabled",
-            "LocalEntryNotFoundError",
-            "ConnectionError",
-            "ConnectTimeout",
-            "ReadTimeout",
-            "NewConnectionError",
-            "NameResolutionError",
-            "MaxRetryError",
-        }
-        or any(
-            marker in combined
-            for marker in (
-                "outgoing traffic has been disabled",
-                "offline mode",
-                "we couldn't connect to",
-                "failed to establish a new connection",
-                "name or service not known",
-                "could not resolve host",
-                "temporary failure in name resolution",
-                "max retries exceeded",
-            )
+    if class_names & {
+        "OfflineModeIsEnabled",
+        "LocalEntryNotFoundError",
+        "ConnectionError",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "NewConnectionError",
+        "NameResolutionError",
+        "MaxRetryError",
+    } or any(
+        marker in combined
+        for marker in (
+            "outgoing traffic has been disabled",
+            "offline mode",
+            "we couldn't connect to",
+            "failed to establish a new connection",
+            "name or service not known",
+            "could not resolve host",
+            "temporary failure in name resolution",
+            "max retries exceeded",
         )
     ):
         return StructuredError(
