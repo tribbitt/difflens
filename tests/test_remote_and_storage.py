@@ -358,15 +358,14 @@ def test_gpu_lease_not_stolen_while_local_pid_alive_and_canonical_key(tmp_path: 
     assert resolve_gpu_lease_key(0) != resolve_gpu_lease_key(1)
 
 
-def test_detect_default_backend_avoids_cold_torch_import(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_detect_default_backend_avoids_cold_torch_import_on_macos_and_uses_torch_first_on_linux(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
     import difflens.remote.leases as leases_mod
 
+    # On macOS, arm64/x86_64 resolve without cold-importing torch
     monkeypatch.delitem(sys.modules, "torch", raising=False)
-    monkeypatch.setattr(leases_mod.shutil, "which", lambda name: "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None)
-    assert leases_mod._detect_default_backend() == "cuda"
-    assert "torch" not in sys.modules
-
-    monkeypatch.setattr(leases_mod.shutil, "which", lambda _name: None)
     monkeypatch.setattr(leases_mod.sys, "platform", "darwin")
     monkeypatch.setattr(leases_mod.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(leases_mod.importlib.util, "find_spec", lambda name: object() if name == "torch" else None)
@@ -376,6 +375,29 @@ def test_detect_default_backend_avoids_cold_torch_import(monkeypatch: pytest.Mon
     monkeypatch.setattr(leases_mod.platform, "machine", lambda: "x86_64")
     assert leases_mod._detect_default_backend() == "cpu"
     assert "torch" not in sys.modules
+
+    # On Linux, torch takes precedence over nvidia-smi even when torch is not yet loaded, so a cold
+    # worker and a loaded server always compute the same lease key (e.g. CPU-only torch build)
+    import builtins
+
+    fake_cpu_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        backends=types.SimpleNamespace(mps=None),
+    )
+    orig_import = builtins.__import__
+
+    def _fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "torch":
+            return fake_cpu_torch
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(leases_mod.sys, "platform", "linux")
+    monkeypatch.setattr(leases_mod.shutil, "which", lambda name: "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None)
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.setattr(builtins, "__import__", _fake_import)
+    assert leases_mod._detect_default_backend() == "cpu"
+    monkeypatch.setitem(sys.modules, "torch", fake_cpu_torch)
+    assert leases_mod._detect_default_backend() == "cpu"
 
 
 def test_pid_is_alive_returns_false_for_zombie() -> None:

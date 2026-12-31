@@ -97,21 +97,27 @@ def _detect_default_backend() -> str:
         except Exception:
             pass
 
-    # Avoid cold-importing PyTorch during preflight/lease acquisition.
-    if shutil.which("nvidia-smi"):
-        return "cuda"
+    # On macOS, avoid cold-importing PyTorch during preflight/lease acquisition
+    # (matches preflight._detect_mps_via_torch).
     if sys.platform == "darwin":
         if platform.machine().lower() == "arm64" and importlib.util.find_spec("torch") is not None:
             return "mps"
         return "cpu"
-    if (shutil.which("rocm-smi") or Path("/dev/kfd").exists()) and importlib.util.find_spec("torch") is not None:
+
+    if importlib.util.find_spec("torch") is not None:
         try:
             import torch  # type: ignore[import-not-found]
 
             if torch.cuda.is_available():
                 return "cuda"
+            mps = getattr(torch.backends, "mps", None)
+            if mps is not None and mps.is_available():
+                return "mps"
+            return "cpu"
         except Exception:
             pass
+    if shutil.which("nvidia-smi"):
+        return "cuda"
     return "cpu"
 
 

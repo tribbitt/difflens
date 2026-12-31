@@ -124,13 +124,6 @@ class _LocalInspectExtras:
 def _detect_cuda_via_torch() -> list[GpuInfo] | None:
     if sys.platform == "darwin":
         return []
-    if "torch" not in sys.modules and not (
-        shutil.which("nvidia-smi")
-        or shutil.which("rocm-smi")
-        or Path("/dev/kfd").exists()
-        or Path("/dev/nvidiactl").exists()
-    ):
-        return []
     try:
         import torch  # type: ignore[import-not-found]
     except Exception:
@@ -358,12 +351,7 @@ def _detect_mps_via_torch() -> list[GpuInfo]:
 
 
 def detect_local_gpus() -> list[GpuInfo]:
-    """Detect local CUDA GPUs (nvidia-smi or torch.cuda), Apple Silicon MPS, or CPU ([])."""
-    if sys.platform != "darwin" and "torch" not in sys.modules:
-        cuda_smi = _detect_cuda_via_nvidia_smi()
-        if cuda_smi:
-            return cuda_smi
-
+    """Detect local CUDA GPUs (torch.cuda or nvidia-smi), Apple Silicon MPS, or CPU ([])."""
     cuda_torch = _detect_cuda_via_torch()
     if cuda_torch:
         return cuda_torch
