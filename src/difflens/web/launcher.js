@@ -32,6 +32,7 @@ FL.Launcher = class Launcher {
     this.machineNote = null; // { text, isBad } about a remote machine
     this.runs = [];
     this.fromRun = null; // the run whose prompts the next run repeats
+    this.defaults = []; // the measures that new comparisons start with, from the settings
     this.runOptions = null; // the options of the run that this form started from
     this.overrides = new Set(); // the options that a fix for a failed run changed, until the user changes them
     this.checked = null; // { key, report } of the last finished setup check
@@ -47,7 +48,8 @@ FL.Launcher = class Launcher {
       if (this.isLate) { this.isLate = false; this.renderAll(); }
     }), true);
     // An empty page starts in Model A. The app shows the page by changing `hidden`.
-    new MutationObserver(() => { this.focusFirst(); this.reveal(); }).observe(root, { attributes: true, attributeFilter: ["hidden"] });
+    // A run view can change the saved measures, so read them each time the page shows.
+    new MutationObserver(() => { this.focusFirst(); this.reveal(); if (!root.hidden) this.loadMeasures(); }).observe(root, { attributes: true, attributeFilter: ["hidden"] });
   }
 
   // ---------------------------------------------------------------- layout
@@ -104,6 +106,8 @@ FL.Launcher = class Launcher {
       h("p", { class: "hint example" }, "One line of a .jsonl suite: ", h("code", null, '{"id": "refund-1", "prompt": "…", "tag": "guard", "checks": ["json"]}')));
     el.pack = h("div", { class: "pack" }, h("p", { class: "empty" }, "Loading prompts"));
     el.preview = h("details", { class: "preview" }, h("summary", null, icon("chevron", "twist"), "Preview prompts"), el.pack);
+    el.measures = h("div", { class: "measures-line", hidden: true });
+    el.resultsMeasures = h("div", { class: "measures-line", hidden: true });
     this.suiteKind = "smoke";
 
     // Advanced options
@@ -146,7 +150,7 @@ FL.Launcher = class Launcher {
         el.pairNote,
         h("section", { class: "card prompt-set", "aria-label": "Prompts to test" },
           h("div", { class: "prompt-set-head" }, h("div", null, el.suiteTitle, el.suiteNote), el.suiteKind),
-          el.packNote, el.suiteField, el.preview),
+          el.packNote, el.suiteField, el.preview, el.measures),
         el.advanced),
       el.setup);
 
@@ -176,7 +180,7 @@ FL.Launcher = class Launcher {
         h("section", { class: "card prompt-set", "aria-label": "Checks" },
           h("div", { class: "prompt-set-head" }, h("div", null, h("h2", null, "Checks", h("span", { class: "tag" }, " · Optional")),
             h("p", { class: "hint" }, "Add checks from a suite file, or use the results in the files."))),
-          h("div", { class: "prompt-set-body" }, file("resultsSuite", "Suite file", "suite", { hint: "A .jsonl or .json file, or a difflens.yaml", isOptional: true })))),
+          h("div", { class: "prompt-set-body" }, file("resultsSuite", "Suite file", "suite", { hint: "A .jsonl or .json file, or a difflens.yaml", isOptional: true })), el.resultsMeasures)),
       h("aside", { class: "card setup", "aria-label": "File format" },
         h("div", { class: "setup-head" }, h("h2", null, "File format")),
         h("div", { class: "setup-body" },
@@ -581,8 +585,68 @@ FL.Launcher = class Launcher {
     }
   }
 
+  // ---------------------------------------------------------------- measures
+
+  async loadMeasures() {
+    try {
+      this.defaults = await FL.measures.loadDefaults(this.app.api);
+    } catch (err) {
+      console.warn("DiffLens could not read the saved measures.", err);
+    }
+    this.renderMeasures();
+  }
+
+  /** The measures of the run this form started from. The server also carries them when the run repeats its prompts. */
+  get carried() { return (this.fromRun?.measures || []).map(FL.measures.specOf); }
+
+  /** The measures of the next comparison: those of the earlier run, then the saved ones. A name counts once. */
+  measureSpecs({ withCarried = true } = {}) {
+    const carried = withCarried ? this.carried : [];
+    return [...carried, ...this.defaults.filter((d) => !carried.some((c) => FL.measures.sameName(c.name, d.name)))];
+  }
+
+  /** One quiet line under the prompts: the measures that the next comparison starts with. Nothing without any. */
+  renderMeasures() {
+    const { h, icon } = FL;
+    const draw = (box, withCarried) => {
+      const carried = withCarried ? this.carried : [];
+      const saved = this.measureSpecs({ withCarried }).slice(carried.length);
+      box.hidden = !carried.length && !saved.length;
+      if (box.hidden) { FL.fill(box); return; }
+      const drop = (names) => this.dropMeasures(names);
+      FL.fill(box, h("span", { class: "measures-line-label" }, "Measures"),
+        carried.length > 0 && h("span", { class: "measure-pick is-carried", title: "From the run that this comparison starts from" }, `${carried.map((m) => m.name).join(", ")} (from the earlier run)`),
+        saved.map((m) => h("span", { class: "measure-pick", title: FL.measures.howText(m) }, h("span", { class: "truncate" }, m.name),
+          h("button", { type: "button", class: "btn btn-icon", title: `Stop using ${m.name} in new comparisons`, "aria-label": `Stop using ${m.name} in new comparisons`, onclick: () => drop([m.name]) }, icon("close")))),
+        saved.length > 1 && h("button", { type: "button", class: "link", title: "Stop using these measures in new comparisons", onclick: () => drop(saved.map((m) => m.name)) }, "Remove all"));
+    };
+    draw(this.el.measures, true);
+    draw(this.el.resultsMeasures, false);
+  }
+
+  /** Take measures out of the saved ones, so this and later comparisons start without them. */
+  async dropMeasures(names) {
+    const box = [this.el.measures, this.el.resultsMeasures].find((el) => el.contains(document.activeElement));
+    const before = this.defaults;
+    this.defaults = before.filter((m) => !names.some((name) => FL.measures.sameName(name, m.name)));
+    // The button that had the focus is gone. The first one in the line takes it, else the main button.
+    const draw = () => {
+      this.renderMeasures();
+      if (box) (box.querySelector("button") || (box === this.el.measures ? this.el.launch : this.el.launchResults)).focus();
+    };
+    draw();
+    try {
+      this.defaults = await FL.measures.saveDefaults(this.app.api, this.defaults);
+    } catch (err) {
+      this.defaults = before;
+      this.app.notify(err.message, "bad");
+    }
+    draw();
+  }
+
   /** Get the prompts and the recent models. The app calls this once it has a session. */
   load() {
+    this.loadMeasures();
     if (!this.packPrompts) this.loadPack();
     this.loadModels();
     this.focusFirst();
@@ -641,6 +705,7 @@ FL.Launcher = class Launcher {
     const hasPrompts = (run.prompts || []).length > 0;
     if (!hasPrompts) this.app.notify("That run has no saved prompts, so the built-in prompts are set.");
     this.setSuiteKind(hasPrompts ? prompts : "smoke");
+    this.renderMeasures();
     this.changed();
   }
 
@@ -982,6 +1047,7 @@ FL.Launcher = class Launcher {
           ...this.request(), suite: this.suiteKind === "file" ? this.el.suite.value : null,
           from_run: isFromRun ? this.fromRun.run_id : null, only_regressions: this.suiteKind === "run",
           force: this.el.force.checked, trust_remote_code: this.el.trustRemoteCode.checked, sampling: this.sampling(),
+          measures: this.measureSpecs(),
         },
       });
       this.app.openRun(run.run_id);
@@ -1031,7 +1097,7 @@ FL.Launcher = class Launcher {
     try {
       const run = await this.app.api("/api/runs/results-diff", {
         method: "POST",
-        body: { results_a_path: el.resultsA.value, results_b_path: el.resultsB.value, suite_path: el.resultsSuite.value || null },
+        body: { results_a_path: el.resultsA.value, results_b_path: el.resultsB.value, suite_path: el.resultsSuite.value || null, measures: this.measureSpecs({ withCarried: false }) },
       });
       this.app.openRun(run.run_id);
     } catch (err) {

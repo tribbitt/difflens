@@ -103,6 +103,13 @@
 .preview > summary { padding: var(--s2) var(--s4); font-size: var(--fs-small); color: var(--ink-3); border-radius: 0 0 var(--r-panel) var(--r-panel); }
 .preview > summary:hover { color: var(--ink); }
 .preview > summary:focus-visible { outline-offset: -2px; }
+/* The measures of the next comparison: one quiet line at the foot of the card, like the preview above it. */
+.measures-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); padding: var(--s2) var(--s4); font-size: var(--fs-small); color: var(--ink-3); border-top: 1px solid var(--line); }
+.measures-line-label { margin-right: var(--s1); }
+.measure-pick { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; height: 22px; padding: 0 2px 0 var(--s2); color: var(--ink-2); border: 1px solid var(--line); border-radius: var(--r-inner); }
+.measure-pick.is-carried { padding: 0; border: 0; }
+.measure-pick .btn-icon { width: 18px; height: 18px; border-radius: var(--r-small); }
+.measure-pick .icon { width: 12px; height: 12px; }
 .pack { max-height: min(360px, 44vh); padding-bottom: var(--s2); overflow: auto; }
 .pack-title { display: flex; align-items: center; gap: var(--s2); padding: var(--s2) var(--s4) var(--s1); font-size: var(--fs-small); }
 .pack-title .tag { font-weight: 400; }
