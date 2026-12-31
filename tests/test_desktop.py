@@ -953,8 +953,14 @@ def trusted_python(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(app_install, "_check_bundle_python", lambda python: None)
 
 
+@pytest.fixture
+def macos(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bundle is only files, so any system can build it."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+
 def test_install_app_builds_a_complete_bundle(
-    tmp_path: Path, trusted_python: None, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, trusted_python: None, macos: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("DIFFLENS_HOME", str(tmp_path / "my home"))
     monkeypatch.delenv("HF_HOME", raising=False)
@@ -979,7 +985,9 @@ def test_install_app_builds_a_complete_bundle(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the launcher is a bash script")
-def test_launcher_starts_the_desktop_module_with_a_clean_environment(tmp_path: Path, trusted_python: None) -> None:
+def test_launcher_starts_the_desktop_module_with_a_clean_environment(
+    tmp_path: Path, trusted_python: None, macos: None
+) -> None:
     fake_python = tmp_path / "it's a venv" / "python"
     fake_python.parent.mkdir()
     fake_python.write_text('#!/bin/bash\necho "args: $*"\necho "pythonpath: ${PYTHONPATH-unset}"\necho "path: $PATH"\npwd\n')
@@ -997,7 +1005,7 @@ def test_launcher_starts_the_desktop_module_with_a_clean_environment(tmp_path: P
     assert Path(log[3]).resolve() == home.resolve()
 
 
-def test_install_app_replaces_only_its_own_bundle(tmp_path: Path, trusted_python: None) -> None:
+def test_install_app_replaces_only_its_own_bundle(tmp_path: Path, trusted_python: None, macos: None) -> None:
     first = app_install.install_app(tmp_path)
     leftover = Path(first["app_path"]) / "Contents" / "old"
     leftover.touch()
