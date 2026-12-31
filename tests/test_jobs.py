@@ -474,7 +474,8 @@ def test_worker_that_cannot_start_marks_the_run_failed(tmp_path: Path, monkeypat
         with pytest.raises(OSError, match="Too many open files"):
             start_async_diff_job(params, store=store)
 
-    [failed] = store.list_runs()
+    [failed_summary] = store.list_run_summaries()
+    failed = store.load_run(failed_summary["run_id"])
     assert failed.status == "failed"
     assert failed.error is not None
     assert failed.error.error_code == "WORKER_START_FAILED"

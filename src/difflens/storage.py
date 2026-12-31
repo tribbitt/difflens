@@ -611,23 +611,6 @@ class RunStore:
         run_entries.sort(key=lambda e: str(e.get("created_at") or ""), reverse=True)
         return run_entries[:limit]
 
-    def list_runs(self, limit: int = 50) -> list[RunBundle]:
-        """List stored RunBundles, newest first."""
-        summaries = self.list_run_summaries(limit=limit * 2)
-        bundles: list[RunBundle] = []
-        for entry in summaries:
-            if len(bundles) >= limit:
-                break
-            rid = entry.get("run_id")
-            if not rid:
-                continue
-            try:
-                bundles.append(self.load_run(str(rid)))
-            except Exception:
-                continue
-        bundles.sort(key=lambda b: b.created_at, reverse=True)
-        return bundles[:limit]
-
     def find_by_fingerprint(self, fingerprint: str) -> RunBundle | None:
         """Find an existing RunBundle matching `fingerprint` for idempotent reuse."""
         if not fingerprint:

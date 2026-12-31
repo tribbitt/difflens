@@ -69,6 +69,7 @@ from difflens.engine.logits_store import (
     _SEQ_LOGITS_RAM_BUDGET_BYTES,  # noqa: F401
     _SequentialLogitsStore,
 )
+from difflens.errors import is_out_of_memory
 from difflens.schemas import (
     ModelRef,
     PreflightReport,
@@ -187,11 +188,10 @@ def _select_top_n_candidates(
 
 def _is_fatal_engine_error(exc: BaseException) -> bool:
     """True for errors that would also stop every later prompt: out of memory, or a broken CUDA context."""
-    oom_cls = getattr(torch, "OutOfMemoryError", None)
-    if isinstance(exc, MemoryError) or (isinstance(oom_cls, type) and isinstance(exc, oom_cls)):
+    if is_out_of_memory(exc):
         return True
     text = str(exc).lower()
-    return "out of memory" in text or "device-side assert" in text or "cuda error" in text
+    return "device-side assert" in text or "cuda error" in text
 
 
 def _describe_error(exc: BaseException) -> str:

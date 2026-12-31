@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TextIO
 
+from difflens.errors import is_out_of_memory
 from difflens.remote.leases import (
     Lease,
     LeaseConflictError,
@@ -303,17 +304,7 @@ def run_worker_payload(
         emit({"event": "complete", "bundle": bundle.model_dump(mode="json")})
         return 0
     except Exception as exc:
-        is_oom = isinstance(exc, MemoryError) or "out of memory" in str(exc).lower()
-        if not is_oom:
-            try:
-                import torch
-
-                oom_cls = getattr(torch, "OutOfMemoryError", None)
-                cuda_oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
-                if (oom_cls and isinstance(exc, oom_cls)) or (cuda_oom_cls and isinstance(exc, cuda_oom_cls)):
-                    is_oom = True
-            except Exception:
-                pass
+        is_oom = is_out_of_memory(exc)
         load_side = exception_load_side(exc)
         side_details: dict[str, Any] = {"side": load_side} if load_side is not None else {}
         if is_oom:

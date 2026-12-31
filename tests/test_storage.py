@@ -77,9 +77,9 @@ def test_run_store_full_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     store.save_run(b1)
     store.save_run(b2)
 
-    # list_runs returns newest first
-    runs = store.list_runs()
-    assert [r.run_id for r in runs] == ["run_00000002", "run_00000001"]
+    # list_run_summaries returns newest first
+    runs = store.list_run_summaries()
+    assert [r["run_id"] for r in runs] == ["run_00000002", "run_00000001"]
 
     # find_by_fingerprint returns exact match
     found = store.find_by_fingerprint("fp_1111")

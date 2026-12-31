@@ -21,7 +21,7 @@ from difflens.checks import (
     summarize_coverage_and_verdict,
 )
 from difflens.preflight import (
-    inspect_local_checkpoint,
+    _inspect_local_checkpoint_detailed,
 )
 from difflens.results_diff import load_results_jsonl, run_results_diff
 from difflens.schemas import (
@@ -219,8 +219,8 @@ def test_changed_local_checkpoint_is_detected_for_an_old_run(tmp_path: Path) -> 
     ref_a, ref_b = parse_model_ref(str(ckpt_a)), parse_model_ref(str(ckpt_b))
     report = PreflightReport(
         ok=True,
-        model_a=inspect_local_checkpoint(ref_a),
-        model_b=inspect_local_checkpoint(ref_b),
+        model_a=_inspect_local_checkpoint_detailed(ref_a)[0],
+        model_b=_inspect_local_checkpoint_detailed(ref_b)[0],
     )
     # Preflight, job submission, and the engine must agree on the fingerprint
     assert report.model_a.fingerprint == fingerprint_model_ref(ref_a)
@@ -261,7 +261,7 @@ def test_hub_fingerprint_is_the_same_everywhere_and_follows_the_commit(tmp_path:
     ref = parse_model_ref("org/tiny")
     before = fingerprint_hub_model("org/tiny")
     assert _quick_ref_fingerprint(ref) == (before, True)
-    assert inspect_local_checkpoint(ref).fingerprint == before
+    assert _inspect_local_checkpoint_detailed(ref)[0].fingerprint == before
 
     _write_hf_cache_ref(tmp_path / "hub", "org/tiny", "a" * 40)
     at_commit_a = fingerprint_hub_model("org/tiny")

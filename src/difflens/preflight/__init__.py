@@ -44,7 +44,6 @@ from difflens.preflight.inspect import (
     _resolve_local_base_dir,  # noqa: F401
     _try_read_hf_cached_json,  # noqa: F401
     _validate_safetensors_file,  # noqa: F401
-    inspect_local_checkpoint,  # noqa: F401
 )
 from difflens.schemas import (
     CheckpointInspectInfo,

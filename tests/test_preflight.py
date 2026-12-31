@@ -16,8 +16,8 @@ import pytest
 from safetensors.numpy import save_file
 
 from difflens.preflight import (
+    _inspect_local_checkpoint_detailed,
     detect_local_gpus,
-    inspect_local_checkpoint,
     run_preflight,
 )
 from difflens.schemas import (
@@ -152,7 +152,7 @@ def _make_lora_ckpt(
 def test_inspect_valid_hf_safetensors_and_fingerprint(tmp_path: Path) -> None:
     ckpt = _make_hf_safetensors_ckpt(tmp_path / "model_a", weight_seed=1)
     ref = parse_model_ref(str(ckpt))
-    info = inspect_local_checkpoint(ref, dtype="bf16")
+    info, _ = _inspect_local_checkpoint_detailed(ref, dtype="bf16")
 
     assert info.exists is True
     assert info.format == "hf_safetensors"
@@ -174,9 +174,9 @@ def test_inspect_valid_hf_safetensors_and_fingerprint(tmp_path: Path) -> None:
     ckpt_same = tmp_path / "model_a_copy"
     shutil.copytree(ckpt, ckpt_same)
     ckpt_diff = _make_hf_safetensors_ckpt(tmp_path / "model_b", weight_seed=2)
-    assert inspect_local_checkpoint(parse_model_ref(str(ckpt))).fingerprint == info.fingerprint
-    assert inspect_local_checkpoint(parse_model_ref(str(ckpt_same))).fingerprint == info.fingerprint
-    assert inspect_local_checkpoint(parse_model_ref(str(ckpt_diff))).fingerprint != info.fingerprint
+    assert _inspect_local_checkpoint_detailed(parse_model_ref(str(ckpt)))[0].fingerprint == info.fingerprint
+    assert _inspect_local_checkpoint_detailed(parse_model_ref(str(ckpt_same)))[0].fingerprint == info.fingerprint
+    assert _inspect_local_checkpoint_detailed(parse_model_ref(str(ckpt_diff)))[0].fingerprint != info.fingerprint
 
 
 def test_truncated_safetensors_detected_fatal(tmp_path: Path) -> None:
@@ -645,12 +645,12 @@ def test_lora_on_hub_base_inherits_the_cached_chat_template(tmp_path: Path, monk
     lora = _make_lora_ckpt(tmp_path / "lora", base_model="org/base")
 
     # The template file is not in the cache, so its presence is unknown on both sides
-    assert inspect_local_checkpoint(parse_model_ref("org/base")).has_chat_template is None
-    assert inspect_local_checkpoint(parse_model_ref(str(lora))).has_chat_template is None
+    assert _inspect_local_checkpoint_detailed(parse_model_ref("org/base"))[0].has_chat_template is None
+    assert _inspect_local_checkpoint_detailed(parse_model_ref(str(lora)))[0].has_chat_template is None
 
     (snapshot / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
-    base_info = inspect_local_checkpoint(parse_model_ref("org/base"))
-    lora_info = inspect_local_checkpoint(parse_model_ref(str(lora)))
+    base_info, _ = _inspect_local_checkpoint_detailed(parse_model_ref("org/base"))
+    lora_info, _ = _inspect_local_checkpoint_detailed(parse_model_ref(str(lora)))
     assert base_info.has_chat_template is True and lora_info.has_chat_template is True
     assert base_info.chat_template_hash == lora_info.chat_template_hash
 

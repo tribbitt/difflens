@@ -845,12 +845,6 @@ def _inspect_local_checkpoint_detailed(
     return info, extras
 
 
-def inspect_local_checkpoint(ref: ModelRef, dtype: str = "bf16") -> CheckpointInspectInfo:
-    """Zero-VRAM static inspection of a local (or HF Hub) checkpoint."""
-    info, _ = _inspect_local_checkpoint_detailed(ref, dtype=dtype)
-    return info
-
-
 def _extract_attached_integrity_issues(
     info: CheckpointInspectInfo,
     extras: _LocalInspectExtras,
