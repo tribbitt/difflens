@@ -126,7 +126,7 @@ FL.Launcher = class Launcher {
           number("maxTokens", "Max tokens per answer", "256", { min: 1, max: 32768, step: 1 }, "Longer answers are cut off.")),
         h("div", { class: "field" }, h("span", { class: "field-label" }, "Sampling"), h("div", null, el.sampling), el.samplingNote, el.sampledFields),
         h("div", { class: "switches" },
-          toggle("sequential", "Load one model at a time", "Uses less memory, but is slower. Same results."),
+          toggle("sequential", "Load one model at a time", "Uses less memory, but is slower. Same answers."),
           toggle("force", "Ignore saved results", "Run again even if this comparison is saved."),
           toggle("trustRemoteCode", "Trust remote code", "Runs Python code from the model. Only for models you trust.")),
         el.baseField = h("div", { class: "field", hidden: true }, h("span", { class: "field-label" }, "Base model of the adapter", FL.helpButton("adapter")), el.base.el)));

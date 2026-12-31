@@ -636,7 +636,7 @@ def _build_vram_remedies(
                 note=(
                     f"Run Model A then Model B sequentially (~{peak_seq:.1f} GB peak <= "
                     f"{usable_selected:.1f} GB usable on GPU {selected_gpu.index}); "
-                    "produces identical outputs and logits."
+                    "gives the same answers, and scores that can differ slightly from rounding."
                 ),
             )
         )
