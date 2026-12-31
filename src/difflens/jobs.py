@@ -17,8 +17,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from difflens.checks import load_suite
+from difflens.checks import load_config, load_suite
 from difflens.errors import is_out_of_memory
+from difflens.measures import resolve_run_measures
 from difflens.remote.leases import (
     Lease,
     LeaseConflictError,
@@ -280,15 +281,32 @@ def _compute_job_fingerprint(
     )
 
 
+def _load_suite_config_if_yaml(suite_arg: Any) -> DiffLensConfig | None:
+    if not suite_arg:
+        return None
+    p = Path(str(suite_arg)).expanduser()
+    if p.suffix in {".yaml", ".yml"} and p.is_file():
+        return load_config(p)
+    return None
+
+
 def start_async_diff_job(params: dict[str, Any], store: RunStore | None = None) -> RunBundle:
     """Enqueue and start a detached diff job, returning the initial (or cached idempotent) RunBundle immediately."""
     active_store = store or get_store(params.get("home"))
+    prev_bundle: RunBundle | None = None
     if params.get("from_run"):
-        params = apply_from_run_settings(params, active_store.load_run(str(params["from_run"])))
+        prev_bundle = active_store.load_run(str(params["from_run"]))
+        params = apply_from_run_settings(params, prev_bundle)
 
     ref_a = _coerce_model_ref(params["model_a"], base_model=params.get("base_model_a") or params.get("base_model"))
     ref_b = _coerce_model_ref(params["model_b"], base_model=params.get("base_model_b") or params.get("base_model"))
     prompts, suite_source, suite_cfg = _coerce_prompts_source_and_config(params, store=active_store)
+    effective_suite_cfg = suite_cfg if suite_cfg is not None else _load_suite_config_if_yaml(params.get("suite"))
+    resolved_measures = resolve_run_measures(
+        explicit=params.get("measures"),
+        suite_cfg=effective_suite_cfg,
+        prev_bundle=prev_bundle,
+    )
 
     sampling = _merge_sampling_config(params.get("sampling"), suite_cfg)
     thresholds = _merge_threshold_config(params.get("thresholds"), suite_cfg)
@@ -298,12 +316,20 @@ def start_async_diff_job(params: dict[str, Any], store: RunStore | None = None) 
     if not params.get("force", False):
         existing = active_store.find_by_fingerprint(fingerprint)
         if existing is not None:
+            reuse_id: str | None = None
             if existing.status == "completed":
-                return existing
-            if existing.status in {"running", "queued"}:
+                reuse_id = existing.run_id
+            elif existing.status in {"running", "queued"}:
                 status_info = get_job_status(existing.run_id, store=active_store)
                 if status_info["status"] in {"running", "queued", "completed"}:
-                    return active_store.load_run(existing.run_id)
+                    reuse_id = existing.run_id
+            if reuse_id is not None:
+                if resolved_measures:
+                    reused, conflicts = active_store.attach_measures_on_reuse(reuse_id, resolved_measures)
+                    if conflicts:
+                        reused.metadata = {**reused.metadata, "measure_conflicts": conflicts}
+                    return reused
+                return active_store.load_run(reuse_id)
 
     run_id = str(params.get("run_id") or active_store.generate_run_id())
     bundle = RunBundle(
@@ -320,6 +346,7 @@ def start_async_diff_job(params: dict[str, Any], store: RunStore | None = None) 
         model_b=ref_b,
         sampling=sampling,
         thresholds=thresholds,
+        measures=resolved_measures,
         metadata={
             "dtype": str(params.get("dtype") or "bf16"),
             "gpu_index": params.get("gpu_index"),
@@ -614,7 +641,7 @@ def _complete_empty_prompt_job(
     )
     bundle.worker_pid = os.getpid()
     store.save_run(bundle)
-    return bundle
+    return store.score_rule_measures(bundle.run_id)
 
 
 def _run_job_preflight_step(
@@ -917,7 +944,7 @@ def _finalize_job_bundle(
     )
     final_bundle.worker_pid = os.getpid()
     store.save_run(final_bundle)
-    return final_bundle
+    return store.score_rule_measures(run_id)
 
 
 def _classify_job_exception(exc: Exception) -> StructuredError:

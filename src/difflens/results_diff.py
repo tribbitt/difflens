@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Sequence
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Literal
@@ -19,8 +20,11 @@ from difflens.checks import (
     segment_completion,
     summarize_coverage_and_verdict,
 )
+from difflens.measures import apply_measures_to_bundle, resolve_run_measures
 from difflens.schemas import (
     CheckOutcome,
+    DiffLensConfig,
+    Measure,
     ModelRef,
     PromptDiffResult,
     PromptItem,
@@ -473,6 +477,7 @@ def run_results_diff(
     suite_path: str | Path | None = None,
     thresholds: ThresholdConfig | None = None,
     run_id: str | None = None,
+    measures: Sequence[Measure | dict[str, Any]] | None = None,
 ) -> RunBundle:
     """Diff two saved JSONL evaluation/rollout result files without requiring any GPU."""
     t_start = time.monotonic()
@@ -492,15 +497,19 @@ def run_results_diff(
         )
 
     suite_by_id: dict[str, PromptItem] = {}
+    suite_cfg: DiffLensConfig | None = None
     suite_source = f"results_diff ({path_a.name} vs {path_b.name})"
     resolved_thresholds = thresholds
 
     if suite_path is not None:
         suite_items, cfg, loaded_source = load_suite(suite_path)
         suite_by_id = {item.id: item for item in suite_items}
+        suite_cfg = cfg
         suite_source = loaded_source
         if resolved_thresholds is None and cfg is not None:
             resolved_thresholds = cfg.thresholds
+
+    resolved_measures = resolve_run_measures(explicit=measures, suite_cfg=suite_cfg)
 
     results: list[PromptDiffResult] = []
     prompts_payload: list[dict[str, Any]] = []
@@ -630,7 +639,7 @@ def run_results_diff(
     )
     resolved_run_id = run_id or f"rdiff_{fp[:12]}"
 
-    return RunBundle(
+    bundle = RunBundle(
         run_id=resolved_run_id,
         mode="results_diff",
         fingerprint=fp,
@@ -651,3 +660,6 @@ def run_results_diff(
         coverage=coverage,
         prompts=results,
     )
+    if resolved_measures:
+        apply_measures_to_bundle(bundle, resolved_measures)
+    return bundle
