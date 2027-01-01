@@ -83,44 +83,45 @@ button.takeaway:hover { color: var(--ink); text-decoration: underline; text-deco
 .is-stacked .stats { grid-column: 2 / -1; grid-row: 2; }
 @container story (max-width: 480px) { .story-strip .story-tabs { grid-column: 2 / -1; grid-row: 3; margin-left: calc(-1 * var(--s2)); } }
 /*
- * Measures: one row under the strip, at the left edge of the headline. A long name is cut, and the row wraps between
- * measures, never inside one.
+ * Measures: one quiet line under the counts, at the left edge of the headline. What does not fit scrolls sideways, and
+ * the Measures panel has it too, so the measures never push the prompts down.
  */
-.measure-row { display: flex; flex-wrap: wrap; gap: var(--s1); margin-top: -2px; padding: 0 var(--s5) var(--s2) 54px; }
-.measure-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; height: 24px; padding: 0 var(--s2); font-size: var(--fs-small); color: var(--ink-2); white-space: nowrap; border: 1px solid var(--line); border-radius: var(--r-inner); }
-button.measure-chip:hover { background: var(--bg-hover); }
-.measure-chip[aria-pressed="true"] { background: var(--bg-active); border-color: var(--line-strong); }
-.measure-name { max-width: 18ch; }
+.measure-row { display: flex; gap: var(--s4); margin-top: -4px; padding: 0 var(--s5) 10px 54px; overflow-x: auto; scrollbar-width: none; mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent); }
+.measure-row::-webkit-scrollbar { display: none; }
+.measure-row li { flex: none; }
+.measure-line { display: inline-flex; align-items: center; gap: 6px; height: 22px; font-size: var(--fs-small); color: var(--ink-2); white-space: nowrap; }
+button.measure-line { margin: 0 -5px; padding: 0 5px; border-radius: var(--r-small); }
+button.measure-line:hover { background: var(--bg-hover); }
+.measure-line[aria-pressed="true"] { background: var(--bg-active); }
+.measure-line:focus-visible { outline-offset: -2px; }
+.measure-name { max-width: 24ch; }
 .measure-values { font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
 .measure-move { color: var(--ink-3); font-size: var(--fs-small); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .measure-move.is-bad { color: var(--bad); }
 .measure-move.is-good { color: var(--good); }
-.measure-wait { color: var(--ink-3); }
-.measure-wait::before { content: "·"; margin-right: 6px; }
-/* A narrow window keeps the measures on one line that scrolls sideways, so they do not push the prompts down. */
-@container story (max-width: 720px) {
-  .measure-row { flex-wrap: nowrap; padding-left: var(--s4); overflow-x: auto; scrollbar-width: none; mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
-  .measure-row::-webkit-scrollbar { display: none; }
-  .measure-row li { flex: none; }
-}
-.measure-list { display: grid; gap: var(--s2); }
-.measure-item { display: flex; align-items: flex-start; gap: var(--s3); max-width: 1120px; }
-.measure-item-text { flex: 1; min-width: 0; }
-.measure-item-text p:first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--s2); }
-.measure-item-text .hint { overflow-wrap: anywhere; }
+@container story (max-width: 480px) { .measure-row { padding-left: var(--s4); } }
+/* One line for each measure. How it is scored is cut when it is long, and its tooltip has all of it. */
+.measure-list { display: grid; }
+.measure-item { display: grid; grid-template-columns: minmax(0, 150px) minmax(0, max-content) minmax(0, 1fr) auto; align-items: center; gap: 0 var(--s4); min-height: 28px; }
+.measure-item-name { overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.measure-item-values { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--s2); }
 .measure-item .btn-icon { width: 24px; height: 24px; }
 .measure-item .btn-icon .icon { width: 14px; height: 14px; }
+@media (hover: hover) { .measure-item:not(:hover, :focus-within) .btn-icon { opacity: 0; } }
+@container story (max-width: 620px) {
+  .measure-item { grid-template-columns: minmax(0, 1fr) minmax(0, max-content) auto; }
+  .measure-item > .hint { grid-column: 1 / -1; grid-row: 2; }
+}
 .measure-confirm { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--s2); }
 .measure-wait-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
 .measure-wait-row p { margin-right: var(--s2); }
 .measure-add { justify-self: start; margin-left: calc(-1 * var(--s2)); }
 .measure-form { max-width: 760px; }
 .measure-form .field:first-child { flex: 0 1 180px; }
+.inline-form.measure-form .is-wide { flex-basis: 100%; } /* a question needs the whole row */
 .scale-row { display: flex; align-items: center; gap: var(--s2); }
 .scale-row .input { width: 64px; }
 .measure-remember { flex-basis: 100%; }
-.note-group { display: grid; gap: var(--s2); }
-.note-group h3 { font-size: var(--fs-small); color: var(--ink-3); }
 .findings { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: var(--s3) var(--s5); }
 .findings li { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: var(--s2); }
 .findings .icon { margin-top: 2px; }
@@ -162,19 +163,19 @@ button.measure-chip:hover { background: var(--bg-hover); }
 .badge.is-change { color: var(--ink-2); background: none; box-shadow: inset 0 0 0 1px var(--line-strong); }
 .badge.is-neutral { color: var(--ink-3); }
 
-.kl-meter { display: inline-grid; grid-template-columns: auto 40px; align-items: center; gap: var(--s2); font-size: var(--fs-small); line-height: 16px; color: var(--ink-3); white-space: nowrap; }
+.kl-meter { display: inline-grid; grid-template-columns: 40px; align-items: center; gap: var(--s2); font-size: var(--fs-small); line-height: 16px; color: var(--ink-3); white-space: nowrap; }
 .kl-track { height: 3px; overflow: hidden; background: var(--bg-active); border-radius: 2px; }
 .kl-track i { display: block; height: 100%; background: var(--diverge); border-radius: 2px; }
-.kl-meter.is-unknown .kl-track { background: repeating-linear-gradient(135deg, var(--line-strong) 0 2px, transparent 2px 5px); }
+.kl-meter.is-word { display: inline; }
 
 /* ---- one prompt */
 
 /*
- * Rhythm: 12px between the parts of the prompt's header, and 24px before each section (Checks, Answers, Token
+ * Rhythm: 12px between the parts of the prompt's header, and 24px before each section (the scores, Answers, Token
  * agreement), so the groups can be seen.
  */
 .detail { container: detail / inline-size; position: relative; display: flex; flex-direction: column; gap: var(--s3); padding: var(--s4) var(--s5) 32px; overflow: auto; background: var(--bg-window); }
-.detail > :is(.checks-block, .measures-block, .answers-block, .tokens-block) { margin-top: var(--s3); }
+.detail > :is(.scores-block, .answers-block, .tokens-block) { margin-top: var(--s3); }
 .detail > * { flex: none; }
 .detail > .empty { flex: 1; }
 /* Sticks to the top of the scrolling prompt, over the pane's 16px top padding. It spans the pane. */
@@ -191,12 +192,9 @@ button.measure-chip:hover { background: var(--bg-hover); }
 .detail-head .btn { padding: 0 var(--s2); }
 .detail-head > .btn:last-child, .stepper { margin-right: calc(-1 * var(--s2)); } /* the icon ends at the edge of the text */
 .detail-tags { margin-top: calc(-1 * var(--s2)); }
-/* One quiet line. It always shows, because the chat format alone can change every answer. */
-.format-note { display: flex; align-items: flex-start; gap: 6px; font-size: var(--fs-small); line-height: 18px; color: var(--ink-2); }
-.format-note .icon { width: 14px; height: 14px; margin-top: 2px; color: var(--warn); }
-.format-note p { min-width: 0; }
-.format-note b { font-weight: 500; color: var(--ink); }
-.format-note .link { flex: none; margin-left: auto; color: var(--ink); }
+/* On the line of the full prompt. It always shows, because the chat format alone can change every answer. */
+.format-note { display: inline-flex; align-items: center; gap: var(--s1); margin-left: var(--s2); font-weight: 400; font-size: var(--fs-small); color: var(--ink-2); }
+.format-note .icon { width: 14px; height: 14px; color: var(--warn); }
 .summary { display: grid; gap: var(--s1); color: var(--ink-2); max-width: 92ch; text-wrap: pretty; }
 .summary-text { color: var(--ink); font-weight: 500; }
 .summary-mark { display: inline-grid; place-items: center; width: 16px; height: 16px; margin: 0 6px 0 0; vertical-align: -3px; color: var(--ink-3); }
@@ -238,53 +236,33 @@ button.measure-chip:hover { background: var(--bg-hover); }
 .answers-block.is-tall .answer { max-height: none; }
 @container detail (max-width: 519px) { .answers { grid-template-columns: minmax(0, 1fr); } }
 
-/* As wide as its text needs, so a result stays near its label on a wide window. */
-.checks { justify-self: start; width: auto; min-width: min(100%, 360px); max-width: 100%; font-variant-numeric: tabular-nums; }
-.checks td:first-child { padding-right: var(--s5); }
-.checks :is(th, td) { padding: var(--s1) 0; border-bottom: 1px solid var(--line); }
-.checks :is(th, td):not(:first-child) { width: 72px; }
-.checks th { font-size: var(--fs-body); font-weight: 600; color: var(--ink); }
-.checks td:first-child { overflow-wrap: anywhere; }
-.check { display: inline-flex; align-items: center; gap: var(--s1); min-height: 20px; }
-.check .icon { width: 14px; height: 14px; }
-
 /*
- * Measures of one prompt: values, not pass or fail, so no marks. A reason has a width of its own, so a long one
- * neither widens its column nor wraps after each word. A value that a person can set is a control in its
- * cell. In a pane narrower than four columns need, each measure takes two rows: its name, then A and B side by side.
+ * Checks and measures of one prompt, for A and B. As wide as its text needs, so a result stays near its label. A reason
+ * has a width of its own, so a long one neither widens its column nor wraps after each word. Only an answer without a
+ * score shows a control at once.
  */
-.measure-table { display: grid; grid-template-columns: minmax(96px, max-content) max-content max-content minmax(max-content, 1fr); justify-self: start; max-width: 100%; font-variant-numeric: tabular-nums; }
-.measure-tr { display: contents; }
-.measure-tr > * { min-width: 0; padding: var(--s1) var(--s5) var(--s1) 0; border-bottom: 1px solid var(--line); }
-.measure-tr > :last-child { padding-right: 0; }
-.measure-th { display: flex; align-items: center; min-height: 28px; font-weight: 600; color: var(--ink); }
-.measure-label { padding-top: 7px; overflow-wrap: anywhere; }
-.measure-label .tag { margin-left: 6px; }
-.measure-cell { display: grid; align-content: start; gap: 2px; min-height: 28px; }
-.measure-cell > :not(.measure-side) { justify-self: start; }
-.measure-side { display: none; }
-.measure-value, .measure-cell > .muted { line-height: 20px; padding-top: 3px; }
-.measure-why { width: 220px; max-width: 100%; font-size: var(--fs-small); line-height: 16px; color: var(--ink-3); display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
-.measure-change { padding-top: 6px; }
-.measure-change-inline { display: none; }
+.scores { justify-self: start; width: auto; max-width: 100%; font-variant-numeric: tabular-nums; }
+.scores :is(th, td) { padding: var(--s1) var(--s5) var(--s1) 0; font-size: var(--fs-body); line-height: 20px; vertical-align: top; border-bottom: 1px solid var(--line); }
+.scores :is(th, td):last-child { padding-right: 0; }
+.scores :is(th, td):not(:first-child) { min-width: 64px; }
+.scores th { font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.scores tbody th { min-width: 96px; font-weight: 400; }
+.score-change { margin-left: var(--s2); font-size: var(--fs-small); }
+.check { display: flex; align-items: center; gap: var(--s1); min-height: 20px; }
+.check .icon { width: 14px; height: 14px; }
+.measure-answer { display: flex; flex-wrap: wrap; align-items: center; max-width: 100%; min-height: 20px; }
+.measure-value.is-editable { margin-left: -6px; padding: 0 6px; line-height: 20px; border-radius: var(--r-small); }
+.measure-value.is-editable + .score-change { margin-left: 2px; }
+.measure-value.is-editable:hover { background: var(--bg-hover); }
+.measure-why { width: 210px; max-width: 100%; font-size: var(--fs-small); line-height: 16px; color: var(--ink-3); display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.measure-answer + .measure-why { margin-top: 2px; }
 .score-buttons { flex-wrap: wrap; max-width: 100%; }
-.score-buttons button { height: 22px; min-width: 26px; padding: 0 var(--s2); font-size: var(--fs-small); }
+.score-buttons button { height: 20px; min-width: 24px; padding: 0 var(--s2); font-size: var(--fs-small); }
 .score-buttons button[aria-pressed="true"] { background: light-dark(var(--bg-raised), var(--bg-active)); color: var(--ink); box-shadow: var(--shadow-control); }
 .score-input { width: 88px; height: 26px; }
-.score-select .select-button { height: 26px; min-width: 120px; }
-@container detail (max-width: 679px) {
-  .measure-table { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); justify-self: stretch; }
-  .measure-tr > * { padding-right: var(--s3); }
-  .measure-thead > :not(:first-child) { display: none; }
-  .measure-thead > :first-child { grid-column: 1 / -1; }
-  .measure-label { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); padding-bottom: 0; border-bottom: 0; font-weight: 500; }
-  .measure-label .tag { margin: 0; }
-  .measure-change { display: none; }
-  .measure-change-inline { display: inline-block; }
-  .measure-cell { grid-template-columns: auto minmax(0, 1fr); column-gap: var(--s2); }
-  .measure-side { display: block; padding-top: 4px; }
-  .measure-cell > :not(.measure-side) { grid-column: 2; }
-}
+.score-select { width: 120px; max-width: 100%; }
+.score-select .select-button { width: 100%; height: 26px; }
+@container detail (max-width: 639px) { .scores :is(th, td) { padding-right: var(--s3); } .measure-why { width: auto; max-width: 210px; } }
 
 /* Fields line up at the top, so a taller field does not lift its label. The buttons have a row of their own. */
 .inline-form { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--s3); padding: var(--s3); background: var(--bg-panel); border: 1px solid var(--line); border-radius: var(--r-panel); }
@@ -313,7 +291,6 @@ button.measure-chip:hover { background: var(--bg-hover); }
 .stepper > span { min-width: 80px; text-align: center; }
 
 .moments { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px var(--s2); }
-.moments h4 { margin: 0; font-size: var(--fs-small); font-weight: 500; line-height: 16px; color: var(--ink-2); }
 .xray-hint { margin-left: auto; }
 .has-xray .xray-hint { display: none; }
 .moment-list { display: flex; flex-wrap: wrap; flex-basis: 100%; gap: 6px; min-width: 0; }
@@ -328,8 +305,7 @@ button.measure-chip:hover { background: var(--bg-hover); }
 @container detail (max-width: 600px) { .detail-head .btn > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
 
 .trace { display: grid; gap: 6px; margin-top: var(--s1); }
-.trace-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s4); }
-.trace-title { font-size: var(--fs-small); line-height: 16px; font-weight: 500; color: var(--ink-2); cursor: help; }
+.trace-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s4); }
 .trace-head .legend { color: var(--ink-3); }
 /* 35px is the least that keeps the small text off the fill and the ring of the line above it. */
 /* Off screen, a long text is not laid out until it scrolls near. */
@@ -478,8 +454,6 @@ rt { padding: 0 2px 5px; white-space: nowrap; font: var(--fs-small)/1 var(--mono
 .trace-band { fill: var(--line-strong); }
 .trace-band.is-answer { fill: var(--ink-3); }
 .flip-tick { fill: var(--ink-2); }
-.legend-above { margin-right: 2px; font: var(--fs-small)/1 var(--mono); color: var(--side-a); }
-.tokens-block.is-from-a .legend-above { color: var(--side-b); }
 .swatch.is-flip-tick { height: 2px; background: var(--ink-2); border-radius: 1px; }
 .sparkline { flex: none; }
 .sparkline polyline { fill: none; stroke: var(--diverge); stroke-width: 1.5; stroke-linejoin: round; }

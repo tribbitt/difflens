@@ -740,8 +740,9 @@
     const meta = run.metadata || {};
     const dtype = String(meta.dtype || plan?.dtype || "").replace("torch.", "");
     const join = (...parts) => parts.filter(Boolean).join(" · ");
-    const where = join(plan?.host || run.model_a.host || "local", meta.device || plan?.device);
-    return { where, detail: join(where, DTYPES[dtype] || dtype) };
+    const host = plan?.host || run.model_a.host;
+    const where = join(host || "local", meta.device || plan?.device);
+    return { isHere: !host || host === "local", where, detail: join(where, DTYPES[dtype] || dtype) };
   }
 
   function setTitle(text) {
@@ -760,13 +761,12 @@
     const search = h("button", { type: "button", class: "search", "aria-label": "Search", title: `Search (${shortcut("K")})`, onclick: openPalette }, icon("search"), h("span", null, "Search"), kbd(shortcut("K")));
     if (page !== "run") {
       setTitle("New comparison");
-      fill(byId("topbar"), h("span", { class: "topbar-title pywebview-drag-region" }, "New comparison"),
-        FL.controls.segmented("Compare", [["checkpoints", "Models"], ["results", "Eval files", "Compare two JSONL output files without loading models"]], launcher.mode, (mode) => launcher.setMode(mode)),
+      fill(byId("topbar"), FL.controls.segmented("Compare", [["checkpoints", "Models"], ["results", "Eval files", "Compare two JSONL output files without loading models"]], launcher.mode, (mode) => launcher.setMode(mode)),
         h("div", { class: "spacer pywebview-drag-region" }), search);
       return;
     }
     const { a, b } = FL.explain.names(current);
-    const { where, detail = where } = runtime(current);
+    const { where, detail = where, isHere = false } = runtime(current);
     setTitle(`${a} → ${b}`);
     const model = (side, name, ref) => h("span", { class: "pair-model", title: `Model ${side.toUpperCase()}: ${ref.raw}` },
       h("span", { class: `side is-${side}`, "aria-hidden": "true" }, side.toUpperCase()), h("span", { class: "truncate" }, name));
@@ -774,7 +774,8 @@
     const canEdit = current.mode === "gpu_diff" && !LIVE.has(current.status);
     fill(byId("topbar"),
       h("div", { class: "pair" }, pair),
-      h("span", { class: "topbar-meta pywebview-drag-region", title: detail }, where),
+      // This computer is the usual place, and the run settings say it.
+      !isHere && h("span", { class: "topbar-meta pywebview-drag-region", title: detail }, where),
       h("div", { class: "spacer pywebview-drag-region" }), search,
       canEdit && h("button", { type: "button", class: "btn btn-quiet again", title: "Run again with the same or other models and options", "aria-label": "Run again", onclick: () => editRun(current.run_id) }, icon("again"), h("span", null, "Run again")),
       h("button", { type: "button", class: "btn btn-quiet export", disabled: !current.prompts?.length, title: "Export as one HTML file", "aria-label": "Export", onclick: () => exportRun(current.run_id) }, icon("save"), h("span", null, "Export")));

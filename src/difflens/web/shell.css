@@ -111,7 +111,6 @@ html, body, .app { height: 100%; overflow: hidden; }
 /* ---- top bar */
 
 .topbar { container: topbar / inline-size; display: flex; align-items: center; gap: var(--s3); min-width: 0; height: var(--h-topbar); padding: 0 var(--s4) 0 var(--topbar-start); background: var(--bg-window); border-bottom: 1px solid var(--line); }
-.topbar-title { flex: none; font-weight: 600; letter-spacing: -0.008em; }
 .topbar .spacer { min-width: 0; height: 100%; }
 .pair { display: flex; align-items: center; gap: var(--s2); flex: 0 1 auto; min-width: 0; }
 .pair-model { display: flex; align-items: center; gap: 6px; min-width: 0; font-weight: 500; }
@@ -125,13 +124,18 @@ html, body, .app { height: 100%; overflow: hidden; }
 :is(.again, .export) { padding: 0 var(--s2); }
 .topbar > :last-child { margin-right: calc(-1 * var(--s2)); } /* its text ends at the edge of the page */
 .topbar > :is(.again, .export) { margin-left: calc(-1 * var(--s2)); }
+/* On the page of a run the names need the room, so Search is an icon there unless the window is wide. */
+@container topbar (max-width: 960px) {
+  .search:not(:last-child) > :is(span, kbd) { display: none; }
+  .search:not(:last-child) { justify-content: center; width: var(--h-control); padding: 0; }
+}
 @container topbar (max-width: 760px) { .topbar-meta { display: none; } }
 @container topbar (max-width: 700px) {
   :is(.again, .export) > span { display: none; }
   :is(.again, .export) { width: var(--h-control); padding: 0; }
 }
 @container topbar (max-width: 600px) {
-  .topbar-title, .search > :is(span, kbd) { display: none; }
+  .search > :is(span, kbd) { display: none; }
   .search { justify-content: center; width: var(--h-control); padding: 0; }
 }
 /* The names of two models often differ only at the end. So each one gets a line of its own, and not a half of one. */

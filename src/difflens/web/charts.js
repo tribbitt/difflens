@@ -62,8 +62,10 @@ FL.charts = (() => {
   function klMeter(level) {
     const title = level.kl === null ? level.detail : `${level.label}, ${level.klText}. The bar is full at KL ${I.KL_FULL}.`;
     const fill = level.step ? I.klFraction(level.kl) : 0; // a sliver would look like a stray mark next to "Near zero"
-    return h("span", { class: `kl-meter ${level.kl === null ? "is-unknown" : ""}`, title },
-      h("span", null, level.shortLabel),
+    // An empty bar could be equal, near zero or not measured, so those have a word and no bar.
+    if (!fill) return h("span", { class: "kl-meter is-word", title }, level.shortLabel);
+    return h("span", { class: "kl-meter", title },
+      h("span", { class: "sr" }, level.shortLabel),
       h("i", { class: "kl-track" }, h("i", { style: { width: `${fill * 100}%` } })));
   }
 

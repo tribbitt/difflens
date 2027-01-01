@@ -195,7 +195,7 @@ FL.explain = (() => {
   function explainCheck(spec, outcome) {
     const name = outcome?.name || spec?.name || spec?.type || "unnamed";
     const value = (spec?.type === "regex" ? spec.pattern || spec.value : spec?.value || spec?.pattern) ?? "";
-    const length = outcome?.detail?.match(/len=(\d+)/)?.[1];
+    const length = lengthOf(outcome);
     const make = (asks, failed, bothFailed) => ({ name, asks, failed, bothFailed });
     switch (spec?.type) {
       case "json": return make("Writes valid JSON", "did not write valid JSON", "neither model wrote valid JSON");
@@ -216,6 +216,9 @@ FL.explain = (() => {
     }
   }
 
+  /** The number of characters that a check on the length found, or null. */
+  const lengthOf = (outcome) => outcome?.detail?.match(/len=(\d+)/)?.[1] ?? null;
+
   /** Every check of a prompt with its result for both models. `a` and `b` are null where a check did not run. */
   function checkRows(p) {
     const specs = p.original_prompt?.checks || [];
@@ -225,7 +228,7 @@ FL.explain = (() => {
       const b = (p.checks_b || []).find((c) => c.name === name) || null;
       const spec = specs.find((c) => (c.name || c.type) === name) || null;
       const failing = [b, a].find((c) => c && !c.passed);
-      return { ...explainCheck(spec, failing || b || a), a: a ? a.passed : null, b: b ? b.passed : null, detail: failing?.detail || "" };
+      return { ...explainCheck(spec, failing || b || a), a: a ? a.passed : null, b: b ? b.passed : null, detail: failing?.detail || "", length_a: lengthOf(a), length_b: lengthOf(b) };
     });
   }
 
@@ -702,8 +705,7 @@ FL.explain = (() => {
    * that prompt. The first rule that fits sets the level. "good" is only for a check that was fixed, or for measures
    * that only got better. Only checks regress or fail: a measure is worse or better, and a run with no regression but
    * a worse measure says so in its headline.
-   * `takeaways` reads the whole text of every answer, so it is made when it is first read, and `hasTakeaways`
-   * says without it whether there are any.
+   * `takeaways` reads the whole text of every answer, so it is made when it is first read.
    */
   function summarizeRun(run) {
     const prompts = run.prompts || [];
@@ -714,7 +716,7 @@ FL.explain = (() => {
     const counts = Object.fromEntries(Object.entries(by).map(([key, list]) => [key, list.length]));
     const done = (level, tone, headline, makeTakeaways = null) => {
       let list = null;
-      return { level, tone, headline, counts, names: n, hasTakeaways: Boolean(makeTakeaways), get takeaways() { return makeTakeaways ? (list ??= makeTakeaways()) : []; } };
+      return { level, tone, headline, counts, names: n, get takeaways() { return makeTakeaways ? (list ??= makeTakeaways()) : []; } };
     };
     const takeaway = (kind, text, p = null) => ({ kind, text, promptId: p?.prompt_id ?? null });
 

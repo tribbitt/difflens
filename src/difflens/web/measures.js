@@ -75,6 +75,10 @@ FL.measures = (() => {
     return numberText(v);
   }
 
+  /** `[label, count in A, count in B]` for each label that an answer got. */
+  const labelCounts = (m) => (m.choices || []).map((c) => [c, m.summary?.a?.[c] || 0, m.summary?.b?.[c] || 0]).filter(([, a, b]) => a + b);
+  const labelText = ([c, a, b]) => `${c} ${a} → ${b}`;
+
   /**
    * A measure over the run, in a few words: `{ values, move, tone, toScore, title }`. "polite 4.2 → 3.1, worse on 9 of 15".
    * `tone` is "bad" or "good" only when the measure says which side is better.
@@ -86,8 +90,7 @@ FL.measures = (() => {
     let values = "";
     if (n && m.kind === "choice") {
       // The two labels that most answers got. The tooltip has them all.
-      const labels = (m.choices || []).map((c) => [c, s.a?.[c] || 0, s.b?.[c] || 0]).filter(([, a, b]) => a + b).sort((x, y) => y[1] + y[2] - x[1] - x[2]);
-      values = labels.slice(0, 2).map(([c, a, b]) => `${c} ${a} → ${b}`).join(" · ");
+      values = labelCounts(m).sort((x, y) => y[1] + y[2] - x[1] - x[2]).slice(0, 2).map(labelText).join(" · ");
     } else if (n) {
       values = `${sideText(m, "a")} → ${sideText(m, "b")}`;
     }
@@ -134,7 +137,6 @@ FL.measures = (() => {
 
   // ---------------------------------------------------------------- one prompt
 
-  const CHANGE = { worse: ["worse", "bad"], better: ["better", "good"], changed: ["changed", "change"], same: ["same", "neutral"] };
   const cellOf = (m, promptId) => m.values?.[promptId] || null;
   const hasMoved = (m, promptId) => ["worse", "better", "changed"].includes(cellOf(m, promptId)?.change);
 
@@ -282,24 +284,49 @@ FL.measures = (() => {
     if (view.measureFilter && !measures.some((m) => sameName(m.name, view.measureFilter))) view.state.filter = "all";
     view.renderStory();
     view.renderPrompts();
-    const box = view.els.detail.querySelector(".measures-block");
-    const next = view.prompt && block(view, view.prompt);
-    if (box) box.replaceWith(next || "");
-    else if (next) view.renderDetail();
+    drawScores(view);
+    view.detailKey = view.currentDetailKey();
     return true;
+  }
+
+  /** Draw the table of checks and measures of the open prompt again. The rest of the prompt stays as it is. */
+  function drawScores(view) {
+    const box = view.els.detail.querySelector(".scores-block");
+    const next = view.prompt && view.scores(view.prompt);
+    if (box && next) box.replaceWith(next);
+    else if (box || next) view.renderDetail();
+  }
+
+  /** The cell of a value, by its key: the measure, the prompt and the side. */
+  const keyOf = (m, promptId, side) => JSON.stringify([m.name, promptId, side]);
+  const cellEl = (view, key) => [...view.els.detail.querySelectorAll(".measure-cell")].find((el) => el.dataset.key === key);
+
+  /** Open the editor of a score, or close it with no key. The focus goes to the value that is there now. */
+  function editScore(view, key) {
+    const last = key || view.editingScore;
+    if (!last) return;
+    view.editingScore = key;
+    drawScores(view);
+    const el = cellEl(view, last);
+    (el?.querySelector('[aria-pressed="true"]') || el?.querySelector("button, input"))?.focus({ preventScroll: true });
+  }
+
+  /** Close the editor after a click somewhere else. A click that drew the table again took its own target off the page. */
+  function leaveEditor(view, target) {
+    if (!view.editingScore || !target.isConnected || target.closest(".measure-cell")?.dataset.key === view.editingScore) return;
+    view.editingScore = null;
+    drawScores(view);
   }
 
   async function score(view, m, promptId, side, value) {
     const { run_id: runId } = view.run;
-    // The block draws again, so find the control that had the focus by its place.
-    const focused = document.activeElement;
-    const cell = focused?.closest?.(".measure-cell");
-    const place = cell && [...cell.querySelectorAll("button, input")].indexOf(focused);
+    const hadFocus = document.activeElement?.closest?.(".measure-cell");
     try {
       const saved = await view.call("/scores", { method: "POST", body: { scores: [{ measure: m.name, prompt_id: promptId, side, value }] } });
-      if (!apply(view, runId, saved.measures) || !cell) return;
-      const row = [...view.els.detail.querySelectorAll(".measure-tr")].find((el) => el.dataset.measure === m.name);
-      row?.querySelectorAll(`.measure-cell[data-side="${side}"] :is(button, input)`)[place]?.focus({ preventScroll: true });
+      const key = keyOf(m, promptId, side);
+      const isLast = !view.editingScore || view.editingScore === key; // another editor can be open by now
+      if (isLast) view.editingScore = null;
+      if (apply(view, runId, saved.measures) && hadFocus && isLast) cellEl(view, key)?.querySelector("button, input")?.focus({ preventScroll: true });
     } catch (err) {
       view.notify(err.message, "bad");
     }
@@ -334,21 +361,35 @@ FL.measures = (() => {
 
   // ---------------------------------------------------------------- run view: parts
 
-  /** The measures in a row under the story strip. A click shows the prompts that moved on one. */
-  function chips(view) {
+  /**
+   * The measures on one line under the counts, the ones that got worse first. A click shows the prompts that moved on
+   * one. The tooltip and the Measures panel have the rest.
+   */
+  function row(view) {
     const all = list(view.run);
     if (!all.length) return null;
-    return h("ul", { class: "measure-row", "aria-label": "Measures" }, all.map((m) => {
+    const rank = (m) => ({ worse: 0, better: 1 })[direction(m)] ?? (Object.values(m.values || {}).some((c) => c.change === "changed") ? 2 : 3);
+    // Several that have no score at all are one item.
+    const unscored = all.filter((m) => !m.summary?.compared && line(m).toScore > 0);
+    const isGroup = unscored.length > 1;
+    const shown = isGroup ? all.filter((m) => !unscored.includes(m)) : all;
+    const group = isGroup && h("li", null, h(view.isLiveHost ? "button" : "span", {
+      type: view.isLiveHost ? "button" : null, class: "measure-line", title: unscored.map((m) => m.name).join("\n"), onclick: view.isLiveHost ? () => view.setPanel("measures", "measures") : null,
+    }, h("span", { class: "measure-move" }, `${unscored.length} measures not scored`)));
+    return h("ul", { class: "measure-row", "aria-label": "Measures" }, [...shown].sort((a, b) => rank(a) - rank(b)).map((m) => {
       const { values, move, tone, toScore, title } = line(m);
-      const canFilter = m.summary?.compared > 0 && view.run.prompts.some((p) => hasMoved(m, p.prompt_id));
+      const isScored = m.summary?.compared > 0;
+      const canFilter = isScored && view.run.prompts.some((p) => hasMoved(m, p.prompt_id));
       const isOn = view.measureFilter !== null && sameName(view.measureFilter, m.name);
-      const body = [h("span", { class: "measure-name truncate" }, m.name), values && h("b", { class: "measure-values" }, values),
-        h("span", { class: `measure-move ${tone ? `is-${tone}` : ""}` }, move), toScore > 0 && m.summary.compared > 0 && h("span", { class: "measure-wait" }, `${toScore} not scored`)];
+      // Of labels, the one whose count moved most.
+      const short = m.kind === "choice" && values ? labelText(labelCounts(m).sort((x, y) => Math.abs(y[2] - y[1]) - Math.abs(x[2] - x[1]))[0]) : values;
+      const body = [h("span", { class: "measure-name truncate" }, m.name), short && h("b", { class: "measure-values" }, short),
+        tone && h("span", { class: `measure-move is-${tone}` }, tone === "bad" ? "worse" : "better"), toScore > 0 ? h("span", { class: "measure-move" }, `${toScore} not scored`) : !isScored && h("span", { class: "measure-move" }, move)];
       const onclick = canFilter ? () => view.toggleFilter(`measure:${m.name}`) : toScore > 0 && view.isLiveHost ? () => view.setPanel("measures", "measures") : null;
       return h("li", null, onclick
-        ? h("button", { type: "button", class: "measure-chip", title, "aria-pressed": canFilter ? String(isOn) : null, "data-measure": m.name, onclick }, body)
-        : h("span", { class: "measure-chip", title }, body));
-    }));
+        ? h("button", { type: "button", class: "measure-line", title, "aria-pressed": canFilter ? String(isOn) : null, "data-measure": m.name, onclick }, body)
+        : h("span", { class: "measure-line", title }, body));
+    }), group);
   }
 
   /** Buttons for a small whole-number scale, yes and no, or a few labels. A click on the chosen one clears it. */
@@ -356,54 +397,48 @@ FL.measures = (() => {
     return h("div", { class: "segmented score-buttons", role: "group", "aria-label": label },
       options.map(([value, text]) => h("button", {
         type: "button", "aria-pressed": String(value === current), title: value === current ? "Click again to clear" : null,
-        onclick: () => onPick(value === current ? null : value),
+        // The second click of a double-click on a value lands on a button that was not there at the first.
+        onclick: (ev) => { if (ev.detail < 2) onPick(value === current ? null : value); },
       }, text)));
   }
 
-  /** The value of one answer, as text, or as a control where a person can set it. */
+  /** The control that sets the score of one answer: buttons for a few values, else a menu or a number field. */
+  function scoreControl(m, v, label, save, close) {
+    const [low, high] = m.scale || [];
+    if (m.kind === "yes_no") return choiceButtons([[true, "Yes"], [false, "No"]], v, label, save);
+    if (m.kind === "choice" && m.choices.join("").length <= 24) return choiceButtons(m.choices.map((c) => [c, c]), v, label, save);
+    if (m.kind === "choice") return FL.controls.select({ label, cls: "score-select", options: [["", "–"], ...m.choices.map((c) => [c, c])], value: v ?? "", onChange: (next) => save(next || null) });
+    if (Number.isInteger(low) && Number.isInteger(high) && high - low <= 6) return choiceButtons(Array.from({ length: high - low + 1 }, (_, i) => [low + i, String(low + i)]), v, label, save);
+    return h("input", {
+      class: "input score-input", type: "number", step: "any", min: low, max: high, value: v ?? "", "aria-label": label, placeholder: "–",
+      onchange: (ev) => { const text = ev.target.value.trim(); save(text === "" ? null : Number(text)); },
+      onkeydown: (ev) => { if (ev.key === "Enter") { if (ev.target.value === String(v ?? "")) close(); else ev.target.blur(); } },
+    });
+  }
+
+  /** The value of one answer. A person can set the score of a question: at once when it has none, else after a click on it. */
   function valueCell(view, m, p, side) {
     const cell = cellOf(m, p.prompt_id) || {};
     const v = cell[side] ?? null;
     const why = cell[`why_${side}`];
     const label = `${m.name}, ${view.sideWord.toLowerCase()} ${side.toUpperCase()}`;
-    const save = (value) => score(view, m, p.prompt_id, side, value);
-    let control = null;
-    if (view.isLiveHost && isJudged(m) && !p.error) {
-      const [low, high] = m.scale || [];
-      if (m.kind === "yes_no") control = choiceButtons([[true, "Yes"], [false, "No"]], v, label, save);
-      else if (m.kind === "choice" && m.choices.join("").length <= 24) control = choiceButtons(m.choices.map((c) => [c, c]), v, label, save);
-      else if (m.kind === "choice") control = FL.controls.select({ label, cls: "score-select", options: [["", "–"], ...m.choices.map((c) => [c, c])], value: v ?? "", onChange: (next) => save(next || null) });
-      else if (Number.isInteger(low) && Number.isInteger(high) && high - low <= 6) control = choiceButtons(Array.from({ length: high - low + 1 }, (_, i) => [low + i, String(low + i)]), v, label, save);
-      else {
-        control = h("input", {
-          class: "input score-input", type: "number", step: "any", min: low, max: high, value: v ?? "", "aria-label": label, placeholder: "–",
-          onchange: (ev) => { const text = ev.target.value.trim(); save(text === "" ? null : Number(text)); },
-          onkeydown: (ev) => { if (ev.key === "Enter") ev.target.blur(); },
-        });
-      }
-    }
-    return h("div", { class: "measure-cell", "data-side": side },
-      h("span", { class: "measure-side" }, FL.charts.side(side)),
-      control || h("span", { class: v === null ? "muted" : "measure-value" }, p.error ? "not run" : valueText(m, v)),
+    const key = keyOf(m, p.prompt_id, side);
+    const text = [valueText(m, v), v !== null && m.scale && h("span", { class: "muted" }, ` / ${numberText(m.scale[1])}`)];
+    const canScore = view.isLiveHost && isJudged(m) && !p.error;
+    const isEditing = canScore && view.editingScore === key;
+    // Two values that differ show that by themselves, so only worse and better have a word.
+    const change = side === "b" && ["worse", "better"].includes(cell.change) && h("span", { class: `score-change ${cell.change === "worse" ? "is-bad" : "is-good"}` }, cell.change);
+    return h("td", { class: "measure-cell", "data-key": key },
+      h("div", { class: "measure-answer" }, canScore && (v === null || isEditing) ? scoreControl(m, v, label, (value) => score(view, m, p.prompt_id, side, value), () => editScore(view, null))
+        : canScore ? h("button", { type: "button", class: "measure-value is-editable", title: "Change the score", "aria-label": `${label}: ${valueText(m, v)}. Change the score`, onclick: () => editScore(view, key) }, text)
+          : h("span", { class: v === null ? "muted" : "measure-value" }, p.error ? "not run" : text), change),
       why && h("p", { class: "measure-why", title: why }, why));
   }
 
-  /** The values of one prompt for A and B, with the reasons, apart from the checks. Null for a run without measures. */
-  function block(view, p) {
-    const all = list(view.run);
-    if (!all.length) return null;
-    return h("section", { class: "block measures-block", "aria-label": "Measures" },
-      h("div", { class: "measure-table" },
-        h("div", { class: "measure-tr measure-thead" }, h("span", { class: "measure-th" }, "Measures"),
-          ["a", "b"].map((side) => h("span", { class: "measure-th", "data-side": side }, FL.charts.side(side), h("span", { class: "sr" }, `${view.sideWord} ${side.toUpperCase()}`))), h("span")),
-        all.map((m) => {
-          const change = CHANGE[cellOf(m, p.prompt_id)?.change];
-          return h("div", { class: "measure-tr", "data-measure": m.name },
-            h("span", { class: "measure-label", title: `${howText(m)}. ${betterText(m)}.` }, m.name, !isJudged(m) && h("span", { class: "tag" }, "rule"),
-              change && change[0] !== "same" && h("span", { class: `badge is-${change[1]} measure-change-inline` }, change[0])),
-            valueCell(view, m, p, "a"), valueCell(view, m, p, "b"),
-            h("span", { class: "measure-change" }, change && change[0] !== "same" && h("span", { class: `badge is-${change[1]}` }, change[0])));
-        })));
+  /** The rows of the measures of one prompt, for the table that also has the checks. */
+  function rows(view, p) {
+    return list(view.run).map((m) => h("tr", null,
+      h("th", { scope: "row", title: `${howText(m)}. ${betterText(m)}.` }, m.name), valueCell(view, m, p, "a"), valueCell(view, m, p, "b")));
   }
 
   /** The mark of a prompt row while the list shows the prompts that moved on `m`: "4 → 2". */
@@ -411,7 +446,7 @@ FL.measures = (() => {
     const cell = cellOf(m, p.prompt_id);
     if (!cell) return null;
     const tone = { worse: "is-bad", better: "is-good" }[cell.change] || "";
-    return h("span", { class: `measure-move ${tone}`, title: `${m.name}: ${CHANGE[cell.change]?.[0] || "no value"}` }, `${valueText(m, cell.a)} → ${valueText(m, cell.b)}`);
+    return h("span", { class: `measure-move ${tone}`, title: `${m.name}: ${cell.change || "no value"}` }, `${valueText(m, cell.a)} → ${valueText(m, cell.b)}`);
   }
 
   /** The Measures panel: each measure, the answers that wait for a score, and the form to add one. */
@@ -421,10 +456,10 @@ FL.measures = (() => {
     const waiting = waitingText(run);
     const item = (m) => {
       const { values, move, tone } = line(m);
+      const how = `${howText(m)}. ${betterText(m)}.`;
       return h("li", { class: "measure-item" },
-        h("div", { class: "measure-item-text" },
-          h("p", null, h("b", null, m.name), values && h("span", { class: "measure-values" }, values), h("span", { class: `measure-move ${tone ? `is-${tone}` : ""}` }, move)),
-          h("p", { class: "hint" }, `${howText(m)}. ${betterText(m)}.`)),
+        h("b", { class: "measure-item-name" }, m.name), h("span", { class: "measure-item-values" }, values && h("span", { class: "measure-values" }, values), h("span", { class: `measure-move ${tone ? `is-${tone}` : ""}` }, move)),
+        h("span", { class: "hint truncate", title: how }, how),
         view.isLiveHost && removeButton(view, m));
     };
     return [
@@ -469,8 +504,7 @@ FL.measures = (() => {
     view.selectPrompt(p.prompt_id);
     const m = missing(p);
     const side = (cellOf(m, p.prompt_id)?.a ?? null) === null ? "a" : "b";
-    const row = [...view.els.detail.querySelectorAll(".measure-tr")].find((el) => el.dataset.measure === m.name);
-    const cell = row?.querySelector(`.measure-cell[data-side="${side}"]`);
+    const cell = cellEl(view, keyOf(m, p.prompt_id, side));
     cell?.scrollIntoView({ block: "nearest" });
     cell?.querySelector("button, input")?.focus({ preventScroll: true });
   }
@@ -538,6 +572,6 @@ FL.measures = (() => {
   return {
     NUMBER, WAYS, escapeText, plainOf, isJudged, list, valueText, howText, betterText, line, direction, phrase, verdict,
     cellOf, hasMoved, moveOrder, specOf, sameName, buildSpec, betterOptions, labelsOf, agentText, waitingText,
-    loadDefaults, saveDefaults, remember, refresh, chips, block, rowMark, panel, scoreHere,
+    loadDefaults, saveDefaults, remember, refresh, editScore, leaveEditor, row, rows, rowMark, panel, scoreHere,
   };
 })();

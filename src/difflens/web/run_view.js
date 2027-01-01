@@ -46,6 +46,7 @@ FL.RunView = class RunView {
     this.life = new AbortController();
     const { signal } = this.life;
     document.addEventListener("keydown", (ev) => this.handleKey(ev), { signal });
+    container.addEventListener("click", (ev) => FL.measures.leaveEditor(this, ev.target), { signal });
     // The hover card does not move with the text under it.
     detail.addEventListener("scroll", FL.hideTip, { signal, passive: true });
     // Scores that an agent saves from outside show when the user comes back to the window.
@@ -129,7 +130,9 @@ FL.RunView = class RunView {
   currentDetailKey() {
     if (this.state.onlyKey) return `${this.run.run_id}|only|${this.state.onlyKey}`;
     const p = this.prompt;
-    return p ? [this.run.run_id, p.prompt_id, p.triage_score, (p.lockstep_tokens || []).length, Object.keys(p.internals || {}).length].join("|") : `${this.run.run_id}|${this.run.status}`;
+    // The measures of a live run get their values when it ends.
+    const values = FL.measures.list(this.run).map((m) => FL.measures.cellOf(m, p?.prompt_id));
+    return p ? [this.run.run_id, p.prompt_id, JSON.stringify(values), p.triage_score, (p.lockstep_tokens || []).length, Object.keys(p.internals || {}).length].join("|") : `${this.run.run_id}|${this.run.status}`;
   }
 
   promptById(id) { return this.run?.prompts.find((p) => p.prompt_id === id) || null; }
@@ -189,6 +192,7 @@ FL.RunView = class RunView {
   renderStory() {
     const { h, icon, explain, plural } = FL;
     const { run } = this;
+    const measures = FL.measures.list(run);
     const story = explain.summarizeRun(run);
     this.headline = story.headline;
     const marks = { ...RunView.MARKS, neutral: story.level === "unfinished" ? "info" : "equal" };
@@ -196,20 +200,17 @@ FL.RunView = class RunView {
       ? h("button", { type: "button", class: "takeaway", title: text, onclick: () => this.selectPrompt(promptId) }, h("span", null, text), icon("chevron"))
       : h("span", { class: "takeaway" }, text));
     const remedies = run.status === "failed" && this.failure();
-    const hasSummary = story.hasTakeaways || Boolean(remedies);
     // A run that failed or that gave invalid numbers starts open, because its headline is not enough to act on.
     const panel = this.state.panel === undefined ? (run.status === "failed" || story.level === "unreliable" ? "summary" : null) : this.state.panel;
     this.openPanel = panel;
-    // Setup shows when the check left any note. It has no count, because the launcher counts all notes and this
-    // list has them all too. An amber dot says that a note can change answers or stopped the run.
-    const { counts: notes, groups } = FL.explain.summarizePreflight(run.preflight);
-    const hasNotes = Boolean(run.preflight) && groups.length > 0;
-    const matters = run.preflight ? notes.blocks + notes.comparison > 0 : false;
+    // An amber dot says that a note of the setup check can change answers or stopped the run.
+    const { counts: notes, groups } = explain.summarizePreflight(run.preflight);
+    const findings = run.preflight ? groups.flatMap((group) => group.findings) : [];
+    const matters = Boolean(run.preflight) && notes.blocks + (remedies ? 0 : notes.comparison) > 0; // as `details` shows them
     const tab = (key, text, isMarked = false) => h("button", { type: "button", class: "story-tab", "data-panel": key, "aria-expanded": String(panel === key), onclick: () => this.setPanel(panel === key ? null : key, key) },
       text, isMarked && h("span", { class: "tab-mark", role: "img", "aria-label": "A note can change answers", title: "A note can change answers" }), icon("chevron", "caret"));
     const broke = run.prompts.filter((p) => p.check_delta === "pass->fail").length;
     // A run that someone can score has the tab from the start. A report shows it only when the run has measures.
-    const measures = FL.measures.list(run);
     const hasMeasureTab = run.status === "completed" && run.prompts.length > 0 && (measures.length > 0 || this.isLiveHost);
     const canRerun = this.isLiveHost && run.mode === "gpu_diff" && !this.isRunning && broke > 0 && this.host.onRerunRegressions;
     // A live run draws the strip again for each prompt, so give the focus back to the same control.
@@ -225,16 +226,32 @@ FL.RunView = class RunView {
         h("div", { class: "story-tabs" },
           run.status === "queued" && this.isLiveHost && h("button", { type: "button", class: "btn", onclick: (ev) => { ev.currentTarget.disabled = true; this.cancelRun(); } }, "Cancel run"),
           canRerun && h("button", { type: "button", class: "story-tab", title: `Run ${plural(broke, "prompt")} again with the same settings`, onclick: () => this.host.onRerunRegressions(run.run_id) }, "Re-run regressions"),
-          hasNotes && tab("setup", "Setup", matters), hasMeasureTab && tab("measures", measures.length ? "Measures" : "Add measure"), tab("summary", hasSummary ? "Summary" : "Run details"))),
-      run.prompts.length > 0 && FL.measures.chips(this),
-      panel === "setup" && h("div", { class: `story-panel ${this.isPanelEntering ? "is-entering" : ""}` }, this.setupNotes()),
+          hasMeasureTab && tab("measures", measures.length ? "Measures" : "Add measure"), tab("summary", "Details", matters))),
+      // The panel has the same values, so the line goes away while it is open.
+      run.prompts.length > 0 && !this.isRunning && panel !== "measures" && FL.measures.row(this),
       panel === "measures" && h("div", { class: `story-panel measures-panel ${this.isPanelEntering ? "is-entering" : ""}` }, FL.measures.panel(this)),
-      panel === "summary" && h("div", { class: `story-panel ${this.isPanelEntering ? "is-entering" : ""}` },
-        story.takeaways.length > 0 && h("ul", { class: "takeaways" }, story.takeaways.map((item) => h("li", null, point(item)))),
-        remedies,
-        hasSummary ? h("details", { class: "fold", open: this.isRunDetailsOpen, ontoggle: (ev) => { this.isRunDetailsOpen = ev.target.open; } }, h("summary", null, icon("chevron", "twist"), "Run details"), this.runDetails()) : this.runDetails()));
+      panel === "summary" && h("div", { class: `story-panel ${this.isPanelEntering ? "is-entering" : ""}` }, this.details(story, findings, point, remedies)));
     if (focusKey) this.els.story.querySelector(focusKey)?.focus({ preventScroll: true });
     this.fitStory();
+  }
+
+  /** What the run shows, the notes of its setup check, and its settings. */
+  details(story, findings, point, remedies) {
+    const { h, icon } = FL;
+    // The line of measures and the notes say these in full.
+    const said = new Set(["measure", findings.length > 0 && "setup"]);
+    const takeaways = story.takeaways.filter((item) => !said.has(item.kind));
+    // After an error, only the notes that stop a run are next to its fix. The others wait with the settings.
+    const isOpen = (f) => !remedies || f.scope === "blocks";
+    const [shown, folded] = [findings.filter(isOpen), findings.filter((f) => !isOpen(f))];
+    const settings = [folded.length > 0 && this.setupNotes(folded), this.runDetails()];
+    const hasMore = takeaways.length > 0 || shown.length > 0 || Boolean(remedies);
+    return [
+      takeaways.length > 0 && h("ul", { class: "takeaways" }, takeaways.map((item) => h("li", null, point(item)))),
+      shown.length > 0 && this.setupNotes(shown), // a note that stops a run points to the fixes below it
+      remedies,
+      hasMore ? h("details", { class: "fold", open: this.isRunDetailsOpen, ontoggle: (ev) => { this.isRunDetailsOpen = ev.target.open; } }, h("summary", null, icon("chevron", "twist"), "Run settings"), settings) : settings,
+    ];
   }
 
   /**
@@ -319,7 +336,7 @@ FL.RunView = class RunView {
     return h("div", { class: "stats" }, h("ul", { class: "stat-list", "aria-label": "Results" },
       this.run.status === "failed" && stat(null, `${prompts.length} of ${planned} done`, "Prompts that finished before the run failed", "is-zero"),
       // A headline that says "No regressions" already has this count.
-      checked.length ? !broke && /^No regressions/.test(story.headline) ? null : stat(broke, "regressed", "Passed in A, failed in B", broke ? "is-bad" : "is-zero", "broke")
+      checked.length ? !broke && /no regressions/i.test(story.headline) ? null : stat(broke, "regressed", "Passed in A, failed in B", broke ? "is-bad" : "is-zero", "broke")
         : !FL.measures.list(this.run).length && stat(null, "No checks", "No prompt has a check to pass or fail", "is-zero"),
       counts.fixed > 0 && stat(counts.fixed, "fixed", "Failed in A, passed in B", "is-good", "fixed"),
       counts.both_failed > 0 && stat(counts.both_failed, "both failed", "Failed in A and in B", "", "both_failed"),
@@ -332,12 +349,11 @@ FL.RunView = class RunView {
         `Typical prompt: ${level.label.toLowerCase()}, median ${level.klText}`, level.step ? "" : "is-zero")));
   }
 
-  setupNotes() {
+  setupNotes(findings) {
     const { h, icon } = FL;
     const look = { blocks: ["alert", "is-bad"], comparison: ["alert", "is-warn"], training: ["info", "muted"], speed: ["info", "muted"] };
     const finding = (f) => h("li", { title: `${f.code}: ${f.raw}` }, icon(...look[f.scope]), h("div", { class: "finding-text" }, h("b", null, f.title), h("p", null, f.meaning)));
-    return FL.explain.summarizePreflight(this.run.preflight).groups.map((group) =>
-      h("div", { class: "note-group" }, h("h3", null, group.title), h("ul", { class: "findings" }, group.findings.map(finding))));
+    return h("ul", { class: "findings", "aria-label": "Setup" }, findings.map(finding));
   }
 
   runDetails() {
@@ -550,7 +566,7 @@ FL.RunView = class RunView {
     const filters = [["all", "All prompts", prompts.length], ...[["broke", "Regressed"], ["changed", "Changed"], ["both_failed", "Both failed"], ["fixed", "Fixed"], ["same", "Same"], ["unreliable", "Invalid numbers"]]
       .map(([key, text]) => [key, text, counts[key] || 0]).filter(([key, , n]) => n > 0 || key === filter),
       ...["a", "b"].filter((key) => this.onlyRows(key).length).map((key) => [`only_${key}`, `Only in ${key.toUpperCase()}`, this.run.coverage[`unmatched_${key}`]]),
-      ...FL.measures.list(this.run).map((m) => [`measure:${m.name}`, `${m.name} moved`, prompts.filter((p) => FL.measures.hasMoved(m, p.prompt_id)).length])
+      ...FL.measures.list(this.run).map((m) => [`measure:${m.name}`, `${m.name}`, prompts.filter((p) => FL.measures.hasMoved(m, p.prompt_id)).length])
         .filter(([key, , n]) => n > 0 || key === filter)];
     if (!this.listEls) {
       const els = this.listEls = {
@@ -630,7 +646,8 @@ FL.RunView = class RunView {
 
   statusBadge(p) {
     const { label, tone, hint } = FL.explain.promptStatus(p);
-    return FL.h("span", { class: `badge is-${tone}`, title: hint }, label);
+    // Only a result that differs between the models has a color, so it stands out in a list where most rows failed in both.
+    return FL.h("span", { class: `badge is-${tone === "warn" ? "neutral" : tone}`, title: hint }, label);
   }
 
   /** Scroll and size reads come before the new prompt is drawn, so the browser lays out the page once, and not again for each read. */
@@ -652,6 +669,7 @@ FL.RunView = class RunView {
       this.isPromptOpen = false;
       this.removedNote = null;
       this.editing = null;
+      this.editingScore = null;
       this.els.detail.scrollTop = 0;
       this.renderDetail();
       RunView.fadeIn(this.els.detail, this);
@@ -692,30 +710,26 @@ FL.RunView = class RunView {
       return;
     }
     const tag = { guard: "Must keep working", target: "Should improve" }[p.tag];
-    const button = (kind, name, text, key) => h("button", {
-      type: "button", class: "btn btn-quiet", title: `${text} (${key})`, "data-form": kind, "aria-expanded": String(this.state.form === kind), onclick: (ev) => this.toggleForm(kind, ev.currentTarget),
+    const button = (kind, name, text, key, title = text) => h("button", {
+      type: "button", class: "btn btn-quiet", title: `${title} (${key})`, "data-form": kind, "aria-expanded": String(this.state.form === kind), onclick: (ev) => this.toggleForm(kind, ev.currentTarget),
     }, icon(name), h("span", null, text));
     const summary = explain.summarizePrompt(p, this.run);
     const format = explain.formatNote(p, this.run);
 
-    // The prompt list already shows the outcome as a badge. Here the sentence says it, with the same tone.
     const { tone, label } = summary.status;
     FL.fill(box,
       this.promptNav(p),
       h("div", { class: "detail-head" },
         h("h2", { class: "detail-title", title: explain.promptTitle(p, 400) }, explain.promptTitle(p, 160)), h("div", { class: "spacer" }),
-        this.isLiveHost && button("pin", "pin", "Pin", "x"), this.isLiveHost && button("annotate", "note", "Note", "a")),
+        this.isLiveHost && button("pin", "pin", "Pin", "x", "Pin to a suite file, with a check"), this.isLiveHost && button("annotate", "note", "Note", "a")),
       h("p", { class: "detail-tags tag" }, [p.prompt_id, tag, p.category].filter(Boolean).join(" · ")),
       this.state.form && this.renderForm(),
       this.annotationList(p),
-      h("div", { class: `summary is-${tone}` },
-        // The outcome only. The token section and the X-ray say where and how the models differ.
+      this.needsSentence(p, summary.status) && h("div", { class: `summary is-${tone}` },
         h("p", { class: "summary-text" }, h("span", { class: "summary-mark", role: "img", "aria-label": label, title: label }, icon(RunView.MARKS[tone])), summary.text)),
-      format && this.formatBanner(p, format),
       summary.note && h("p", { class: "notice" }, icon("alert"), summary.note),
       this.promptBlock(p, format),
-      this.checks(p),
-      FL.measures.block(this, p),
+      this.scores(p),
       this.answers(p),
       this.tokens.length ? this.tokenSection(p) : h("p", { class: "hint tokens-block" }, this.run.mode === "results_diff" ? "Eval files have no token scores. Compare the models to get them." : "No token scores."));
   }
@@ -737,19 +751,14 @@ FL.RunView = class RunView {
       h("span", { class: "prompt-nav-count" }, `Prompt ${at + 1} of ${list.length}`), h("span", { class: "prompt-nav-title truncate" }, explain.promptTitle(p, 80)));
   }
 
-  /** One line, because the chat format can change every answer. Its button shows the prompt and the full sentence `text`. */
-  formatBanner(p, text) {
-    const { h, icon } = FL;
-    const toggle = () => {
-      this.isPromptOpen = !this.isPromptOpen;
-      this.renderDetail();
-      this.els.detail.querySelector(".format-note .link").focus({ preventScroll: true });
-    };
-    return h("div", { class: "format-note", title: text }, icon("info"),
-      h("p", null, h("b", null, "Different chat formats"), " can change answers.", this.formatNote && ` The tokens below are read in ${this.side.toUpperCase()}'s format.`),
-      h("button", { type: "button", class: "link", "aria-expanded": String(this.isPromptOpen), title: "Show what each model read", onclick: toggle }, this.isPromptOpen ? "Hide" : "Show"));
+  /** Whether the outcome needs a sentence. The table of checks and measures, or the one card for two equal answers, can say it all. */
+  needsSentence(p, { key }) {
+    if (key === "unreliable" || p.k_samples > 1) return true;
+    if (key === "same") return !this.isOneAnswer(p);
+    return !FL.explain.checkRows(p).length && !FL.measures.list(this.run).length;
   }
 
+  /** The whole prompt, folded. Its line also says when the chat formats differ, because that alone can change every answer. */
   promptBlock(p, format) {
     const { h, icon, plural } = FL;
     const [a, b] = [p.rendered_prompt_a, p.rendered_prompt_b];
@@ -758,17 +767,19 @@ FL.RunView = class RunView {
     const counts = !countA && !countB ? "" : countA === countB ? plural(countA, "token") : `${countA} tokens in A, ${countB} in B`;
     const messages = p.original_prompt?.messages || [];
     const asked = messages.length > 1 ? messages.map((m) => `${m.role}: ${m.content}`).join("\n\n") : p.prompt_text;
+    // The title above is the whole prompt.
+    if (!format && !isDifferent && !counts && FL.explain.promptTitle(p, 160) === asked.trim()) return null;
     const text = [
       h("pre", { class: "text-block prompt-text" }, asked),
-      format && h("p", { class: "hint" }, format),
+      format && h("p", { class: "hint" }, [format, this.formatNote].filter(Boolean).join(" ")),
       isDifferent && [
         h("p", { class: "hint" }, "What each model read, with its chat tags. ", h("del", null, "Only A"), " ", h("ins", null, "Only B")),
         h("pre", { class: "text-block prompt-text" }, FL.diffText(a, b).map(([op, text]) => (op === "=" ? text : h(op === "-" ? "del" : "ins", null, text)))),
       ],
     ];
-    if (format) return this.isPromptOpen && h("div", { class: "asked" }, text); // the banner opens it
     return h("details", { class: "asked", open: this.isPromptOpen, ontoggle: (ev) => { this.isPromptOpen = ev.target.open; } },
-      h("summary", null, icon("chevron", "twist"), "Full prompt", counts && h("span", { class: "tag" }, counts)), text);
+      h("summary", null, icon("chevron", "twist"), "Full prompt", counts && h("span", { class: "tag" }, counts),
+        format && h("span", { class: "format-note", title: format }, icon("info"), "Different chat formats")), text);
   }
 
   sectionHead(title, help, ...controls) {
@@ -798,6 +809,12 @@ FL.RunView = class RunView {
     return `Both ${a.short.join("").replace("by itself", "by themselves")}`;
   }
 
+  /** Both models wrote the same text and ended the same way, so it shows once. */
+  isOneAnswer(p) {
+    const [a, b] = [this.endOf(p, "a"), this.endOf(p, "b")];
+    return String(p.text_a ?? "") === String(p.text_b ?? "") && Boolean(this.sharedEnd(a, b) || (!a && !b));
+  }
+
   answers(p) {
     const { h, explain } = FL;
     const [a, b] = [String(p.text_a ?? ""), String(p.text_b ?? "")];
@@ -812,8 +829,7 @@ FL.RunView = class RunView {
     const card = (key, text) => h("article", { class: "answer", "aria-label": `Answer of ${this.sideWord.toLowerCase()} ${key.toUpperCase()}` },
       h("div", { class: "answer-head" }, FL.charts.side(key), h("b", { class: "truncate", title: this.run[`model_${key}`].raw }, names[key]), !shared && ends[key] && this.endTag(ends[key], h("span", null, ends[key].short[0]), ends[key].short[1])),
       h("div", { class: "answer-body" }, text ? this.answerText(key, text, p[`segments_${key}`], runs) : h("span", { class: "muted" }, "Empty answer")));
-    // The same text, ended the same way, shows once.
-    const isOne = isSame && (shared || (!ends.a && !ends.b));
+    const isOne = this.isOneAnswer(p);
     const both = isOne && h("article", { class: "answer", "aria-label": "Answer of both models" },
       h("div", { class: "answer-head" }, FL.charts.side("a"), FL.charts.side("b"), h("b", null, "Both models wrote this")),
       h("div", { class: "answer-body" }, b ? this.answerText("b", b, p.segments_b, null) : h("span", { class: "muted" }, "Empty answers")));
@@ -886,20 +902,24 @@ FL.RunView = class RunView {
     }, icon("chevron", "twist"), "Reasoning", facts.filter(Boolean).map((text) => h("span", { class: "tag" }, text)), spark);
   }
 
-  // ---- checks
+  // ---- checks and measures
 
-  checks(p) {
+  /** One table: what passed or failed, then the value of each measure, for A and B. Null when there is neither. */
+  scores(p) {
     const { h, icon, explain, charts } = FL;
-    const rows = explain.checkRows(p);
-    // With measures, their block takes this place, and the badge in the list says that there is no check.
-    if (!rows.length) return !FL.measures.list(this.run).length && h("p", { class: "hint checks-block" }, `No checks on this prompt.${this.isLiveHost ? " Pin it to add one." : ""}`);
-    const cell = (passed) => h("td", null, passed === null ? h("span", { class: "muted" }, "not run")
-      : h("span", { class: `check ${passed ? "is-good" : "is-bad"}` }, icon(passed ? "check" : "close"), passed ? "Pass" : "Fail"));
-    const head = (key) => h("th", null, h("span", { class: "check" }, charts.side(key), h("span", { class: "sr" }, `${this.sideWord} ${key.toUpperCase()}`)));
-    return h("section", { class: "block checks-block" },
-      h("table", { class: "checks" },
-        h("thead", null, h("tr", null, h("th", null, h("span", { class: "check" }, "Checks")), head("a"), head("b"))),
-        h("tbody", null, rows.map((row) => h("tr", { title: [row.name, row.detail].filter(Boolean).join(": ") }, h("td", null, row.asks), cell(row.a), cell(row.b))))));
+    const checks = explain.checkRows(p);
+    const measures = FL.measures.rows(this, p);
+    if (!checks.length && !measures.length) return null;
+    const cell = (passed, length) => h("td", null, passed === null ? h("span", { class: "muted" }, "not run")
+      : h("span", { class: `check ${passed ? "is-good" : "is-bad"}` }, icon(passed ? "check" : "close"), passed ? "Pass" : "Fail", length && h("span", { class: "muted" }, length)));
+    const head = (key) => h("th", { scope: "col" }, charts.side(key), h("span", { class: "sr" }, `${this.sideWord} ${key.toUpperCase()}`));
+    const title = checks.length && measures.length ? "Checks and measures" : checks.length ? "Checks" : "Measures";
+    return h("section", { class: "block scores-block", "aria-label": title },
+      h("table", { class: "scores" },
+        h("thead", null, h("tr", null, h("th", { scope: "col" }, title), head("a"), head("b"))),
+        h("tbody", null,
+          checks.map((row) => h("tr", { title: [row.name, row.detail].filter(Boolean).join(": ") }, h("th", { scope: "row" }, row.asks), cell(row.a, row.length_a), cell(row.b, row.length_b))),
+          measures)));
   }
 
   // ---- tokens
@@ -936,8 +956,7 @@ FL.RunView = class RunView {
         .filter(([step]) => levels.has(step)).map(([, cls, text]) => h("span", { class: "legend-item", title: `${text} difference in the odds for the next token` }, h("i", { class: `swatch tok ${cls}` }), text)),
       levels.has(null) && h("span", { class: "legend-item" }, h("i", { class: "swatch tok is-unknown" }), "Not measured"),
       steps > 0 && [
-        h("span", { class: "legend-item", title: "The models put different tokens first" }, h("i", { class: "swatch is-flip-tick" }), "Disagreement"),
-        h("span", { class: "legend-item", title: `At a disagreement, ${other}'s first choice shows in small type above the token` }, h("span", { class: "legend-above" }, "Above:"), `${other}'s choice`)]);
+        h("span", { class: "legend-item", title: `The models put different tokens first. In the text, ${other}'s first choice shows in small type above the token.` }, h("i", { class: "swatch is-flip-tick" }), "Disagreement")]);
     const scale = `Each bar is one token. In a narrow chart, one bar can stand for a few tokens next to each other and shows the largest. The height is the KL on a square-root scale, full at KL ${insights.KL_FULL}. The dashed lines mark KL 1 and the tallest bar.`;
 
     this.stepButtons = [[-1, "Previous", "p", icon("chevron", "is-left")], [1, "Next", "n", icon("chevron")]].map(([dir, word, key, mark]) => h("button", {
@@ -951,7 +970,7 @@ FL.RunView = class RunView {
           this.stepLabel = h("span", { "aria-live": "polite", title: "Tokens where the models put different tokens first" }),
           this.stepButtons[1])),
       reasoning && charts.headline(reasoning),
-      (this.trace || legend.childElementCount > 0) && h("div", { class: "trace" }, h("div", { class: "trace-head" }, this.trace && h("span", { class: "trace-title", title: scale }, "Difference by token"), legend), this.trace),
+      h("div", { class: "trace" }, h("div", { class: "trace-head", title: this.trace ? scale : null }, legend, h("span", { class: "hint xray-hint" }, "Click a token to X-ray it")), this.trace),
       this.momentsBox,
       this.stream);
     this.renderMoments();
@@ -980,7 +999,7 @@ FL.RunView = class RunView {
   renderMoments() {
     const { h, icon, explain, insights } = FL;
     if (!this.momentsBox) return;
-    const list = insights.moments(this.prompt, this.run, 5, this.state);
+    const list = insights.moments(this.prompt, this.run, 4, this.state);
     if (!list.length) {
       const top = explain.rankedTokens(this.prompt, this.run)[0];
       FL.fill(this.momentsBox, top && h("p", { class: "calm" }, "No big differences",
@@ -991,8 +1010,7 @@ FL.RunView = class RunView {
     /** What a click does. An icon marks the tokens whose layers are saved. */
     const action = (entry) => (entry.isReady ? "Layer details saved — click to inspect" : this.canCompute ? "Load layers" : "Show the odds");
     FL.fill(this.momentsBox,
-      h("h4", null, list[0].isFirst ? "First disagreement and biggest differences" : "Biggest differences"), h("span", { class: "hint xray-hint" }, "Click any token to X-ray it"),
-      h("div", { class: "moment-list" }, list.map((entry) => {
+      h("div", { class: "moment-list", role: "group", "aria-label": list[0].isFirst ? "First disagreement and biggest differences" : "Biggest differences" }, list.map((entry) => {
         const { token: t, change, isFirst } = entry;
         // The first disagreement leads, marked as such. The others are in order of KL.
         const rank = isFirst ? "First" : `#${list.filter((e) => !e.isFirst).indexOf(entry) + 1}`;
@@ -1616,8 +1634,9 @@ FL.RunView = class RunView {
     const isForm = FL.isTyping(ev.target);
     const isControl = ev.target.closest?.("button, summary, a, input");
     const act = {
-      // The last thing that opened closes first: the Try token form, a form, then a story panel or the X-ray.
-      Escape: (this.xray.rebranch || this.state.form || this.openPanel || this.isXrayOpen) && (() => {
+      // The last thing that opened closes first: the editor of a score, the Try token form, a form, then a story panel or the X-ray.
+      Escape: (this.editingScore || this.xray.rebranch || this.state.form || this.openPanel || this.isXrayOpen) && (() => {
+        if (this.editingScore) { FL.measures.editScore(this, null); return; }
         if (this.xray.closeRebranch()) return;
         if (this.state.form) this.toggleForm(this.state.form);
         else if (this.openPanel && (this.lastOpened === "panel" || !this.isXrayOpen)) this.setPanel(null, this.openPanel);
