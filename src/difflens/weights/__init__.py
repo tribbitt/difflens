@@ -19,7 +19,61 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-from difflens.specs import read_json_if_exists
+from difflens.specs import parse_model_ref, read_json_if_exists
+
+
+def _resolve_checkpoint_dir(path_or_ref: str | Path, label: str) -> Path:
+    """Resolve a local checkpoint directory or a locally cached HuggingFace Hub repo ID."""
+    raw = str(path_or_ref)
+    candidate = Path(raw).expanduser()
+    if candidate.is_dir():
+        return candidate.resolve()
+
+    ref = parse_model_ref(raw)
+    if ref.kind == "hf_hub":
+        last_exc: Exception | None = None
+        try:
+            from huggingface_hub import snapshot_download
+
+            snap = snapshot_download(
+                repo_id=ref.path,
+                revision=ref.revision,
+                local_files_only=True,
+                allow_patterns=["*.safetensors", "*.index.json", "adapter_config.json", "config.json"],
+            )
+            snap_dir = Path(snap).resolve()
+            if snap_dir.is_dir():
+                return snap_dir
+        except Exception as exc:
+            last_exc = exc
+
+        # Fallback: `transformers` only downloads weights + config (not README/.gitattributes),
+        # which can trigger `IncompleteSnapshotError` in `snapshot_download(local_files_only=True)`.
+        try:
+            from huggingface_hub import try_to_load_from_cache
+
+            for probe_name in (
+                "model.safetensors.index.json",
+                "model.safetensors",
+                "adapter_model.safetensors.index.json",
+                "adapter_model.safetensors",
+                "adapter_config.json",
+                "config.json",
+            ):
+                found = try_to_load_from_cache(repo_id=ref.path, filename=probe_name, revision=ref.revision)
+                if isinstance(found, str):
+                    snap_dir = Path(found).parent.resolve()
+                    if snap_dir.is_dir():
+                        return snap_dir
+        except Exception as exc:
+            last_exc = last_exc or exc
+
+        raise FileNotFoundError(
+            f"Checkpoint {label} '{raw}' was not found locally or in the HuggingFace cache. "
+            f"Download it first (e.g. `hf download {ref.path}`): {last_exc}"
+        ) from last_exc
+    raise FileNotFoundError(f"Checkpoint {label} directory not found: {candidate.resolve()}")
+
 
 _TILE_MAX_ELEMENTS = 16 * 1024 * 1024  # ~64 MB fp32 per tile (keeps peak RSS well under 1 GB even on 671B FP8)
 _LAYER_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks)\.(\d+)\.")
@@ -339,12 +393,8 @@ def diff_weights(
 
     Never loads full models into VRAM; streams `safetensors` memory-bounded tiles or runs exact O(r^2 d) LoRA QR-SVD.
     """
-    dir_a = Path(path_a).expanduser().resolve()
-    dir_b = Path(path_b).expanduser().resolve()
-    if not dir_a.is_dir():
-        raise FileNotFoundError(f"Checkpoint A directory not found: {dir_a}")
-    if not dir_b.is_dir():
-        raise FileNotFoundError(f"Checkpoint B directory not found: {dir_b}")
+    dir_a = _resolve_checkpoint_dir(path_a, "A")
+    dir_b = _resolve_checkpoint_dir(path_b, "B")
 
     a_lora = _is_lora_dir(dir_a)
     b_lora = _is_lora_dir(dir_b)

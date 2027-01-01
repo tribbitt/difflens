@@ -25,6 +25,7 @@ _UNTRUSTED_PROBE_KEYS = frozenset(
         "chunk_text",
         "forced_phrase",
         "sample_text",
+        "token_text",
     }
 )
 
@@ -83,8 +84,10 @@ def cmd_probe(
 
         pr = find_prompt_or_fail(bundle, prompt_id, json_output=json_output)
         side_tokens = pr.tokens_for_side(side)
+        auto_selected_token = False
         if op in {"rebranch", "causal-lora", "causal-patch"} and pos is None:
             pos = max(side_tokens, key=lambda t: t.kl).pos if side_tokens else 0
+            auto_selected_token = True
 
         if pos is not None:
             comp_ids = pr.completion_token_ids_b if side == "b" else pr.completion_token_ids_a
@@ -98,6 +101,13 @@ def cmd_probe(
                     EXIT_USAGE_ERROR,
                     json_output=json_output,
                 )
+
+        resolved_token_ref = f"{prompt_id}.{side}.t{pos}" if pos is not None else None
+        resolved_token_text: str | None = None
+        if pos is not None:
+            matched_td = next((t for t in side_tokens if t.pos == pos), None)
+            if matched_td is not None:
+                resolved_token_text = matched_td.token_text
 
         from difflens.engine.counterfactual import (
             forced_think_curve,
@@ -189,10 +199,36 @@ def cmd_probe(
                         json_output=json_output,
                     )
         finally:
+            if pos is not None and resolved_token_text is None:
+                comp_ids = pr.completion_token_ids_b if side == "b" else pr.completion_token_ids_a
+                tok_obj = handle.tokenizer_b if side == "b" else handle.tokenizer_a
+                if tok_obj is not None and 0 <= pos < len(comp_ids):
+                    try:
+                        resolved_token_text = tok_obj.decode([int(comp_ids[pos])], skip_special_tokens=False)
+                    except Exception:
+                        pass
             handle.unload()
+
+        if resolved_token_ref is not None:
+            result = {
+                "token_ref": resolved_token_ref,
+                "token_pos": pos,
+                "side": side,
+                "token_text": resolved_token_text,
+                "auto_selected_token": auto_selected_token,
+                **result,
+            }
 
         if json_output:
             emit_json({"ok": True, "run_id": run_id, **_wrap_probe_payload(result)})
         else:
-            console.print(f"[bold]Probe `{op}` on {run_id}/{target}:[/bold]")
+            if resolved_token_ref is not None:
+                auto_tag = " (auto-selected highest KL)" if auto_selected_token else ""
+                tok_part = f" token={resolved_token_text!r}" if resolved_token_text is not None else ""
+                console.print(
+                    f"[bold]Probe `{op}` on {run_id}/{resolved_token_ref}{tok_part}{auto_tag}:[/bold]",
+                    markup=False,
+                )
+            else:
+                console.print(f"[bold]Probe `{op}` on {run_id}/{target}:[/bold]")
             console.print(result, markup=False)

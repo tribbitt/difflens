@@ -13,9 +13,9 @@ from difflens.storage import get_store
 
 
 def cmd_weights(
-    ckpt_a: Path = typer.Argument(..., help="Baseline checkpoint or LoRA directory A."),
-    ckpt_b: Path = typer.Argument(..., help="Candidate checkpoint or LoRA directory B."),
-    more: list[Path] | None = typer.Option(
+    ckpt_a: str = typer.Argument(..., help="Baseline checkpoint directory, LoRA directory, or cached HF Hub ID A."),
+    ckpt_b: str = typer.Argument(..., help="Candidate checkpoint directory, LoRA directory, or cached HF Hub ID B."),
+    more: list[str] | None = typer.Option(
         None, "--next", help="Additional checkpoint(s) for multi-checkpoint trajectory angular velocity analysis."
     ),
     top_k: int = typer.Option(20, "--top", min=1, max=200, help="Number of top shifted modules to display."),

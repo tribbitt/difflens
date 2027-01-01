@@ -240,7 +240,13 @@ def _resolve_sampling_with_cfg(
     return sampling
 
 
-def _diff_saved_outputs(paths: tuple[Path, Path], suite: Path | None, *, json_output: bool) -> RunBundle:
+def _diff_saved_outputs(
+    paths: tuple[Path, Path],
+    suite: Path | None,
+    *,
+    score_better: str = "higher",
+    json_output: bool,
+) -> RunBundle:
     from difflens.results_diff import run_results_diff
 
     thresholds = ThresholdConfig()
@@ -249,7 +255,7 @@ def _diff_saved_outputs(paths: tuple[Path, Path], suite: Path | None, *, json_ou
         if cfg is not None:
             thresholds = cfg.thresholds
     try:
-        return run_results_diff(*paths, suite_path=suite, thresholds=thresholds)
+        return run_results_diff(*paths, suite_path=suite, thresholds=thresholds, score_better=score_better)  # type: ignore[arg-type]
     except FileNotFoundError as exc:
         error_code, message = "RESULTS_FILE_NOT_FOUND", str(exc)
     except Exception as exc:
@@ -466,6 +472,11 @@ def cmd_diff(
         metavar="A.jsonl B.jsonl",
         help="Zero-GPU diff of two eval JSONL files. Separate the two paths with a space.",
     ),
+    score_better: str = typer.Option(
+        "higher",
+        "--score-better",
+        help="With --results, direction for auto-imported continuous score columns: higher, lower, or none.",
+    ),
     from_run: str | None = typer.Option(None, "--from-run", help="Drill down on prompts from an earlier run ID."),
     only_regressions: bool = typer.Option(
         False, "--only-regressions", help="With --from-run, run only regressed (pass->fail) prompts."
@@ -508,7 +519,14 @@ def cmd_diff(
         store = get_store()
 
         if results is not None:
-            bundle = _diff_saved_outputs(results, suite, json_output=json_output)
+            sb_norm = score_better.strip().lower()
+            if sb_norm not in {"higher", "lower", "none"}:
+                fail(
+                    StructuredError(error_code="USAGE_ERROR", message="--score-better must be 'higher', 'lower', or 'none'."),
+                    EXIT_USAGE_ERROR,
+                    json_output=json_output,
+                )
+            bundle = _diff_saved_outputs(results, suite, score_better=sb_norm, json_output=json_output)
             # The same two files give the same run ID, and that run can have measures already.
             wanted = bundle.measures
             store.save_run(bundle)
@@ -764,7 +782,7 @@ def cmd_diff(
                     pass
                 release_lease(lease)
             apply_measures_to_bundle(bundle, measures)
-            if with_weights and ref_a.kind == "local" and ref_b.kind == "local":
+            if with_weights and ref_a.kind in {"local", "hf_hub"} and ref_b.kind in {"local", "hf_hub"}:
                 from difflens.weights import diff_weights
 
                 bundle.weights_diff = diff_weights(ref_a.path, ref_b.path)
@@ -852,7 +870,12 @@ def cmd_diff(
         conflicts: list[str] = []
         if cached_run is not None:
             bundle, conflicts = store.attach_measures_on_reuse(cached_run.run_id, measures)
-            if with_weights and not bundle.has_weights_diff and ref_a.kind == "local" and ref_b.kind == "local":
+            if (
+                with_weights
+                and not bundle.has_weights_diff
+                and ref_a.kind in {"local", "hf_hub"}
+                and ref_b.kind in {"local", "hf_hub"}
+            ):
                 from difflens.weights import diff_weights
 
                 wdiff = diff_weights(ref_a.path, ref_b.path)
@@ -868,7 +891,7 @@ def cmd_diff(
                 bundle = _run_here(store, run_id, params, prompts, sampling, thresholds, report)
             bundle.fingerprint = fingerprint
             apply_measures_to_bundle(bundle, measures)
-            if with_weights and ref_a.kind == "local" and ref_b.kind == "local":
+            if with_weights and ref_a.kind in {"local", "hf_hub"} and ref_b.kind in {"local", "hf_hub"}:
                 from difflens.weights import diff_weights
 
                 bundle.weights_diff = diff_weights(ref_a.path, ref_b.path)

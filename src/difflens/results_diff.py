@@ -630,6 +630,7 @@ def run_results_diff(
     thresholds: ThresholdConfig | None = None,
     run_id: str | None = None,
     measures: Sequence[Measure | dict[str, Any]] | None = None,
+    score_better: Literal["higher", "lower", "none"] = "higher",
 ) -> RunBundle:
     """Diff two saved JSONL evaluation/rollout result files without requiring any GPU."""
     t_start = time.monotonic()
@@ -816,6 +817,8 @@ def run_results_diff(
     # fingerprint so v2 never collides with or overwrites a legacy v1 run that binarized `score`.
     if auto_score_cols:
         fp_extra["score_semantics"] = "continuous_v2"
+        if score_better != "higher":
+            fp_extra["score_better"] = score_better
 
     sampling_cfg = SamplingConfig(mode="sampled" if max_k > 1 else "greedy", k=max_k)
     fp = compute_run_fingerprint(
@@ -854,17 +857,29 @@ def run_results_diff(
         apply_measures_to_bundle(bundle, resolved_measures)
     # Auto-import numeric score columns (continuous scores, graded `score`, and `scores: {}` dicts)
     existing_names = {m.name.lower() for m in bundle.measures}
+    auto_imported_measures: list[Measure] = []
+    resolved_better: Literal["higher", "lower"] | None = None if score_better == "none" else score_better
     for col_name in auto_score_cols:
         if col_name.lower() in existing_names:
             continue
-        m = Measure(name=col_name, kind="number", better="higher")
+        m = Measure(name=col_name, kind="number", better=resolved_better)
         for pid, (va, vb) in continuous_scores[col_name].items():
             m.values[pid] = MeasureValue(a=va, b=vb, change=compare_measure_values(m, va, vb))
         recompute_measure_summary(m, bundle.prompts)
         bundle.measures.append(m)
+        auto_imported_measures.append(m)
         existing_names.add(col_name.lower())
     if bundle.measures:
         apply_fdr_to_measures(bundle.measures)
+    # Reflect auto-imported continuous score movement in the top-level verdict so 0.9 -> 0.2 never
+    # reads merely as "0 check regressions".
+    moved_score_notes: list[str] = []
+    for m in auto_imported_measures:
+        s = m.summary
+        if s.compared > 0 and s.verdict not in {None, "unchanged"} and s.a is not None and s.b is not None:
+            moved_score_notes.append(f"{m.name} moved {s.a:.4g} -> {s.b:.4g} ({s.verdict})")
+    if moved_score_notes:
+        bundle.verdict = f"{bundle.verdict.rstrip('.')}; {'; '.join(moved_score_notes)}."
     bundle.summary = compute_run_summary(bundle)
     bundle.prompt_index = [build_prompt_index_row(p) for p in bundle.prompts]
     return bundle

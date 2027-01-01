@@ -34,8 +34,71 @@ _WORD_RE = re.compile(r"[\w']+", re.UNICODE)
 _EB_PRIOR_K = 5.0
 _NGRAM_LOOP_CAP = 3
 _FCI_FLOOR = 1e-4
-_TOKEN_EVIDENCE_THRESHOLD = 2.0
-_PHRASE_EVIDENCE_THRESHOLD = 1.96
+_LEDGER_FDR_ALPHA = 0.05
+
+
+def _norm_two_sided_pvalue(z: float) -> float:
+    """Exact two-sided standard normal p-value."""
+    if not math.isfinite(z):
+        return 0.0
+    return float(max(0.0, min(1.0, math.erfc(abs(z) / math.sqrt(2.0)))))
+
+
+def _student_t_two_sided_pvalue(t_val: float, df: int) -> float:
+    """Exact closed-form two-sided Student-t p-value for integer degrees of freedom `df >= 1`."""
+    if df < 1:
+        return 1.0
+    if not math.isfinite(t_val):
+        return 0.0
+    at = abs(float(t_val))
+    if at == 0.0:
+        return 1.0
+    if df > 400:
+        return _norm_two_sided_pvalue(at)
+    theta = math.atan(at / math.sqrt(float(df)))
+    c = math.cos(theta)
+    s = math.sin(theta)
+    c2 = c * c
+    if df % 2 == 1:
+        # Odd df = 2k + 1: p = 1 - (2/pi) * (theta + s*c * sum_{j=0}^{k-1} ((2j)!!/(2j+1)!!) c^{2j})
+        k = (df - 1) // 2
+        if k == 0:
+            cdf_central = (2.0 / math.pi) * theta
+        else:
+            term = 1.0
+            acc = 1.0
+            for j in range(1, k):
+                term *= (2.0 * j) / (2.0 * j + 1.0) * c2
+                acc += term
+            cdf_central = (2.0 / math.pi) * (theta + s * c * acc)
+    else:
+        # Even df = 2k: p = 1 - s * sum_{j=0}^{k-1} ((2j-1)!!/(2j)!!) c^{2j}
+        k = df // 2
+        term = 1.0
+        acc = 1.0
+        for j in range(1, k):
+            term *= (2.0 * j - 1.0) / (2.0 * j) * c2
+            acc += term
+        cdf_central = s * acc
+    return float(max(0.0, min(1.0, 1.0 - cdf_central)))
+
+
+def _bh_fdr_adjust(p_values: Sequence[float]) -> list[float]:
+    """Benjamini-Hochberg FDR q-values preserving input order."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    indexed = sorted(enumerate(p_values), key=lambda pair: pair[1])
+    q_sorted = [1.0] * m
+    running_min = 1.0
+    for rank in range(m, 0, -1):
+        p = float(indexed[rank - 1][1])
+        running_min = min(running_min, p * m / rank)
+        q_sorted[rank - 1] = min(1.0, max(0.0, running_min))
+    out = [1.0] * m
+    for pos, (orig_idx, _) in enumerate(indexed):
+        out[orig_idx] = q_sorted[pos]
+    return out
 
 
 def _percentile(values: list[float], q: float) -> float:
@@ -140,18 +203,19 @@ def compute_shift_ledger(
                     # Add tiny variance floor so identical values don't blow up to infinity on small n
                     se_p = math.sqrt((var_p + 1e-4) / len(prompt_means))
                     prompt_t = raw_mean / se_p
+                    p_val = _student_t_two_sided_pvalue(prompt_t, df=len(prompt_means) - 1)
                 else:
                     prompt_t = 0.0
+                    p_val = 1.0
             else:
                 eb_dl = 0.0
                 prompt_t = 0.0
+                p_val = 1.0
 
             alpha_w = max(0.01, alpha_0 * (ma + mb) / pooled_total)
             z = _monroe_z(mb, ma, total_mass_b, total_mass_a, alpha_w, alpha_0)
             dm_per_1k = (mb - ma) * 1000.0 / max(1, total_tokens_scored)
             clamped_t = round(max(-99.0, min(99.0, prompt_t)), 3)
-            # One unified signed evidence score: paired prompt-level t-stat when >= 3 prompts observe this token
-            # (with sign consistency against eb_delta_logp & delta_mass_per_1k), else 0.0 if < 3 prompts.
             evidence_score = clamped_t
             # Order prompt_ids by strongest shift in the token's overall direction
             sign = 1.0 if eb_dl >= 0 else -1.0
@@ -166,28 +230,44 @@ def compute_shift_ledger(
                     delta_mass_per_1k=round(dm_per_1k, 4),
                     monroe_z=round(z, 3),
                     prompt_t=clamped_t,
+                    p_value=p_val,
+                    q_value=1.0,
                     evidence_score=evidence_score,
                     n_prompts=breadth,
                     prompt_ids=ranked_pids,
                 )
             )
 
-    # Strict sign agreement (eb_delta_logp, delta_mass_per_1k, and evidence_score must agree) AND clear threshold.
+    # Apply BH-FDR across all candidate tokens tested in this run
+    if token_entries:
+        q_vals = _bh_fdr_adjust([e.p_value if e.p_value is not None else 1.0 for e in token_entries])
+        for entry, qv in zip(token_entries, q_vals):
+            entry.q_value = qv
+
+    # Strict sign agreement (eb_delta_logp, delta_mass_per_1k, and prompt_t must agree) AND clear BH-FDR q < 0.05.
     promoted_tokens = sorted(
         [
             e
             for e in token_entries
-            if e.eb_delta_logp > 0.0 and e.delta_mass_per_1k > 0.0 and e.evidence_score >= _TOKEN_EVIDENCE_THRESHOLD
+            if e.eb_delta_logp > 0.0
+            and e.delta_mass_per_1k > 0.0
+            and e.evidence_score > 0.0
+            and e.q_value is not None
+            and e.q_value < _LEDGER_FDR_ALPHA
         ],
-        key=lambda e: (-e.evidence_score, -e.eb_delta_logp),
+        key=lambda e: (e.q_value if e.q_value is not None else 1.0, -e.evidence_score, -e.eb_delta_logp),
     )[:top_n]
     suppressed_tokens = sorted(
         [
             e
             for e in token_entries
-            if e.eb_delta_logp < 0.0 and e.delta_mass_per_1k < 0.0 and e.evidence_score <= -_TOKEN_EVIDENCE_THRESHOLD
+            if e.eb_delta_logp < 0.0
+            and e.delta_mass_per_1k < 0.0
+            and e.evidence_score < 0.0
+            and e.q_value is not None
+            and e.q_value < _LEDGER_FDR_ALPHA
         ],
-        key=lambda e: (e.evidence_score, e.eb_delta_logp),
+        key=lambda e: (e.q_value if e.q_value is not None else 1.0, e.evidence_score, e.eb_delta_logp),
     )[:top_n]
 
     # 2. Loop-capped N-gram Phrase Ledger (Monroe "Fightin' Words" on 1-4 grams)
@@ -239,12 +319,9 @@ def compute_shift_ledger(
         alpha_0_ng = max(20.0, 0.05 * pooled_n)
         alpha_w = max(0.05, alpha_0_ng * (ca_v + cb_v) / pooled_n)
         z = _monroe_z(float(cb_v), float(ca_v), float(tot_b), float(tot_a), alpha_w, alpha_0_ng)
-        if abs(z) < _PHRASE_EVIDENCE_THRESHOLD:
-            continue
         rate_a = ca_v * 1000.0 / max(1, tot_a)
         rate_b = cb_v * 1000.0 / max(1, tot_b)
-        if (z > 0 and rate_b <= rate_a) or (z < 0 and rate_b >= rate_a):
-            continue
+        p_ng = _norm_two_sided_pvalue(z)
         target_pids = sorted(pids_b - pids_a if z > 0 else pids_a - pids_b) or sorted(all_pids)
         z_r = round(z, 3)
         phrase_entries.append(
@@ -252,6 +329,8 @@ def compute_shift_ledger(
                 ngram=ng_str,
                 n=n_len,
                 monroe_z=z_r,
+                p_value=p_ng,
+                q_value=1.0,
                 evidence_score=z_r,
                 count_a=int(ca_v),
                 count_b=int(cb_v),
@@ -262,11 +341,32 @@ def compute_shift_ledger(
             )
         )
 
+    if phrase_entries:
+        ng_qvals = _bh_fdr_adjust([e.p_value if e.p_value is not None else 1.0 for e in phrase_entries])
+        for entry, qv in zip(phrase_entries, ng_qvals):
+            entry.q_value = qv
+
     promoted_ngrams = sorted(
-        [e for e in phrase_entries if e.evidence_score >= _PHRASE_EVIDENCE_THRESHOLD], key=lambda e: -e.evidence_score
+        [
+            e
+            for e in phrase_entries
+            if e.evidence_score > 0.0
+            and e.rate_per_1k_b > e.rate_per_1k_a
+            and e.q_value is not None
+            and e.q_value < _LEDGER_FDR_ALPHA
+        ],
+        key=lambda e: (e.q_value if e.q_value is not None else 1.0, -e.evidence_score),
     )[:top_n]
     suppressed_ngrams = sorted(
-        [e for e in phrase_entries if e.evidence_score <= -_PHRASE_EVIDENCE_THRESHOLD], key=lambda e: e.evidence_score
+        [
+            e
+            for e in phrase_entries
+            if e.evidence_score < 0.0
+            and e.rate_per_1k_b < e.rate_per_1k_a
+            and e.q_value is not None
+            and e.q_value < _LEDGER_FDR_ALPHA
+        ],
+        key=lambda e: (e.q_value if e.q_value is not None else 1.0, e.evidence_score),
     )[:top_n]
 
     return ShiftLedgerSummary(
@@ -274,9 +374,9 @@ def compute_shift_ledger(
         suppressed_tokens=suppressed_tokens,
         promoted_ngrams=promoted_ngrams,
         suppressed_ngrams=suppressed_ngrams,
-        evidence_metric="prompt_t",
-        evidence_threshold=_TOKEN_EVIDENCE_THRESHOLD,
-        phrase_evidence_threshold=_PHRASE_EVIDENCE_THRESHOLD,
+        evidence_metric="prompt_t_fdr",
+        evidence_threshold=_LEDGER_FDR_ALPHA,
+        phrase_evidence_threshold=_LEDGER_FDR_ALPHA,
         total_prompts=n_prompts,
         total_tokens_scored=total_tokens_scored,
     )

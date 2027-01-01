@@ -353,15 +353,21 @@ def cmd_show(
                         console.print("No shift ledger computed for this run.")
                     else:
                         console.print("[bold]Promoted Tokens:[/bold]")
+                        if not sl.promoted_tokens:
+                            console.print(f"  (none cleared FDR q < {sl.evidence_threshold:g})", markup=False)
                         for e in sl.promoted_tokens[:10]:
+                            q_str = f"  q={e.q_value:.4g}" if e.q_value is not None else ""
                             console.print(
-                                f"  +{e.token_text!r}  EB_dlogp={e.eb_delta_logp:+.3f}  Z={e.monroe_z:+.2f}  prompts={e.n_prompts}",
+                                f"  +{e.token_text!r}  EB_dlogp={e.eb_delta_logp:+.3f}  t={e.evidence_score:+.2f}{q_str}  prompts={e.n_prompts}",
                                 markup=False,
                             )
                         console.print("[bold]Suppressed Tokens:[/bold]")
+                        if not sl.suppressed_tokens:
+                            console.print(f"  (none cleared FDR q < {sl.evidence_threshold:g})", markup=False)
                         for e in sl.suppressed_tokens[:10]:
+                            q_str = f"  q={e.q_value:.4g}" if e.q_value is not None else ""
                             console.print(
-                                f"  -{e.token_text!r}  EB_dlogp={e.eb_delta_logp:+.3f}  Z={e.monroe_z:+.2f}  prompts={e.n_prompts}",
+                                f"  -{e.token_text!r}  EB_dlogp={e.eb_delta_logp:+.3f}  t={e.evidence_score:+.2f}{q_str}  prompts={e.n_prompts}",
                                 markup=False,
                             )
                         if nmf:

@@ -1255,13 +1255,20 @@ def test_shift_ledger_sign_consistency_and_evidence_threshold() -> None:
         prompts.append(PromptDiffResult(prompt_id=f"p{i}", prompt_text="q", lockstep_tokens=toks))
 
     ledger = compute_shift_ledger(prompts)
-    assert ledger.evidence_threshold == 2.0
+    assert ledger.evidence_metric == "prompt_t_fdr"
+    assert ledger.evidence_threshold == 0.05
     promo_ids = [e.token_id for e in ledger.promoted_tokens]
     supp_ids = [e.token_id for e in ledger.suppressed_tokens]
     assert promo_ids == [1]
     assert supp_ids == [2]
-    assert all(e.eb_delta_logp > 0 and e.delta_mass_per_1k > 0 and e.evidence_score >= 2.0 for e in ledger.promoted_tokens)
-    assert all(e.eb_delta_logp < 0 and e.delta_mass_per_1k < 0 and e.evidence_score <= -2.0 for e in ledger.suppressed_tokens)
+    assert all(
+        e.eb_delta_logp > 0 and e.delta_mass_per_1k > 0 and e.evidence_score > 0 and (e.q_value or 1.0) < 0.05
+        for e in ledger.promoted_tokens
+    )
+    assert all(
+        e.eb_delta_logp < 0 and e.delta_mass_per_1k < 0 and e.evidence_score < 0 and (e.q_value or 1.0) < 0.05
+        for e in ledger.suppressed_tokens
+    )
 
 
 def test_probe_trust_remote_code_zip_stream_limit_verdict_note_and_manifest_fields(
@@ -1392,3 +1399,117 @@ def test_probe_trust_remote_code_zip_stream_limit_verdict_note_and_manifest_fiel
     row_unrendered = build_prompt_index_row(pr_unrendered)
     assert row_unrendered.scored_tokens == 0
     assert row_unrendered.rendered_prompt_match is None
+
+
+def test_polish_followups_probe_token_ref_weights_hub_fdr_ledger_and_score_verdict(
+    tmp_path: Path,
+    tiny_checkpoints: dict[str, Path | int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Follow-ups 1-5: probe auto-token reporting, weights Hub cache lookup, df+FDR shift ledger, show --ledger, and score verdict."""
+    from difflens.forensics import _student_t_two_sided_pvalue, compute_shift_ledger
+    from difflens.schemas import TokenDiff, TopKUnionItem
+
+    # Follow-up 3: exact Student-t p-value at df=2 (critical value 4.30265 -> p = 0.05; t=2.0 -> p = 0.1835!)
+    assert abs(_student_t_two_sided_pvalue(4.3026527299, df=2) - 0.05) < 1e-6
+    assert abs(_student_t_two_sided_pvalue(2.0, df=2) - 0.183503419) < 1e-5
+    # With only 3 prompts and t ~ 2.5, FDR rejects it cleanly (empty ledger, no false positive!)
+    three_prompts = [
+        PromptDiffResult(
+            prompt_id=f"p{i}",
+            prompt_text="q",
+            lockstep_tokens=[
+                TokenDiff(
+                    pos=0,
+                    token_id=1,
+                    token_text="weak",
+                    kl=0.2,
+                    prob_a=0.2,
+                    prob_b=0.4,
+                    top1_id_a=1,
+                    top1_text_a="weak",
+                    top1_prob_a=0.2,
+                    top1_id_b=1,
+                    top1_text_b="weak",
+                    top1_prob_b=0.4,
+                    top_k_union=[
+                        TopKUnionItem(token_id=1, token_text="weak", prob_a=0.2, prob_b=0.4, delta_logp=[0.1, 0.5, 0.9][i])
+                    ],
+                )
+            ],
+        )
+        for i in range(3)
+    ]
+    sl_3 = compute_shift_ledger(three_prompts)
+    assert sl_3.promoted_tokens == []
+
+    # Follow-up 1: `difflens probe RUN p1 --op causal-patch --json` reports auto-selected token_ref & token_text
+    monkeypatch.setenv("DIFFLENS_HOME", str(tmp_path / "home"))
+    store = RunStore(home=tmp_path / "home")
+    eng = DiffEngine(
+        parse_model_ref(str(tiny_checkpoints["model_a"])),
+        parse_model_ref(str(tiny_checkpoints["model_b"])),
+        dtype="fp32",
+        device="cpu",
+    )
+    try:
+        b = eng.run_diff(
+            [PromptItem(id="g1", prompt="hello world", tag="guard")],
+            sampling=SamplingConfig(max_new_tokens=4),
+            top_n_internals=0,
+            run_id="run_probe_tok",
+        )
+    finally:
+        eng.unload()
+    store.save_run(b)
+    runner = CliRunner()
+    res_p = runner.invoke(cli_mod.app, ["probe", "run_probe_tok", "g1", "--op", "causal-patch", "--dtype", "fp32", "--json"])
+    assert res_p.exit_code == 0, res_p.output
+    data_p = json.loads(res_p.stdout[res_p.stdout.find("{") :])
+    assert data_p["auto_selected_token"] is True
+    assert data_p["token_ref"].startswith("g1.b.t")
+    assert "untrusted_model_output" in data_p["token_text"]
+
+    # Follow-up 2: `difflens weights` resolves a cached HuggingFace Hub repo ID via snapshot_download(local_files_only=True)
+    import huggingface_hub
+
+    def _fake_snapshot(
+        repo_id: str,
+        revision: str | None = None,
+        local_files_only: bool = False,
+        allow_patterns: Any = None,
+    ) -> str:
+        assert local_files_only is True
+        if repo_id == "org/tiny-a":
+            return str(tiny_checkpoints["model_a"])
+        if repo_id == "org/tiny-b":
+            return str(tiny_checkpoints["model_b"])
+        raise FileNotFoundError(repo_id)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _fake_snapshot)
+    res_w = runner.invoke(cli_mod.app, ["weights", "org/tiny-a", "org/tiny-b", "--json"])
+    assert res_w.exit_code == 0, res_w.output
+    assert json.loads(res_w.output)["tensors_compared"] > 0
+
+    # Follow-up 4: `show --ledger` prints deciding `t=` and `q=` (not `Z=`)
+    res_led = runner.invoke(cli_mod.app, ["show", "run_probe_tok", "--ledger"])
+    assert res_led.exit_code == 0, res_led.output
+    assert "FDR q <" in res_led.output or "t=" in res_led.output
+
+    # Follow-up 5: continuous `score` 0.9 -> 0.2 reflects movement in verdict & honors --score-better
+    fa = tmp_path / "sa.jsonl"
+    fb = tmp_path / "sb.jsonl"
+    fa.write_text(
+        "\n".join(json.dumps({"id": f"p{i}", "prompt": f"q{i}", "output": f"a{i}", "score": 0.9}) for i in range(6)) + "\n",
+        encoding="utf-8",
+    )
+    fb.write_text(
+        "\n".join(json.dumps({"id": f"p{i}", "prompt": f"q{i}", "output": f"b{i}", "score": 0.2}) for i in range(6)) + "\n",
+        encoding="utf-8",
+    )
+    b_hi = run_results_diff(fa, fb, score_better="higher")
+    assert "score moved 0.9 -> 0.2 (worse)" in b_hi.verdict
+    b_lo = run_results_diff(fa, fb, score_better="lower")
+    assert "score moved 0.9 -> 0.2 (better)" in b_lo.verdict
+    b_none = run_results_diff(fa, fb, score_better="none")
+    assert "score moved 0.9 -> 0.2 (changed)" in b_none.verdict

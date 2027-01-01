@@ -653,6 +653,8 @@ class TokenShiftEntry(BaseModel):
     delta_mass_per_1k: float
     monroe_z: float
     prompt_t: float
+    p_value: float | None = None
+    q_value: float | None = None
     evidence_score: float = 0.0
     n_prompts: int
     prompt_ids: list[str] = Field(default_factory=list)
@@ -662,6 +664,8 @@ class PhraseShiftEntry(BaseModel):
     ngram: str
     n: int
     monroe_z: float
+    p_value: float | None = None
+    q_value: float | None = None
     evidence_score: float = 0.0
     count_a: int
     count_b: int
@@ -676,9 +680,9 @@ class ShiftLedgerSummary(BaseModel):
     suppressed_tokens: list[TokenShiftEntry] = Field(default_factory=list)
     promoted_ngrams: list[PhraseShiftEntry] = Field(default_factory=list)
     suppressed_ngrams: list[PhraseShiftEntry] = Field(default_factory=list)
-    evidence_metric: str = "prompt_t"
-    evidence_threshold: float = 2.0
-    phrase_evidence_threshold: float = 1.96
+    evidence_metric: str = "prompt_t_fdr"
+    evidence_threshold: float = 0.05
+    phrase_evidence_threshold: float = 0.05
     total_prompts: int = 0
     total_tokens_scored: int = 0
 
