@@ -189,11 +189,11 @@ test("the run cache keeps the last large run beside the small ones, and never tw
 test("a measure says how A and B compare, with a tone only when one side is better", () => {
   const run = facts.measured_run;
   const [words, polite] = run.measures;
-  assert.deepEqual(plain(FL.measures.line(words)), {
-    values: "3.25 → 2.25", move: "worse on 2, better on 1 of 4", tone: "", toScore: 0,
-    title: "words: Words in the answer. Higher is better.\nMean over 4 prompts where both answers have a value: worse on 2, better on 1, same on 1.\nToo few prompts moved one way to call it worse or better (sign test, p ≥ 0.05).",
-  });
-  const many = { ...words, summary: { ...words.summary, compared: 15, worse: 9, improved: 1, same: 5 } };
+  const { title, ...rest } = plain(FL.measures.line(words));
+  assert.deepEqual(rest, { values: "3.25 → 2.25", move: "worse on 2, better on 1 of 4", tone: "", toScore: 0 });
+  assert.match(title, /^words: Words in the answer\. Higher is better\.\nMean over 4 prompts where both answers have a value: worse on 2, better on 1, same on 1\.\n/);
+  assert.match(title, /p = [\d.]+, FDR-adjusted [\d.]+ \(Wilcoxon signed-rank\)\./, "the numbers of the test are in the tooltip");
+  const many = { ...words, summary: { ...words.summary, compared: 15, worse: 9, improved: 1, same: 5, verdict: "worse" } };
   assert.deepEqual([FL.measures.line(many).move, FL.measures.line(many).tone], ["worse on 9, better on 1 of 15", "bad"]);
   const judged = FL.measures.line(polite);
   assert.deepEqual([judged.values, judged.move, judged.tone, judged.toScore], ["3 → 3.33", "worse on 1, better on 1 of 3", "", 2], "a tie has no tone");
@@ -211,7 +211,7 @@ test("a worse measure is never hidden behind a headline about checks, and it lea
   const run = structuredClone(facts.measured_run);
   const say = (r) => FL.explain.summarizeRun(r);
   assert.equal(say(run).headline, "3 of 4 answers differ", "two against one of four prompts is not worse");
-  Object.assign(run.measures[0].summary, { compared: 15, worse: 9, improved: 1 });
+  Object.assign(run.measures[0].summary, { compared: 15, worse: 9, improved: 1, verdict: "worse" });
   const lead = say(run);
   assert.equal(lead.headline, "b is worse on words in 9 of 15 prompts");
   assert.equal(lead.tone, "warn");
@@ -225,7 +225,7 @@ test("a worse measure is never hidden behind a headline about checks, and it lea
   assert.doesNotMatch(checked.headline, /regressed|failed/, "only checks regress or fail");
 
   run.measures[0].better = "lower";
-  run.measures[0].summary = { ...run.measures[0].summary, worse: 1, improved: 9 };
+  run.measures[0].summary = { ...run.measures[0].summary, worse: 1, improved: 9, verdict: "better" };
   const better = structuredClone(facts.measured_run);
   better.measures = run.measures;
   assert.equal(say(better).headline, "b is better on words in 9 of 15 prompts");
@@ -255,8 +255,8 @@ test("the add form escapes typed text, keeps the defaults short, and says what i
 
 test("the instructions for an agent name the run and the two commands, and loop until nothing remains", () => {
   const text = FL.measures.agentText({ run_id: "run_x1", measures: [] });
-  assert.match(text, /difflens measure next run_x1 --json/);
-  assert.match(text, /difflens measure score run_x1 scores\.jsonl/);
+  assert.match(text, /difflens metric next run_x1 --json/);
+  assert.match(text, /difflens metric score run_x1 scores\.jsonl/);
   assert.match(text, /\{"key": "\.\.\.", "measure": "\.\.\.", "value": \.\.\., "why": "a short reason"\}/);
   assert.match(text, /"remaining" is 0/);
 });
@@ -280,7 +280,7 @@ test("the list groups the prompts by outcome with the worst first, or by one mea
   const prompt = (id, check_delta, triage_score, text_b = "b") => ({ prompt_id: id, prompt_text: id, text_a: "a", text_b, check_delta, triage_score });
   const prompts = [prompt("p1", "fail->fail", 9), prompt("p2", "pass->pass", 1, "a"), prompt("p10", "pass->fail", 2), prompt("p3", "pass->fail", 2), prompt("p4", "pass->fail", 5), prompt("p5", "fail->pass", 7)];
   const words = { name: "words", kind: "number", values: { p1: { a: 3, b: 1, change: "worse" }, p2: { a: 1, b: 1, change: "same" }, p5: { a: 1, b: 9, change: "better" }, p4: { a: 9, b: 1, change: "worse" } } };
-  const view = Object.assign(Object.create(FL.RunView.prototype), { run: { prompts, measures: [words] }, state: { measure: null } });
+  const view = Object.assign(Object.create(FL.RunView.prototype), { run: { prompts, measures: [words] }, state: { measure: null, subset: null, search: "", sort: "impact" } });
   const ids = () => plain(view.promptGroups().map(([title, list]) => [title, list.map((p) => p.prompt_id)]));
   assert.deepEqual(ids(), [["Regressed", ["p4", "p3", "p10"]], ["Fixed", ["p5"]], ["Both failed", ["p1"]], ["Same", ["p2"]]]);
   view.state.measure = "words";
@@ -313,18 +313,37 @@ test("a long text shows the words that changed, and not one block", () => {
   assert.deepEqual([join(parts, "-"), join(parts, "+")], [a, b], "two texts with nothing in common");
 });
 
-test("worse and better need more than a split by chance", () => {
-  const near = (value, expected) => assert.ok(Math.abs(value - expected) < 1e-9, `${value}, not ${expected}`);
-  near(FL.measures.signTest(5, 9), 1);
-  near(FL.measures.signTest(0, 5), 0.0625);
-  near(FL.measures.signTest(0, 6), 0.03125);
-  near(FL.measures.signTest(1, 10), 0.021484375);
-  assert.ok(FL.measures.signTest(900, 2000) < 0.001, "a large run does not overflow");
-  const direction = (worse, improved, better = "higher") => FL.measures.direction({ better, summary: { compared: 50, worse, improved } });
-  assert.deepEqual([direction(5, 4), direction(4, 0), direction(9, 1), direction(1, 9), direction(9, 1, null), direction(0, 0)], [null, null, "worse", "better", null, null]);
-  const { spec, error, field } = FL.measures.buildSpec({ way: "words", margin: "5" });
+test("worse and better come from the test of the engine, and the form has the margin", () => {
+  const direction = (verdict) => FL.measures.direction({ better: "higher", summary: { compared: 50, worse: 20, improved: 1, verdict } });
+  assert.deepEqual(["worse", "better", "leaning_worse", "leaning_better", "changed", "unchanged", undefined].map(direction), ["worse", "better", null, null, null, null, null]);
+  const { spec, error } = FL.measures.buildSpec({ way: "words", margin: "5" });
   assert.deepEqual([spec.margin, error], [5, undefined]);
   assert.equal(FL.measures.buildSpec({ way: "words", margin: "-1" }).field, "margin");
+});
+
+test("a row of a manifest stands in for its prompt until the rest is there", () => {
+  const spec = { type: "max_length", value: 16, name: "short" };
+  const row = { prompt_id: "p1", prompt_text: "Yes or no?", text_equal: false, text_identical: false, word_overlap: 0.25, check_delta: "pass->fail", lockstep_source: "b", mean_kl: 2.5, top1_flips: 3,
+    checks_a: [{ name: "short", passed: true, detail: "len=3 <= 16" }], checks_b: [{ name: "short", passed: false, detail: "len=99 <= 16" }], check_specs: [spec] };
+  const run = FL.runOf({ run_id: "r", status: "completed", model_a: { raw: "o/a" }, model_b: { raw: "o/b" }, prompts: [], prompt_index: [row], metrics: [{ name: "words" }], measures: [] });
+  const [p] = run.prompts;
+  assert.deepEqual([p.isRow, FL.explain.promptStatus(p).label, FL.explain.overlap(p), FL.explain.promptKl(p), run.measures.length], [true, "Regressed", 0.25, 2.5, 1]);
+  assert.equal(FL.explain.summarizePrompt(p, run).text, "b wrote 99 characters, over the limit of 16. a passed.");
+  assert.equal(FL.explain.summarizeRun(run).headline, "b failed the only prompt that a passed");
+  const filled = FL.fillPrompt(p, { prompt_id: "p1", text_a: "no", text_b: "x".repeat(99), lockstep_tokens: [{ pos: 0 }], lockstep_a: [{ pos: 0 }, { pos: 1 }], lockstep_b: [] });
+  assert.equal(filled, p, "views and caches hold the same object");
+  assert.deepEqual([p.isRow, FL.explain.tokensOf(p, "b").length, FL.explain.tokensOf(p, "a").length], [false, 1, 2]);
+  const whole = { run_id: "r", prompts: [p], prompt_index: [row] };
+  assert.equal(FL.runOf(whole).prompts[0], p, "a report has the whole prompts");
+});
+
+test("the list can be cut by text, and sorted by what changed", () => {
+  const prompts = [["p1", "Write a poem", 10, 90], ["p2", "Write code", 50, 40], ["p3", "Add two numbers", 5, 5]].map(([prompt_id, prompt_text, a, b], i) => ({ prompt_id, prompt_text, category: i ? "code" : "text", text_equal: false, token_count_a: a, token_count_b: b, triage_score: i, mean_delta_h: -i }));
+  const view = Object.assign(Object.create(FL.RunView.prototype), { run: { prompts, measures: [] }, state: { measure: null, subset: null, search: "", sort: "impact" } });
+  const ids = (state) => { Object.assign(view.state, state); return plain(view.visiblePrompts().map((p) => p.prompt_id)); };
+  assert.deepEqual([ids({}), ids({ sort: "length" }), ids({ sort: "entropy" }), ids({ sort: "id" })], [["p3", "p2", "p1"], ["p1", "p2", "p3"], ["p3", "p2", "p1"], ["p1", "p2", "p3"]]);
+  assert.deepEqual([ids({ search: "write" }), ids({ search: "CODE write" }), ids({ search: "p3" }), ids({ search: "zebra" })], [["p1", "p2"], ["p2"], ["p3"], []]);
+  assert.deepEqual(ids({ search: "", subset: { title: "x", ids: ["p2"] } }), ["p2"]);
 });
 
 test("a probability is exact, and never 0% or 100%", () => {

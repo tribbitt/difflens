@@ -546,7 +546,10 @@
   /** Get a run. A file that cannot be read gives an error of the parser, which says nothing to a person, so it is the `detail`. */
   async function fetchRun(runId) {
     try {
-      return await api(`/api/runs/${encodeURIComponent(runId)}`);
+      const manifest = await api(`/api/runs/${encodeURIComponent(runId)}/manifest`);
+      const run = FL.runOf(manifest);
+      sizes.set(run, sizes.get(manifest));
+      return run;
     } catch (err) {
       if (err.status !== 400 && !(err.status >= 500)) throw err;
       throw Object.assign(new Error(`This run cannot be read: ${runId}`), { status: err.status, detail: err.message });
@@ -605,12 +608,11 @@
     if (LIVE.has(run.status)) subscribe(run.run_id);
   }
 
-  /** Show the prompt and token of the address. A token without saved layers only selects its prompt, because its X-ray loads both models. */
+  /** Show the prompt and token of the address. */
   function showSelection(promptId, ref) {
     if (!promptId) { view.showOverview(); return; }
-    const prompt = (current.prompts || []).find((p) => p.prompt_id === promptId);
-    if (ref && prompt?.internals?.[ref]) view.openToken(ref);
-    else view.selectPrompt(promptId);
+    view.selectPrompt(promptId);
+    if (ref) view.openToken(ref);
   }
 
   function setRun(run) {
@@ -641,18 +643,6 @@
     refreshTimer ??= setTimeout(() => { refreshTimer = null; refreshRun(); }, delay);
   }
 
-  /** Add a prompt that is done to the live run. The whole run can be large, so it loads again only at the end. */
-  async function addPrompt(source, promptId) {
-    const isKnown = () => (current.prompts || []).some((p) => p.prompt_id === promptId);
-    if (isKnown()) return;
-    try {
-      const prompt = await api(`/api/runs/${encodeURIComponent(current.run_id)}/prompts/${encodeURIComponent(promptId)}`);
-      if (stream === source && !isKnown()) setRun({ ...current, prompts: [...(current.prompts || []), prompt] });
-    } catch {
-      if (stream === source) refreshSoon(); // it is not saved yet
-    }
-  }
-
   function subscribe(runId) {
     const source = stream = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events${token ? `?token=${encodeURIComponent(token)}` : ""}`);
     source.addEventListener("progress", (ev) => {
@@ -663,9 +653,9 @@
       else setRun({ ...current, progress: data.progress });
     });
     source.addEventListener("prompt", (ev) => {
-      const { prompt_id: id } = JSON.parse(ev.data);
+      const row = JSON.parse(ev.data);
       if (document.hidden) isBehind = true;
-      else if (stream === source) addPrompt(source, id);
+      else if (stream === source && !current.prompts.some((p) => p.prompt_id === row.prompt_id)) setRun({ ...current, prompts: [...current.prompts, FL.promptOfRow(row)] });
     });
     source.addEventListener("done", () => { if (stream === source) { stopStream(); refreshRun(); } });
     source.addEventListener("error", () => {

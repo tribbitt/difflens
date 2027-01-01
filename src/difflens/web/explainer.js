@@ -145,10 +145,12 @@ FL.explain = (() => {
     return skip(x, i) === x.length && skip(y, j) === y.length;
   }
 
-  const sameText = (p) => memo(p, "same", [p.text_a, p.text_b], () => p.text_a === p.text_b || sameWords(p.text_a, p.text_b));
+  // A prompt that is only a row of the manifest has no texts. The engine counted for it.
+  const sameText = (p) => p.text_equal ?? memo(p, "same", [p.text_a, p.text_b], () => p.text_a === p.text_b || sameWords(p.text_a, p.text_b));
 
   /** Share of words that both answers have in the same order, from 0 to 1. */
   function overlap(p) {
+    if (isNum(p.word_overlap)) return p.word_overlap;
     const [a, b] = [p.text_a ?? "", p.text_b ?? ""];
     return memo(p, "overlap", [a, b], () => {
       const words = (text) => (text.match(/[\p{L}\p{N}_]+/gu) || []).length;
@@ -242,7 +244,7 @@ FL.explain = (() => {
 
   /** Mean KL of a prompt, or null if it was not measured or is not reliable. */
   function promptKl(p, { skipThink = false } = {}) {
-    if (p.lockstep_source === "none" || !p.lockstep_tokens?.length || p.has_non_finite_logits) return null;
+    if (p.lockstep_source === "none" || !(p.isRow || p.lockstep_tokens?.length) || p.has_non_finite_logits) return null;
     const mean = skipThink && isNum(p.think_mean_kl) ? p.answer_mean_kl : p.mean_kl;
     return isNum(mean) ? mean : null;
   }
@@ -328,6 +330,12 @@ FL.explain = (() => {
         const ref = `${p.prompt_id}.${side}.t${token.pos}`;
         return { token, ref, side, isFlip: Boolean(token.is_rank1_flip), isReady: Boolean(p.internals?.[ref]), level: explainDivergenceLevel(token.kl, { token, noiseFloor: run?.noise_floor_kl }) };
       });
+  }
+
+  /** The scored tokens of the text that `side` wrote. Both models score each text, and the one of `lockstep_source` comes first. */
+  function tokensOf(p, side) {
+    const main = p.lockstep_source === "a" ? "a" : "b";
+    return (side === main ? p.lockstep_tokens : p[`lockstep_${side}`]) || [];
   }
 
   /** How often both models put the same token first. Easier to read than a flip count. Null without scores. */
@@ -437,7 +445,7 @@ FL.explain = (() => {
       const lost = lostCheck(p, rows);
       text = lost ? `Both failed. Only ${n.b} ${lost.failed}.` : `${upper(shared ? shared.bothFailed : "both models failed")}.`;
     } else if (status.key === "same") {
-      text = p.text_a === p.text_b ? "Both wrote the same answer." : "Both wrote the same answer, apart from spaces and line breaks.";
+      text = p.text_identical ?? p.text_a === p.text_b ? "Both wrote the same answer." : "Both wrote the same answer, apart from spaces and line breaks.";
     } else {
       text = overlap(p) >= SMALL_EDIT ? "Most of the words are the same."
         : p.check_delta === "pass->pass" ? "Both passed, with different answers." : "Different answers. No check says which is better.";
@@ -801,7 +809,7 @@ FL.explain = (() => {
       const setup = setupDifferences(run);
       if (setup.length) list.push(takeaway("setup", `The models also differ in ${joined(setup)}. That alone can change answers.`));
       if (level === "identical" && run.model_b?.is_lora && run.preflight?.model_b?.lora_b_max_abs > 0) {
-        const flips = prompts.some((p) => (p.lockstep_tokens || []).some((t) => t.is_rank1_flip));
+        const flips = prompts.some((p) => p.top1_flips > 0);
         list.push(takeaway("adapter", flips ? "The adapter is not empty. On these prompts its effect stays below the noise floor."
           : "The adapter is not empty, but on these prompts it is too small to change any top choice."));
       }
@@ -879,7 +887,7 @@ FL.explain = (() => {
     names, promptTitle, percent, tokenName, plainText, adoptMemos,
     overlap, repeatedPhrase, ending, explainCheck, checkRows,
     tokenKl, promptKl, explainDivergenceLevel, promptLevel,
-    change, summarizeTokenFlip, rankedTokens, agreement, lockstepFormatNote, formatNote, mixerKind, mixerName,
+    change, summarizeTokenFlip, rankedTokens, tokensOf, agreement, lockstepFormatNote, formatNote, mixerKind, mixerName,
     promptStatus, summarizePrompt, failureReason, failureKind, remedyAction, progressLine, progressShare,
     explainFinding, summarizePreflight,
     summarizeRun, summarizeRunRow,

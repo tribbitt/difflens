@@ -314,7 +314,10 @@ FL.XrayPanel = class XrayPanel {
     const pair = (a, b) => `A ${a ?? "unknown"}, B ${b ?? "unknown"}`;
     const rows = [
       ["Token", `${ref}, ID ${t.token_id}`],
-      ["KL(A‖B)", `${kl(insights.tokenKl(t))}. Noise floor ${kl(run.noise_floor_kl)}.`],
+      ["KL(A‖B)", `${kl(insights.tokenKl(t))} nats. Noise floor ${kl(run.noise_floor_kl)}.`],
+      FL.isNum(t.kl_ba) && ["KL(B‖A)", `${kl(t.kl_ba)} nats`],
+      FL.isNum(t.entropy_a) && ["Entropy", `A ${FL.num(t.entropy_a)}, B ${FL.num(t.entropy_b)} nats`],
+      FL.isNum(t.logp_a) && ["log p of this token", `A ${FL.num(t.logp_a)}, B ${FL.num(t.logp_b)}`],
       ["Top-1 margin of A", pct(t.margin_a)],
       t.is_rank1_flip && ["Rank", `A's top-1 is rank ${t.rank_of_a_top1_in_b ?? "–"} in B. B's top-1 is rank ${t.rank_of_b_top1_in_a ?? "–"} in A.`],
       shape && ["Layers", pair(shape.layersA, shape.layersB)],

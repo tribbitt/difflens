@@ -7,6 +7,16 @@
  * of its own, for one: the last large run. So the way back to a large run is fast after any number of small runs or a new
  * comparison, and two large runs are never here together. Opening a second one drops the first.
  */
+
+/**
+ * The run of a manifest, which has a row for each prompt and not its texts and tokens. A row stands in for its prompt, with
+ * `isRow`, until `FL.fillPrompt` adds the rest. An offline report has the whole prompts, and stays as it is.
+ */
+FL.runOf = (manifest) => ({ ...manifest, measures: manifest.metrics || manifest.measures || [], prompts: manifest.prompts?.length ? manifest.prompts : (manifest.prompt_index || []).map(FL.promptOfRow) });
+FL.promptOfRow = (row) => ({ ...row, isRow: true, original_prompt: { checks: row.check_specs || [] } });
+/** Add a whole prompt to its row. The object stays, because views and caches hold it. */
+FL.fillPrompt = (row, prompt) => Object.assign(row, prompt, { isRow: false });
+
 FL.RunCache = class RunCache {
   constructor({ maxRuns = 24, maxBytes = 32 * 2 ** 20 } = {}) {
     this.maxRuns = maxRuns;

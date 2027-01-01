@@ -28,6 +28,8 @@ FL.measures = (() => {
   const list = (run) => run?.measures || [];
 
   /** A number in at most three digits, or the whole number when it is larger. */
+  const signed = (v) => (v > 0 ? "+" : "") + numberText(v);
+  const small = (p) => (p < 1e-4 ? "<0.0001" : String(Number(p.toPrecision(2))));
   const numberText = (v) => (isNum(v) ? String(Math.abs(v) >= 1000 ? Math.round(v) : Number(v.toPrecision(3))).replace("-", "−") : "–");
 
   /** One value of one answer: 4.2, Yes, a label, or "–" for none. */
@@ -108,28 +110,15 @@ FL.measures = (() => {
     const labels = m.kind === "choice" && n ? `\nA: ${(m.choices || []).map((c) => `${c} ${s.a?.[c] || 0}`).join(", ")}\nB: ${(m.choices || []).map((c) => `${c} ${s.b?.[c] || 0}`).join(", ")}` : "";
     const title = [`${m.name}: ${howText(m)}. ${betterText(m)}.`,
       n ? `${what} over ${plural(n, "prompt")} where both answers have a value${counts ? `: ${counts}` : ""}.${labels}` : "",
-      !tone && (s.worse || s.improved) ? "Too few prompts moved one way to call it worse or better (sign test, p ≥ 0.05)." : "",
+      isNum(s.ci_95_low) ? `Mean change ${signed(s.delta_mean)}, 95% CI ${signed(s.ci_95_low)} to ${signed(s.ci_95_high)}.` : "",
+      isNum(s.p_value) ? `p = ${small(s.p_value)}${isNum(s.q_value) ? `, FDR-adjusted ${small(s.q_value)}` : ""} (${s.test_name === "mcnemar_exact" ? "exact McNemar" : "Wilcoxon signed-rank"}).` : "",
+      s.verdict_note || "",
       toScore ? `${plural(toScore, "answer")} without a score.` : ""].filter(Boolean).join("\n");
     return { values, move, tone, toScore, title };
   }
 
-  /** The two-sided p-value of a sign test: how likely a split of `n` moved prompts is at least as uneven as `k` to `n - k` by chance. */
-  function signTest(k, n) {
-    let term = -n * Math.LN2; // log of the chance of 0 of n
-    let tail = 0;
-    for (let i = 0; i <= Math.min(k, n - k); i++) {
-      tail += Math.exp(term);
-      term += Math.log((n - i) / (i + 1));
-    }
-    return Math.min(1, 2 * tail);
-  }
-
-  /** "worse" or "better" over the run, or null when the measure has no better side or the prompts moved both ways about as often. */
-  function direction(m) {
-    const { worse = 0, improved = 0 } = m.summary || {};
-    if (m.better === null || m.better === undefined || worse === improved || signTest(worse, worse + improved) >= 0.05) return null;
-    return worse > improved ? "worse" : "better";
-  }
+  /** "worse" or "better" over the run, or null. The engine tests it over the prompts, and the CLI prints the same. */
+  const direction = (m) => (["worse", "better"].includes(m.summary?.verdict) ? m.summary.verdict : null);
 
   /** "worse on polite in 9 of 15 prompts", "worse on polite and tone", "worse on 3 measures". */
   function phrase(measures, word) {
@@ -253,10 +242,10 @@ FL.measures = (() => {
   function agentText(run) {
     return [
       `Score the answers of DiffLens run ${run.run_id}.`,
-      `1. Run: difflens measure next ${run.run_id} --json`,
+      `1. Run: difflens metric next ${run.run_id} --json`,
       '2. Score each item in "answers" for each measure it lists, by that measure\'s question in "questions". Judge the answer alone; nothing says which model wrote it.',
       '3. Write one line per score to scores.jsonl: {"key": "...", "measure": "...", "value": ..., "why": "a short reason"}',
-      `4. Save them: difflens measure score ${run.run_id} scores.jsonl`,
+      `4. Save them: difflens metric score ${run.run_id} scores.jsonl`,
       '5. Repeat until "remaining" is 0.',
     ].join("\n");
   }
@@ -353,7 +342,7 @@ FL.measures = (() => {
   async function remove(view, m) {
     const { run_id: runId } = view.run;
     try {
-      const saved = await view.call(`/measures/${encodeURIComponent(m.name)}`, { method: "DELETE" });
+      const saved = await view.call(`/metrics/${encodeURIComponent(m.name)}`, { method: "DELETE" });
       if (apply(view, runId, saved.measures)) view.notify(`Removed ${m.name}`);
     } catch (err) {
       view.notify(err.message, "bad");
@@ -531,7 +520,7 @@ FL.measures = (() => {
       button.disabled = true;
       const { run_id: runId } = view.run;
       try {
-        const saved = await view.call("/measures", { method: "POST", body: { ...spec, replace: false } });
+        const saved = await view.call("/metrics", { method: "POST", body: { ...spec, replace: false } });
         if (draft.remember) remember(view.host.api, spec).catch((err) => view.notify(`Not saved for new comparisons: ${err.message}`, "bad"));
         view.measureDraft = null;
         view.isMeasureFormOpen = false;
@@ -563,7 +552,7 @@ FL.measures = (() => {
   }
 
   return {
-    NUMBER, WAYS, escapeText, plainOf, isJudged, list, valueText, howText, betterText, line, signTest, direction, phrase, verdict,
+    NUMBER, WAYS, escapeText, plainOf, isJudged, list, valueText, howText, betterText, line, direction, phrase, verdict,
     cellOf, hasMoved, moveOrder, specOf, sameName, buildSpec, betterOptions, labelsOf, agentText, waitingText,
     loadDefaults, saveDefaults, remember, refresh, editScore, leaveEditor, section, rows, rowMark,
   };
