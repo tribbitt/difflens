@@ -73,9 +73,9 @@ FL.Launcher = class Launcher {
     /** One side of a comparison: its name, its input, and a line under it. */
     const side = (letter, title, role, ...rest) => h("section", { class: "model", "aria-label": title },
       h("h2", null, h("span", { class: `side is-${letter}`, "aria-hidden": "true" }, letter.toUpperCase()), title, h("span", { class: "tag" }, role)), rest);
-    const pair = (first, second, label, onclick) => h("div", { class: "card" }, first,
+    const pair = (first, second, label, onclick) => h("div", { class: "models" }, first,
       h("div", { class: "model-divider" }, h("button", { type: "button", class: "btn swap", title: "Swap A and B", "aria-label": label, onclick }, icon("swap"))), second);
-    /** The title, and one line under it. Both forms have both, so their cards start at the same place. */
+    /** The title, and one line under it. Both forms have both, so their fields start at the same place. */
     const head = (title, line, side) => h("div", { class: "launch-head" },
       h("div", { class: "launch-title-row" }, h("h1", { class: "launch-title" }, title), side), h("div", { class: "launch-line" }, line));
 
@@ -140,19 +140,18 @@ FL.Launcher = class Launcher {
     el.checkBody = h("div", { class: "setup-body", "aria-live": "polite" });
     el.launchNote = h("p", { class: "launch-note", role: "status" });
     el.launch = h("button", { type: "submit", class: "btn btn-primary btn-large" }, "Compare");
-    el.setup = h("aside", { class: "card setup", "aria-label": "Setup" }, el.checkHead, el.checkBody,
-      h("div", { class: "setup-foot" }, el.launchNote, el.launch));
+    el.setup = h("section", { class: "setup", "aria-label": "Setup", hidden: true }, el.checkHead, el.checkBody);
 
     el.checkpoints = h("form", { class: "launch-form", novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.launch(); } },
       head("Compare two models", [el.pairs, el.lead], el.machine),
       h("div", { class: "launch-main" },
         pair(model("modelA", "a", "Baseline"), model("modelB", "b", "Candidate"), "Swap Model A and Model B", () => this.swap()),
         el.pairNote,
-        h("section", { class: "card prompt-set", "aria-label": "Prompts to test" },
+        h("section", { class: "prompt-set", "aria-label": "Prompts to test" },
           h("div", { class: "prompt-set-head" }, h("div", null, el.suiteTitle, el.suiteNote), el.suiteKind),
           el.packNote, el.suiteField, el.preview, el.measures),
-        el.advanced),
-      el.setup);
+        el.advanced, el.setup),
+      h("div", { class: "launch-foot" }, el.launchNote, el.launch));
 
     this.buildResults({ file, side, pair, head });
     FL.fill(this.root, el.checkpoints, el.results);
@@ -177,13 +176,11 @@ FL.Launcher = class Launcher {
       head("Compare eval files", h("p", { class: "hint" }, "Compare two JSONL output files without loading models")),
       h("div", { class: "launch-main" },
         pair(evalFile("resultsA", "a", "Baseline"), evalFile("resultsB", "b", "Candidate"), "Swap eval file A and eval file B", () => this.swap("resultsA", "resultsB")),
-        h("section", { class: "card prompt-set", "aria-label": "Checks" },
+        h("section", { class: "prompt-set", "aria-label": "Checks" },
           h("div", { class: "prompt-set-head" }, h("div", null, h("h2", null, "Checks", h("span", { class: "tag" }, " · Optional")),
             h("p", { class: "hint" }, "Add checks from a suite file, or use the results in the files."))),
-          h("div", { class: "prompt-set-body" }, file("resultsSuite", "Suite file", "suite", { hint: "A .jsonl or .json file, or a difflens.yaml", isOptional: true })), el.resultsMeasures)),
-      h("aside", { class: "card setup", "aria-label": "File format" },
-        h("div", { class: "setup-head" }, h("h2", null, "File format")),
-        h("div", { class: "setup-body" },
+          h("div", { class: "prompt-set-body" }, file("resultsSuite", "Suite file", "suite", { hint: "A .jsonl or .json file, or a difflens.yaml", isOptional: true })), el.resultsMeasures),
+        h("details", { class: "advanced" }, h("summary", null, FL.icon("chevron", "twist"), "File format"), h("div", { class: "advanced-body" },
           h("p", { class: "hint" }, "One JSON object per line, matched by ", h("code", null, "id"), "."),
           h("dl", { class: "file-fields" },
             h("dt", null, h("code", null, "id")), h("dd", null, "Same in both files"),
@@ -192,8 +189,8 @@ FL.Launcher = class Launcher {
             h("dt", null, h("code", null, "tag")), h("dd", null, "guard (must keep working) or target (should improve)"),
             h("dt", null, h("code", null, "passed")), h("dd", null, "true or false, if already scored")),
           h("pre", { class: "text-block" }, '{"id": "q1", "prompt": "…",\n "output": "…", "passed": true}'),
-          h("p", { class: "hint" }, "Eval files have no X-ray.")),
-        h("div", { class: "setup-foot" }, el.resultsNote, el.launchResults)));
+          h("p", { class: "hint" }, "Eval files have no X-ray.")))),
+      h("div", { class: "launch-foot" }, el.resultsNote, el.launchResults));
   }
 
   bind() {
@@ -819,14 +816,14 @@ FL.Launcher = class Launcher {
     const isBusy = this.pending !== null;
     const isStale = Boolean(report) && !this.isCurrent;
     el.setup.classList.toggle("is-stale", isStale);
+    el.setup.hidden = !report && !isBusy && !this.checkError; // nothing to say before two models are there
     FL.fill(el.checkHead, h("h2", null, "Setup"), FL.helpButton("setup"), h("div", { class: "spacer" }),
       isBusy ? h("span", { class: "hint" }, "Checking") : (report || this.checkError) && h("button", { type: "button", class: "btn btn-quiet", onclick: () => this.checkAgain() }, isStale ? "Check now" : "Check again"));
 
     const meter = isBusy && h("div", { class: "meter is-waiting", role: "progressbar", "aria-label": "Checking the models" }, h("i"));
     if (!report) {
       FL.fill(el.checkBody, meter,
-        this.checkError ? h("p", { class: "notice is-bad" }, icon("alert"), this.checkError)
-          : h("p", { class: "hint" }, "Checks the files, the chat format, the adapter, and the memory before anything loads."));
+        this.checkError && h("p", { class: "notice is-bad" }, icon("alert"), this.checkError));
       return;
     }
 

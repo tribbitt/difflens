@@ -257,10 +257,11 @@
   const THEMES = { system: "System", light: "Light", dark: "Dark" };
   const setTheme = (theme) => prefs.set("theme", theme);
 
-  // The sidebar has its own column, or it opens over the page as a drawer. These are the widths of shell.css.
+  // The sidebar has its own column, or it opens over the page as a drawer in a narrow window. A run has a list of its own, so
+  // the sidebar starts hidden there, until the user shows it. shell.css has the same rules.
   const narrow = matchMedia("(max-width: 900px)");
-  const narrowForXray = matchMedia("(max-width: 1239px)");
-  const hasRoomForSidebar = () => !narrow.matches && !(narrowForXray.matches && appEl.dataset.xray === "open");
+  const narrowForRun = matchMedia("(max-width: 1239px)");
+  const hasRoomForSidebar = () => !narrow.matches && (appEl.dataset.page !== "run" || !narrowForRun.matches);
 
   const DRAWER_OUT = { opacity: 0, translate: "-12px 0" };
 
@@ -297,7 +298,8 @@
   function toggleSidebar() {
     if (appEl.dataset.drawer === "open") { closeDrawer(); return; }
     if (!hasRoomForSidebar()) { openDrawer(); return; }
-    dock(() => prefs.set("sidebar", prefs.get("sidebar") === "full" ? "hidden" : "full"));
+    if (appEl.dataset.page === "run") dock(() => appEl.toggleAttribute("data-runs-docked"));
+    else dock(() => prefs.set("sidebar", prefs.get("sidebar") === "full" ? "hidden" : "full"));
   }
 
   /** `change` can give the sidebar its column or take it. The page has its new size at once. */
@@ -584,10 +586,7 @@
     showPage("run"); // before the view, because charts measure their width
     view = new FL.RunView(byId("view-run"), run, {
       mode: "live", api, notify: notifyOfPage,
-      onXray: (open) => {
-        const change = () => { appEl.dataset.xray = open ? "open" : "closed"; };
-        if (view) dock(change); else change(); // a new page is in its place from the start
-      },
+      onXray: (open) => { appEl.dataset.xray = open ? "open" : "closed"; },
       onRunChange: (updated) => {
         if (updated.run_id !== current?.run_id) return;
         current = updated;
@@ -608,7 +607,7 @@
 
   /** Show the prompt and token of the address. A token without saved layers only selects its prompt, because its X-ray loads both models. */
   function showSelection(promptId, ref) {
-    if (!promptId) return;
+    if (!promptId) { view.showOverview(); return; }
     const prompt = (current.prompts || []).find((p) => p.prompt_id === promptId);
     if (ref && prompt?.internals?.[ref]) view.openToken(ref);
     else view.selectPrompt(promptId);
@@ -717,7 +716,8 @@
   function showPage(name) {
     const isChange = page !== null && page !== name;
     page = name;
-    appEl.dataset.page = name;
+    appEl.dataset.page = name; // the sidebar comes or goes with the page, which has its own fade
+    dropDrawer();
     for (const id of ["new", "run"]) byId(`view-${id}`).hidden = id !== name;
     if (name === "new") { loadTurn++; closeRun(); workspace.removeAttribute("aria-busy"); }
     FL.hideTip();
@@ -772,13 +772,15 @@
       h("span", { class: `side is-${side}`, "aria-hidden": "true" }, side.toUpperCase()), h("span", { class: "truncate" }, name));
     const pair = [model("a", a, current.model_a), h("span", { class: "pair-arrow" }, "→"), model("b", b, current.model_b)];
     const canEdit = current.mode === "gpu_diff" && !LIVE.has(current.status);
+    const action = (name, text, title, run, isOff = false) => h("button", { type: "button", class: "btn btn-icon", title, "aria-label": text, disabled: isOff, onclick: run }, icon(name));
     fill(byId("topbar"),
       h("div", { class: "pair" }, pair),
       // This computer is the usual place, and the run settings say it.
       !isHere && h("span", { class: "topbar-meta pywebview-drag-region", title: detail }, where),
-      h("div", { class: "spacer pywebview-drag-region" }), search,
-      canEdit && h("button", { type: "button", class: "btn btn-quiet again", title: "Run again with the same or other models and options", "aria-label": "Run again", onclick: () => editRun(current.run_id) }, icon("again"), h("span", null, "Run again")),
-      h("button", { type: "button", class: "btn btn-quiet export", disabled: !current.prompts?.length, title: "Export as one HTML file", "aria-label": "Export", onclick: () => exportRun(current.run_id) }, icon("save"), h("span", null, "Export")));
+      h("div", { class: "spacer pywebview-drag-region" }),
+      action("search", "Search", `Search (${shortcut("K")})`, openPalette),
+      canEdit && action("again", "Run again", "Run again with the same or other models and options", () => editRun(current.run_id)),
+      action("save", "Export", "Export as one HTML file", () => exportRun(current.run_id), !current.prompts?.length));
   }
 
   async function route() {
@@ -915,7 +917,10 @@
 
   byId("toggle-sidebar").addEventListener("click", toggleSidebar);
   byId("theme").addEventListener("click", prefs.flipTheme);
-  for (const query of [narrow, narrowForXray]) query.addEventListener("change", dropDrawer);
+  for (const query of [narrow, narrowForRun]) query.addEventListener("change", dropDrawer);
+  // A link to the page that is open changes no address.
+  sidebar.addEventListener("click", (ev) => { if (ev.target.closest("a[href]")) closeDrawer(); });
+  appEl.dataset.page = location.hash === "#new" ? "new" : "run"; // so the sidebar does not show and go while a run loads
   document.addEventListener("pointerdown", (ev) => { if (!sidebar.contains(ev.target) && !ev.target.closest(".shell-tools, [popover], dialog")) closeDrawer(); });
   // At the window, before the page: Escape closes the sidebar, and not the X-ray under it.
   window.addEventListener("keydown", (ev) => {

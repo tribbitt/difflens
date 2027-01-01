@@ -14,12 +14,12 @@ html, body, .app { height: 100%; overflow: hidden; }
 .workspace-main:focus-visible { outline: none; }
 
 /*
- * The sidebar has its own column, or it is hidden and opens over the page as a drawer. It is hidden when the user chose
- * that, or when the window is too narrow for it. app.js knows the same widths.
+ * The sidebar has its own column, or it is hidden and opens over the page as a drawer. Next to a run,
+ * which has a list of its own, it is hidden until the user shows it. app.js has the same widths.
  */
 .app { --dock: var(--w-sidebar); --dock-visibility: visible; --topbar-start: var(--s4); --w-tools: 56px; }
-:root[data-sidebar="hidden"] .app { --dock: 0px; --dock-visibility: hidden; --new-tool-visibility: visible; --topbar-start: calc(var(--x-tools) + var(--w-tools) + var(--s2)); }
-@media (max-width: 1239px) { .app[data-xray="open"] { --dock: 0px; --dock-visibility: hidden; --new-tool-visibility: visible; --topbar-start: calc(var(--x-tools) + var(--w-tools) + var(--s2)); } }
+:root[data-sidebar="hidden"] .app:not([data-page="run"]), .app[data-page="run"]:not([data-runs-docked]) { --dock: 0px; --dock-visibility: hidden; --new-tool-visibility: visible; --topbar-start: calc(var(--x-tools) + var(--w-tools) + var(--s2)); }
+@media (max-width: 1239px) { .app[data-page="run"][data-runs-docked] { --dock: 0px; --dock-visibility: hidden; --new-tool-visibility: visible; --topbar-start: calc(var(--x-tools) + var(--w-tools) + var(--s2)); } }
 @media (max-width: 900px) { .app { --dock: 0px; --dock-visibility: hidden; --new-tool-visibility: visible; --topbar-start: calc(var(--x-tools) + var(--w-tools) + var(--s2)); } }
 
 /* These stay in one place, with the sidebar open or hidden. The top bar starts after them. */
@@ -121,19 +121,9 @@ html, body, .app { height: 100%; overflow: hidden; }
 .search:active { background: var(--bg-active); }
 .search .icon { opacity: 0.8; }
 .search kbd { margin-left: var(--s1); }
-:is(.again, .export) { padding: 0 var(--s2); }
-.topbar > :last-child { margin-right: calc(-1 * var(--s2)); } /* its text ends at the edge of the page */
-.topbar > :is(.again, .export) { margin-left: calc(-1 * var(--s2)); }
-/* On the page of a run the names need the room, so Search is an icon there unless the window is wide. */
-@container topbar (max-width: 960px) {
-  .search:not(:last-child) > :is(span, kbd) { display: none; }
-  .search:not(:last-child) { justify-content: center; width: var(--h-control); padding: 0; }
-}
+.topbar > :last-child { margin-right: calc(-1 * var(--s2)); } /* its text or its icon ends at the edge of the page */
+.topbar > .btn-icon + .btn-icon { margin-left: calc(-1 * var(--s2)); }
 @container topbar (max-width: 760px) { .topbar-meta { display: none; } }
-@container topbar (max-width: 700px) {
-  :is(.again, .export) > span { display: none; }
-  :is(.again, .export) { width: var(--h-control); padding: 0; }
-}
 @container topbar (max-width: 600px) {
   .search > :is(span, kbd) { display: none; }
   .search { justify-content: center; width: var(--h-control); padding: 0; }
@@ -180,13 +170,13 @@ dialog[open] ~ .scrim { opacity: 1; transition: opacity var(--enter); }
 /* ---- toasts */
 
 /*
- * A small card at the bottom left of the page. Nothing else has its buttons there: the X-ray and the setup check have theirs
+ * A small card at the bottom left of the page. Nothing else has its buttons there: the X-ray and a new comparison have theirs
  * at the right, and the drawer moves the card to its side. It changes no layout.
  */
 .toasts { position: absolute; z-index: 46; bottom: var(--s3); left: var(--s3); display: grid; gap: var(--s2); justify-items: start; max-width: min(420px, 100% - 2 * var(--s3)); pointer-events: none; }
 .app[data-drawer] .toasts { left: calc(var(--w-sidebar) + var(--s3)); max-width: min(420px, 100% - var(--w-sidebar) - 2 * var(--s3)); }
-/* Above the bar with the Compare button. */
-@media (max-width: 860px) { .app[data-page="new"] .toasts { bottom: 72px; } }
+/* Above the Compare button. */
+@media (max-width: 1100px) { .app[data-page="new"] .toasts { bottom: 72px; } }
 /* No space beside the button of the X-ray, or beside the drawer, so above the last line of each. */
 @media (max-width: 560px) { .app[data-xray="open"] .toasts { bottom: 56px; } .app[data-drawer] .toasts { bottom: 56px; left: var(--s2); max-width: calc(var(--w-sidebar) - 2 * var(--s2)); } }
 .toast { --rise: 4px; display: flex; gap: var(--s2); max-width: 100%; padding: 7px var(--s3); background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: var(--r-panel); box-shadow: var(--shadow-pop); transition: opacity var(--enter), translate var(--enter); }

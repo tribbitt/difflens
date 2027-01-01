@@ -198,11 +198,11 @@ ins { background: var(--side-b-soft); }
 
 .is-swapping :is(*, ::before, ::after) { transition: none !important; }
 /* The fill of a selected or marked row takes contrast from the quiet text on it, so that text is one step stronger there. */
-:is(.run-item, .prompt-row, .moment)[aria-current]:not([aria-current="false"]), .palette-item[aria-selected="true"], :is(.menu li, .picker-row, .picker-action).is-at { --ink-3: var(--ink-2); }
+:is(.run-item, .prompt-row)[aria-current]:not([aria-current="false"]), .palette-item[aria-selected="true"], :is(.menu li, .picker-row, .picker-action).is-at { --ink-3: var(--ink-2); }
 
 /* The system drops our fills. Show what is selected, and keep the colors that are a message. */
 @media (forced-colors: active) {
-  :is(.run-item, .prompt-row, .moment)[aria-current]:not([aria-current="false"]), .palette-item[aria-selected="true"], :is(.menu li, .picker-row, .picker-action).is-at { outline: 2px solid Highlight; outline-offset: -2px; }
+  :is(.run-item, .prompt-row)[aria-current]:not([aria-current="false"]), .palette-item[aria-selected="true"], :is(.menu li, .picker-row, .picker-action).is-at { outline: 2px solid Highlight; outline-offset: -2px; }
   :is(.segmented button, .switch input):is([aria-checked="true"], :checked) { forced-color-adjust: none; color: HighlightText; background: Highlight; }
   .switch input::after { background: ButtonText; }
   .switch input:checked::after { background: HighlightText; }

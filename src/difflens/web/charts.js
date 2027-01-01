@@ -58,17 +58,6 @@ FL.charts = (() => {
 
   // ---------------------------------------------------------------- difference
 
-  /** Bar for one KL value on the fixed scale, with its level in words. `level` is from `explainDivergenceLevel`. */
-  function klMeter(level) {
-    const title = level.kl === null ? level.detail : `${level.label}, ${level.klText}. The bar is full at KL ${I.KL_FULL}.`;
-    const fill = level.step ? I.klFraction(level.kl) : 0; // a sliver would look like a stray mark next to "Near zero"
-    // An empty bar could be equal, near zero or not measured, so those have a word and no bar.
-    if (!fill) return h("span", { class: "kl-meter is-word", title }, level.shortLabel);
-    return h("span", { class: "kl-meter", title },
-      h("span", { class: "sr" }, level.shortLabel),
-      h("i", { class: "kl-track" }, h("i", { style: { width: `${fill * 100}%` } })));
-  }
-
   /** Bar from `from` to `to` with a rounded end away from the base line. */
   function barPath(x, w, from, to, isRound = true) {
     const r = isRound ? Math.min(3, w / 2, Math.abs(to - from)) : 0;
@@ -78,108 +67,6 @@ FL.charts = (() => {
 
   /** Class of a bar or a token fill for each step of the KL scale. The first two steps have none. */
   const LEVEL_CLASS = ["is-small", "is-small", "is-moderate", "is-large"];
-
-  /**
-   * Difference at each token of a prompt, on the fixed KL scale. A long text is put in bins, and each bin shows its
-   * largest value. A band under the bars marks the reasoning if there is any. `levelOf(token)` gives the step that
-   * colors a bar, the same as the token's fill in the text. The element has `select(pos)` and `light(pos)`.
-   */
-  function klTrace(prompt, { selectedPos = null, skipThink = false, levelOf, onHover, onLeave, onPick }) {
-    const tokens = prompt.lockstep_tokens || [];
-    const groups = I.segments(prompt);
-    const hasBand = groups.length > 1;
-    const plotH = 40;
-    const TOP = 6; // room for the mark over the selected bar
-    const SCALE_W = 52; // room at the right for the values of the two dashed lines
-    const marks = { selected: selectedPos, lit: null };
-    let binOf = new Map(); // position of a token to the index of its bin
-    let bars = [];
-    let placeCursor = () => {};
-    const value = (t) => I.tokenKl(t) ?? -1;
-    /** Put `cls` on the bar of the token at `pos` only. */
-    const mark = (key, cls, pos) => {
-      bars[binOf.get(marks[key])]?.classList.remove(cls);
-      marks[key] = pos;
-      bars[binOf.get(pos)]?.classList.add(cls);
-    };
-
-    const host = responsive((fullWidth) => {
-      // The right end holds the label of the line at KL 1, so a bar never runs under it.
-      const width = Math.max(1, fullWidth - SCALE_W);
-      // Bars of at least 3px, on whole pixels so they stay sharp. Few tokens get up to 24px each.
-      const perBin = Math.ceil(tokens.length / Math.max(1, Math.floor(width / 3)));
-      const count = Math.ceil(tokens.length / perBin);
-      const step = Math.max(1, Math.min(24, Math.floor(width / count)));
-      const w = Math.max(1, step - (step >= 6 ? 2 : 1));
-      const bins = [];
-      binOf = new Map();
-      for (let i = 0; i < tokens.length; i += perBin) {
-        const group = tokens.slice(i, i + perBin);
-        for (const t of group) binOf.set(t.pos, bins.length);
-        bins.push({ group, peak: group.reduce((a, b) => (value(b) > value(a) ? b : a)), flip: group.find((t) => t.is_rank1_flip && I.tokenKl(t) !== null) });
-      }
-      bars = bins.map(({ peak }, i) => {
-        const kl = I.tokenKl(peak);
-        const barH = kl === null ? plotH : Math.max(2, I.klFraction(kl) * plotH);
-        const level = kl === null ? null : (levelOf ? levelOf(peak) : I.level(kl)).step;
-        const cls = [level === null ? "is-unknown" : LEVEL_CLASS[level], skipThink && peak.segment === "think" && "is-muted"];
-        return s("path", { class: `trace-bar ${cls.filter(Boolean).join(" ")}`, d: barPath(i * step, w, plotH, plotH - barH) });
-      });
-      for (const key of ["selected", "lit"]) bars[binOf.get(marks[key])]?.classList.add(key === "lit" ? "is-lit" : "is-selected");
-      // A mark over the selected bar, because a dark bar alone can look like a large difference.
-      const cursor = s("path", { class: "trace-cursor", d: "M-3.5 0H3.5L0 4Z" });
-      placeCursor = () => {
-        const i = binOf.get(marks.selected);
-        cursor.setAttribute("visibility", i === undefined ? "hidden" : "visible");
-        if (i !== undefined) cursor.setAttribute("transform", `translate(${i * step + w / 2} 0)`);
-      };
-      placeCursor();
-
-      const x = (index) => Math.floor(index / perBin) * step;
-      let from = 0;
-      const bands = hasBand && groups.map((group) => {
-        const x0 = x(from);
-        from += group.tokens.length;
-        const x1 = Math.max(x0 + 2, (from >= tokens.length ? bins.length * step : x(from)) - 2);
-        const full = `${group.label}, ${FL.plural(group.tokens.length, "token")}`;
-        const text = [full, group.label].find((t) => t.length * 6.5 < x1 - x0);
-        return [s("rect", { class: `trace-band is-${group.kind}`, x: x0, y: plotH + 8, width: x1 - x0, height: 3, rx: 1.5 }), text && s("text", { class: "axis-text", x: x0, y: plotH + 25 }, text)];
-      });
-
-      // The scale is a square root, so two dashed lines say what a height means: one at KL 1, where "Strong" starts,
-      // and one at the tallest bar, each with its value at the right. A line too close to the other is left out.
-      const end = bins.length * step - 2;
-      const yOf = (kl) => Math.round(plotH - I.klFraction(kl) * plotH) + 0.5;
-      const topKl = Math.max(...tokens.map((t) => I.tokenKl(t) ?? 0));
-      const refs = [[1, "KL 1"], [topKl, `KL ${FL.kl(topKl)}`]].filter(([kl], i) => kl > 0 && (i === 0 || Math.abs(yOf(kl) - yOf(1)) >= 12));
-      const lines = refs.map(([kl, text]) => [
-        s("line", { class: "trace-ref", x1: 0, x2: end + 4, y1: yOf(kl), y2: yOf(kl) }),
-        s("text", { class: "trace-value", x: end + 8, y: Math.max(9, yOf(kl) + 4) }, text),
-      ]);
-      const svg = s("svg", { width: fullWidth, height: TOP + plotH + (hasBand ? 30 : 7), role: "img", "aria-label": "Difference at each token. The text below has the same data." },
-        cursor, s("g", { transform: `translate(0 ${TOP})` },
-          lines, s("line", { class: "axis", x1: 0, x2: end, y1: plotH + 0.5, y2: plotH + 0.5 }), bars,
-          bins.map((bin, i) => bin.flip && s("rect", { class: "flip-tick", x: i * step, y: plotH + 3, width: w, height: 2, rx: 1 })), bands));
-      const at = (ev) => {
-        const box = svg.getBoundingClientRect();
-        const i = Math.min(bins.length - 1, Math.max(0, Math.floor((ev.clientX - box.left) / step)));
-        return { i, token: bins[i].peak, rect: { left: box.left + i * step, top: box.top, bottom: box.bottom } };
-      };
-      let hovered = -1;
-      svg.addEventListener("pointermove", (ev) => {
-        const hit = at(ev);
-        if (hit.i === hovered) return;
-        hovered = hit.i;
-        onHover?.(hit.token, hit.rect);
-      });
-      svg.addEventListener("pointerleave", () => { hovered = -1; onLeave?.(); });
-      svg.addEventListener("click", (ev) => onPick?.(at(ev).token));
-      return svg;
-    }, "is-clickable", TOP + plotH + (hasBand ? 30 : 7));
-    host.select = (pos) => { mark("selected", "is-selected", pos); placeCursor(); };
-    host.light = (pos) => mark("lit", "is-lit", pos);
-    return host;
-  }
 
   function sparkline(values, width = 64, height = 14) {
     const data = (values || []).filter(isNum);
@@ -479,5 +366,5 @@ FL.charts = (() => {
     });
   }
 
-  return { parts, headline, side, klMeter, klTrace, sparkline, choicesTable, layerScope, leanChart, deltaChart, pushChart, driftChart };
+  return { parts, headline, side, sparkline, choicesTable, layerScope, leanChart, deltaChart, pushChart, driftChart };
 })();

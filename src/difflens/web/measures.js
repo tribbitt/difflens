@@ -281,17 +281,18 @@ FL.measures = (() => {
     if (view.run?.run_id !== runId) return false;
     view.run.measures = measures;
     view.host.onRunChange?.(view.run);
-    if (view.measureFilter && !measures.some((m) => sameName(m.name, view.measureFilter))) view.state.filter = "all";
-    view.renderStory();
+    // A new score can take the open prompt out of the list of those that moved.
+    if (!view.measure || (view.prompt && !hasMoved(view.measure, view.prompt.prompt_id))) view.state.measure = null;
     view.renderPrompts();
-    drawScores(view);
+    if (view.onOverview) view.redrawDetail();
+    else drawScores(view);
     view.detailKey = view.currentDetailKey();
     return true;
   }
 
   /** Draw the table of checks and measures of the open prompt again. The rest of the prompt stays as it is. */
   function drawScores(view) {
-    const box = view.els.detail.querySelector(".scores-block");
+    const box = view.els.detail.querySelector(".scores");
     const next = view.prompt && view.scores(view.prompt);
     if (box && next) box.replaceWith(next);
     else if (box || next) view.renderDetail();
@@ -361,37 +362,6 @@ FL.measures = (() => {
 
   // ---------------------------------------------------------------- run view: parts
 
-  /**
-   * The measures on one line under the counts, the ones that got worse first. A click shows the prompts that moved on
-   * one. The tooltip and the Measures panel have the rest.
-   */
-  function row(view) {
-    const all = list(view.run);
-    if (!all.length) return null;
-    const rank = (m) => ({ worse: 0, better: 1 })[direction(m)] ?? (Object.values(m.values || {}).some((c) => c.change === "changed") ? 2 : 3);
-    // Several that have no score at all are one item.
-    const unscored = all.filter((m) => !m.summary?.compared && line(m).toScore > 0);
-    const isGroup = unscored.length > 1;
-    const shown = isGroup ? all.filter((m) => !unscored.includes(m)) : all;
-    const group = isGroup && h("li", null, h(view.isLiveHost ? "button" : "span", {
-      type: view.isLiveHost ? "button" : null, class: "measure-line", title: unscored.map((m) => m.name).join("\n"), onclick: view.isLiveHost ? () => view.setPanel("measures", "measures") : null,
-    }, h("span", { class: "measure-move" }, `${unscored.length} measures not scored`)));
-    return h("ul", { class: "measure-row", "aria-label": "Measures" }, [...shown].sort((a, b) => rank(a) - rank(b)).map((m) => {
-      const { values, move, tone, toScore, title } = line(m);
-      const isScored = m.summary?.compared > 0;
-      const canFilter = isScored && view.run.prompts.some((p) => hasMoved(m, p.prompt_id));
-      const isOn = view.measureFilter !== null && sameName(view.measureFilter, m.name);
-      // Of labels, the one whose count moved most.
-      const short = m.kind === "choice" && values ? labelText(labelCounts(m).sort((x, y) => Math.abs(y[2] - y[1]) - Math.abs(x[2] - x[1]))[0]) : values;
-      const body = [h("span", { class: "measure-name truncate" }, m.name), short && h("b", { class: "measure-values" }, short),
-        tone && h("span", { class: `measure-move is-${tone}` }, tone === "bad" ? "worse" : "better"), toScore > 0 ? h("span", { class: "measure-move" }, `${toScore} not scored`) : !isScored && h("span", { class: "measure-move" }, move)];
-      const onclick = canFilter ? () => view.toggleFilter(`measure:${m.name}`) : toScore > 0 && view.isLiveHost ? () => view.setPanel("measures", "measures") : null;
-      return h("li", null, onclick
-        ? h("button", { type: "button", class: "measure-line", title, "aria-pressed": canFilter ? String(isOn) : null, "data-measure": m.name, onclick }, body)
-        : h("span", { class: "measure-line", title }, body));
-    }), group);
-  }
-
   /** Buttons for a small whole-number scale, yes and no, or a few labels. A click on the chosen one clears it. */
   function choiceButtons(options, current, label, onPick) {
     return h("div", { class: "segmented score-buttons", role: "group", "aria-label": label },
@@ -449,29 +419,35 @@ FL.measures = (() => {
     return h("span", { class: `measure-move ${tone}`, title: `${m.name}: ${cell.change || "no value"}` }, `${valueText(m, cell.a)} → ${valueText(m, cell.b)}`);
   }
 
-  /** The Measures panel: each measure, the answers that wait for a score, and the form to add one. */
-  function panel(view) {
+  /** The value of one side over the run: a mean, a share of yes, or the label that most answers got. */
+  function sideValue(m, side) {
+    if (m.kind !== "choice") return sideText(m, side);
+    const [label, count] = Object.entries(m.summary?.[side] || {}).sort((x, y) => y[1] - x[1])[0] || ["–", 0];
+    return count ? `${label} (${count})` : label;
+  }
+
+  /** The results on the overview: the rows of `results`, then the measures, with A, B, and how many prompts moved. A click on that shows them. */
+  function section(view, results) {
     const { run } = view;
     const all = list(run);
-    const waiting = waitingText(run);
-    const item = (m) => {
-      const { values, move, tone } = line(m);
-      const how = `${howText(m)}. ${betterText(m)}.`;
-      return h("li", { class: "measure-item" },
-        h("b", { class: "measure-item-name" }, m.name), h("span", { class: "measure-item-values" }, values && h("span", { class: "measure-values" }, values), h("span", { class: `measure-move ${tone ? `is-${tone}` : ""}` }, move)),
-        h("span", { class: "hint truncate", title: how }, how),
-        view.isLiveHost && removeButton(view, m));
+    const canAdd = view.isLiveHost && run.status === "completed";
+    if (!all.length && !results.length && !canAdd) return null;
+    const waiting = canAdd && waitingText(run);
+    const row = (m) => {
+      const { move, tone, title } = line(m);
+      const canOpen = run.prompts.some((p) => hasMoved(m, p.prompt_id));
+      return h("tr", null,
+        h("th", { scope: "row" }, m.name, h("p", { class: "hint" }, howText(m))),
+        m.summary?.compared > 0 ? ["a", "b"].map((side) => h("td", { title }, sideValue(m, side))) : [h("td", { class: "muted" }, "–"), h("td", { class: "muted" }, "–")],
+        h("td", { class: tone ? `is-${tone}` : "muted", title }, canOpen ? h("button", { type: "button", class: "measure-open", title: "Show these prompts", "aria-label": `${m.name}: ${move}. Show these prompts`, onclick: () => view.showMoved(m.name) }, move, icon("chevron")) : move), view.isLiveHost && h("td", { class: "measure-remove" }, removeButton(view, m)));
     };
-    return [
-      all.length > 0 && h("ul", { class: "measure-list" }, all.map(item)),
-      waiting && view.isLiveHost && h("div", { class: "measure-wait-row" },
-        h("p", null, waiting),
-        h("button", { type: "button", class: "btn", onclick: () => scoreHere(view) }, "Score here"),
-        h("button", { type: "button", class: "btn", title: "Copy steps that an agent can follow with the difflens command", onclick: async () => { if (await FL.copyText(agentText(run))) view.notify("Copied the instructions", "good"); } }, icon("copy"), "Copy instructions for an agent")),
-      view.isLiveHost && (view.isMeasureFormOpen || !all.length ? form(view)
-        : h("button", { type: "button", class: "btn btn-quiet measure-add", onclick: () => { view.isMeasureFormOpen = true; view.renderStory(); view.els.story.querySelector(".measure-form input")?.focus(); } }, icon("plus"), "Add measure")),
-      !view.isLiveHost && !all.length && h("p", { class: "hint" }, "This run has no measures."),
-    ];
+    const head = (side) => h("th", { scope: "col" }, FL.charts.side(side), h("span", { class: "sr" }, `${view.sideWord} ${side.toUpperCase()}`));
+    return h("section", { class: "overview-section" },
+      all.length + results.length > 0 && h("table", { class: "scores" }, h("thead", null, h("tr", null, h("th", { scope: "col" }, "Results"), head("a"), head("b"), h("th", { scope: "col" }, h("span", { class: "sr" }, "Change")), view.isLiveHost && h("td"))), h("tbody", null, results, all.map(row))),
+      waiting && h("p", { class: "measure-wait" }, `${waiting}. `, h("button", { type: "button", class: "link", onclick: () => scoreHere(view) }, "Score here"), " or ",
+        h("button", { type: "button", class: "link", title: "Steps that an agent can follow with the difflens command", onclick: async () => { if (await FL.copyText(agentText(run))) view.notify("Copied the instructions", "good"); } }, "copy instructions for an agent"), "."),
+      canAdd && (view.isMeasureFormOpen ? form(view)
+        : h("button", { type: "button", class: "btn btn-quiet measure-add", title: "Judge the answers by what matters to you: a question, or a rule such as the number of words", onclick: () => { view.isMeasureFormOpen = true; view.renderDetail(); view.els.detail.querySelector(".measure-form input")?.focus(); } }, icon("plus"), "Add measure")));
   }
 
   /** Remove at once for a rule, which can score again. A measure with scores asks first, because they go too. */
@@ -481,15 +457,15 @@ FL.measures = (() => {
     if (isAsking) {
       return h("span", { class: "measure-confirm" }, h("span", { class: "hint" }, `Also removes ${plural(scored, "score")}.`),
         h("button", { type: "button", class: "btn btn-danger", onclick: () => { view.removingMeasure = null; remove(view, m); } }, "Remove"),
-        h("button", { type: "button", class: "btn", onclick: () => { view.removingMeasure = null; view.renderStory(); } }, "Cancel"));
+        h("button", { type: "button", class: "btn", onclick: () => { view.removingMeasure = null; view.renderDetail(); } }, "Cancel"));
     }
     return h("button", {
       type: "button", class: "btn btn-icon", title: `Remove ${m.name}`, "aria-label": `Remove ${m.name}`,
       onclick: () => {
         if (!scored) { remove(view, m); return; }
         view.removingMeasure = m.name;
-        view.renderStory();
-        view.els.story.querySelector(".measure-confirm .btn-danger")?.focus();
+        view.renderDetail();
+        view.els.detail.querySelector(".measure-confirm .btn-danger")?.focus();
       },
     }, icon("trash"));
   }
@@ -500,7 +476,6 @@ FL.measures = (() => {
     const missing = (p) => !p.error && judged.find((m) => ["a", "b"].some((side) => (cellOf(m, p.prompt_id)?.[side] ?? null) === null));
     const p = view.visiblePrompts().find(missing) || view.run.prompts.find(missing);
     if (!p) return;
-    view.setPanel(null);
     view.selectPrompt(p.prompt_id);
     const m = missing(p);
     const side = (cellOf(m, p.prompt_id)?.a ?? null) === null ? "a" : "b";
@@ -509,14 +484,14 @@ FL.measures = (() => {
     cell?.querySelector("button, input")?.focus({ preventScroll: true });
   }
 
-  /** The form to add a measure. It keeps what was typed while the panel draws again. */
+  /** The form to add a measure. It keeps what was typed while the page draws again. */
   function form(view) {
     const { controls } = FL;
     const draft = view.measureDraft ||= { name: "", way: "ask_scale", text: "", ask: "", low: "1", high: "5", labels: "", better: "higher", remember: true };
     const way = WAYS[draft.way];
     const field = (label, control, cls = "") => h("label", { class: `field ${cls}` }, h("span", { class: "field-label" }, label), control);
     const input = (key, props = {}) => h("input", { class: "input", name: key, value: draft[key], autocomplete: "off", spellcheck: "false", oninput: (ev) => { draft[key] = ev.target.value; ev.target.form.querySelector(".form-error").textContent = ""; }, ...props });
-    const redraw = (focus) => { view.renderStory(); view.els.story.querySelector(focus)?.focus(); };
+    const redraw = (focus) => { view.renderDetail(); view.els.detail.querySelector(focus)?.focus(); };
     const better = betterOptions(draft);
     if (!better.some(([value]) => value === draft.better)) draft.better = "";
     const submit = async (ev) => {
@@ -543,7 +518,7 @@ FL.measures = (() => {
         if (draft.remember) remember(view.host.api, spec).catch((err) => view.notify(`Not saved for new comparisons: ${err.message}`, "bad"));
         view.measureDraft = null;
         view.isMeasureFormOpen = false;
-        if (apply(view, runId, saved.measures)) view.els.story.querySelector(".measure-add")?.focus();
+        if (apply(view, runId, saved.measures)) view.els.detail.querySelector(".measure-add")?.focus();
       } catch (err) {
         button.disabled = false;
         error.textContent = err.message;
@@ -561,17 +536,17 @@ FL.measures = (() => {
       draft.way === "ask_labels" && field("Labels", input("labels", { placeholder: "formal, casual", oninput: (ev) => { draft.labels = ev.target.value; } , onchange: () => redraw('.measure-form [name="labels"]') }), "is-wide"),
       ["text", "after"].includes(way.value) && field(way.value === "after" ? "After this text" : "Text", input("text", { placeholder: way.placeholder }), "is-wide"),
       h("div", { class: "field", "data-field": "better" }, h("span", { class: "field-label" }, "Better is"),
-        FL.segmented("Better is", better, draft.better, (next) => { draft.better = next; })),
+        controls.select({ label: "Better is", value: draft.better, options: better, onChange: (next) => { draft.better = next; } })),
       h("label", { class: "switch measure-remember" }, h("input", { type: "checkbox", role: "switch", checked: draft.remember, onchange: (ev) => { draft.remember = ev.target.checked; } }), "Use in new comparisons too"),
       h("p", { class: "form-error is-bad", role: "alert" }),
       h("div", { class: "form-actions" },
         h("button", { type: "submit", class: "btn btn-primary" }, "Add measure"),
-        list(view.run).length > 0 && h("button", { type: "button", class: "btn", onclick: () => { view.measureDraft = null; view.isMeasureFormOpen = false; redraw(".measure-add"); } }, "Cancel")));
+        h("button", { type: "button", class: "btn", onclick: () => { view.measureDraft = null; view.isMeasureFormOpen = false; redraw(".measure-add"); } }, "Cancel")));
   }
 
   return {
     NUMBER, WAYS, escapeText, plainOf, isJudged, list, valueText, howText, betterText, line, direction, phrase, verdict,
     cellOf, hasMoved, moveOrder, specOf, sameName, buildSpec, betterOptions, labelsOf, agentText, waitingText,
-    loadDefaults, saveDefaults, remember, refresh, editScore, leaveEditor, row, rows, rowMark, panel, scoreHere,
+    loadDefaults, saveDefaults, remember, refresh, editScore, leaveEditor, section, rows, rowMark,
   };
 })();

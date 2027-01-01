@@ -1,7 +1,7 @@
 "use strict";
 
 /*
- * What the charts say: the layers of one token, its odds, and the tokens to open first.
+ * What the charts say: the layers of one token, and its odds.
  * Pure functions: no DOM, no state. A chart draws what these return, so a headline and its chart always use
  * the same numbers.
  *
@@ -15,8 +15,6 @@ FL.insights = (() => {
 
   /** KL that fills a meter or a bar. */
   const KL_FULL = 6;
-  /** Tokens below this KL are never a moment. */
-  const MOMENT_KL = 0.05;
   /** A push below this many logits is not worth a name. */
   const SMALL_PUSH = 0.1;
   /** Lean curves that stay closer than this count as the same. */
@@ -51,26 +49,6 @@ FL.insights = (() => {
   function firstDisagreement(prompt, run, { skipThink = false } = {}) {
     return rankedTokens(prompt, run).filter((e) => e.isFlip && !(skipThink && e.token.segment === "think"))
       .reduce((first, e) => (!first || e.token.pos < first.token.pos ? e : first), null);
-  }
-
-  /**
-   * The tokens to open first, at most `limit`: the first disagreement, marked `isFirst`, then the largest
-   * differences by KL, the same as the tallest bars of the chart. Without a disagreement, empty when the models
-   * are close everywhere.
-   */
-  function moments(prompt, run, limit = 5, { skipThink = false } = {}) {
-    const floor = Math.max(MOMENT_KL, 10 * (run?.noise_floor_kl || 0));
-    const make = (entry, isFirst = false) => ({ ...entry, isFirst, change: change(entry.token), headline: tokenLine(entry.token, run, { side: entry.side }) });
-    const first = firstDisagreement(prompt, run, { skipThink });
-    const picked = first ? [make(first, true)] : [];
-    const byKl = rankedTokens(prompt, run).sort((x, y) => y.token.kl - x.token.kl || x.token.pos - y.token.pos);
-    for (const entry of byKl) {
-      if (picked.length >= limit) break;
-      const { token } = entry;
-      if (token.kl < floor || (skipThink && token.segment === "think") || token === first?.token) continue;
-      picked.push(make(entry));
-    }
-    return picked;
   }
 
   const SEGMENTS = { think: "Reasoning", tool: "Tool call", answer: "Answer" };
@@ -369,8 +347,8 @@ FL.insights = (() => {
   }
 
   return {
-    KL_FULL, level, klFraction,
-    moments, firstDisagreement, segments, reasoningHeadline, tokenLine, choices,
+    level, klFraction,
+    firstDisagreement, segments, reasoningHeadline, tokenLine, choices,
     leans, pushes, drift, summarizeInternals,
     // The same functions as in explainer.js, so chart code needs only this namespace.
     change, plainText, promptKl, tokenKl,

@@ -1,7 +1,8 @@
 "use strict";
 
 /*
- * Run view: the story of a run, its prompts, and one prompt in detail. internals.js has the X-ray panel.
+ * Run view: a list on the left, and one page on the right: the overview of the run, or one prompt. internals.js has the
+ * X-ray panel, which opens only when the user asks for a token.
  * The live app and the offline report both use it. All sentences come from explainer.js and insights.js.
  *
  * `new FL.RunView(container, run, host)`. `host` is what the page can do:
@@ -12,7 +13,7 @@
  *   onRunChange(run)     the view itself changed the run, or loaded it again. Not called for `update`
  *   onRerunRegressions(runId)   run the prompts that regressed again
  *   onEditRun(runId)     set up a new comparison from this run
- *   onSelect(promptId, ref)     the selected prompt or X-ray token changed
+ *   onSelect(promptId, ref)     the selected prompt or X-ray token changed. `promptId` is null on the overview
  *   onExport()           save the report. Only the command palette uses it, because the page has a button
  *   unload(button)       free the GPU memory that DiffLens holds, and show the new free memory
  */
@@ -22,9 +23,8 @@ FL.RunView = class RunView {
     this.root = container;
     this.host = host;
     this.run = null;
-    this.state = { filter: "all", sort: "impact", skipThink: false, promptId: null, onlyKey: null, pos: null, form: null, panel: undefined }; // `panel` is undefined until the user picks one
+    this.state = { measure: null, sort: "impact", marks: null, skipThink: false, promptId: null, onlyKey: null, pos: null, form: null }; // `marks` is null until the user picks what to highlight
     this.openBlocks = new Set(); // keys of the open <think> blocks
-    this.markChoices = new Map(); // prompt ID to the user's choice for "Highlight changes"
     this.rows = new Map(); // prompt ID to `{ key, el }` of its row in the list
     this.disagreements = new WeakMap(); // prompt to `{ skipThink, list }`, for the stepper
     this.isRunDetailsOpen = false;
@@ -32,15 +32,14 @@ FL.RunView = class RunView {
     this.isXrayOpen = false;
 
     this.els = {
-      story: h("header", { class: "story" }),
       progress: h("div", { class: "run-progress", hidden: true }),
       prompts: h("nav", { class: "prompts", "aria-label": "Prompts" }),
-      detail: h("section", { class: "detail", "aria-label": "Prompt" }),
+      detail: h("section", { class: "detail" }),
       xray: h("aside", { class: "xray", "aria-label": "X-ray", hidden: true }),
     };
-    const { story, progress, prompts, detail, xray } = this.els;
+    const { progress, prompts, detail, xray } = this.els;
     container.classList.add("run");
-    container.replaceChildren(story, progress, h("div", { class: "run-body" }, prompts, detail, xray));
+    container.replaceChildren(progress, h("div", { class: "run-body" }, prompts, detail, xray));
     this.xray = new FL.XrayPanel(xray, this);
 
     this.life = new AbortController();
@@ -51,9 +50,6 @@ FL.RunView = class RunView {
     detail.addEventListener("scroll", FL.hideTip, { signal, passive: true });
     // Scores that an agent saves from outside show when the user comes back to the window.
     window.addEventListener("focus", () => FL.measures.refresh(this), { signal });
-    // A tiling window manager can resize the window at any time, and the headline must keep its room.
-    this.storySize = new ResizeObserver(() => this.fitStory());
-    this.storySize.observe(story);
     // The row of the open prompt stays in view while the list gets a new order or size, until the user scrolls it away
     // (`isRowFollowed`).
     this.listSize = new ResizeObserver(() => this.followRow());
@@ -67,7 +63,6 @@ FL.RunView = class RunView {
   /** Stop the requests and the listeners, and empty the container. */
   destroy() {
     this.life.abort();
-    this.storySize.disconnect();
     this.listSize.disconnect();
     this.xray.cancelRequest();
     FL.hideTip();
@@ -94,9 +89,8 @@ FL.RunView = class RunView {
     } else {
       this.xray.cancelRequest();
       this.setXrayOpen(false);
-      Object.assign(this.state, { filter: "all", sort: "impact", skipThink: false, promptId: null, onlyKey: null, pos: null, form: null, panel: undefined });
+      Object.assign(this.state, { measure: null, skipThink: false, promptId: null, onlyKey: null, pos: null, form: null });
       this.openBlocks.clear();
-      this.markChoices.clear();
       this.rows.clear();
       this.detailKey = null;
       this.progressShare = 0;
@@ -105,16 +99,27 @@ FL.RunView = class RunView {
       this.isMeasureFormOpen = false;
       this.removingMeasure = null;
     }
-    // A run that ended with no results has nothing to list or show: the story and its panel take the page.
+    // A run that ended with no results has nothing to list, so the overview takes the page.
     this.root.classList.toggle("has-no-results", !this.isRunning && !run.prompts.length);
-    const isNewPrompt = !this.promptById(this.state.promptId);
-    if (isNewPrompt) Object.assign(this.state, { promptId: this.visiblePrompts()[0]?.prompt_id ?? null, pos: null, form: null });
-    this.renderStory();
+    if (this.state.promptId && !this.prompt) Object.assign(this.state, { promptId: null, pos: null, form: null });
     this.renderProgress();
     this.renderPrompts();
     // A finished prompt only gains layers, so skip equal ones, and never draw over an open form.
-    if (this.detailKey !== this.currentDetailKey() && !this.state.form) this.renderDetail();
-    if (isNewPrompt) this.autoOpenXray();
+    if (this.detailKey !== this.currentDetailKey() && !this.state.form) this.redrawDetail();
+    // The overview has the result, so say it to someone who reads a prompt.
+    if (isSame && ["queued", "running"].includes(before.status) && !this.isRunning && !this.onOverview) this.notify(FL.explain.summarizeRun(run).headline, run.status === "failed" ? "bad" : "good");
+  }
+
+  /** Draw the page again after new data. The focus and the place stay. */
+  redrawDetail() {
+    const { detail } = this.els;
+    const controls = () => [...detail.querySelectorAll("button, input, summary, textarea")];
+    const nameOf = (el) => el.name || el.getAttribute("aria-label") || el.textContent;
+    const focused = detail.contains(document.activeElement) && nameOf(document.activeElement);
+    const top = detail.scrollTop;
+    this.renderDetail();
+    detail.scrollTop = top;
+    if (focused) controls().find((el) => nameOf(el) === focused)?.focus({ preventScroll: true });
   }
 
   /** Layers that the user loaded can be missing from a copy of the run that the server read before. */
@@ -132,11 +137,11 @@ FL.RunView = class RunView {
     const p = this.prompt;
     // The measures of a live run get their values when it ends.
     const values = FL.measures.list(this.run).map((m) => FL.measures.cellOf(m, p?.prompt_id));
-    return p ? [this.run.run_id, p.prompt_id, JSON.stringify(values), p.triage_score, (p.lockstep_tokens || []).length, Object.keys(p.internals || {}).length].join("|") : `${this.run.run_id}|${this.run.status}`;
+    return p ? [this.run.run_id, p.prompt_id, JSON.stringify(values), p.triage_score, (p.lockstep_tokens || []).length, Object.keys(p.internals || {}).length].join("|") : [this.run.run_id, this.run.status, this.run.prompts.length, JSON.stringify(FL.measures.list(this.run))].join("|");
   }
 
   promptById(id) { return this.run?.prompts.find((p) => p.prompt_id === id) || null; }
-  /** The open prompt, or null while a row of one eval file is open. */
+  /** The open prompt, or null on the overview and on a row of one eval file. */
   get prompt() { return this.state.onlyKey ? null : this.promptById(this.state.promptId); }
   get tokens() { return this.prompt?.lockstep_tokens || []; }
   /** The model that wrote the compared text. */
@@ -163,8 +168,8 @@ FL.RunView = class RunView {
   /** What A and B are: two models, or two eval files. */
   get sideWord() { return this.run?.mode === "results_diff" ? "File" : "Model"; }
 
-  /** The name of the measure whose moved prompts the list shows, or null. */
-  get measureFilter() { return this.state.filter.startsWith("measure:") ? this.state.filter.slice(8) : null; }
+  /** The measure whose moved prompts the list shows, or null. */
+  get measure() { return this.state.measure && this.measureOf(this.state.measure); }
   measureOf(name) { return FL.measures.list(this.run).find((m) => FL.measures.sameName(m.name, name)) || null; }
 
   get isRunning() { return this.run?.status === "running" || this.run?.status === "queued"; }
@@ -183,105 +188,90 @@ FL.RunView = class RunView {
     this.host.onRunChange?.(this.run);
     if (prompt !== this.prompt) return;
     this.detailKey = this.currentDetailKey();
-    this.renderMoments();
   }
 
-  // ---------------------------------------------------------------- story
+  // ---------------------------------------------------------------- overview
 
-  /** A one-row strip: the headline, the counts, and buttons that open more below it. */
-  renderStory() {
-    const { h, icon, explain, plural } = FL;
+  /** The page of the run: what came out, the measures, and what can mislead. */
+  renderOverview() {
+    const { h, icon, explain } = FL;
     const { run } = this;
-    const measures = FL.measures.list(run);
     const story = explain.summarizeRun(run);
-    this.headline = story.headline;
-    const marks = { ...RunView.MARKS, neutral: story.level === "unfinished" ? "info" : "equal" };
-    const point = ({ text, promptId }) => (promptId
-      ? h("button", { type: "button", class: "takeaway", title: text, onclick: () => this.selectPrompt(promptId) }, h("span", null, text), icon("chevron"))
-      : h("span", { class: "takeaway" }, text));
     const remedies = run.status === "failed" && this.failure();
-    // A run that failed or that gave invalid numbers starts open, because its headline is not enough to act on.
-    const panel = this.state.panel === undefined ? (run.status === "failed" || story.level === "unreliable" ? "summary" : null) : this.state.panel;
-    this.openPanel = panel;
-    // An amber dot says that a note of the setup check can change answers or stopped the run.
-    const { counts: notes, groups } = explain.summarizePreflight(run.preflight);
-    const findings = run.preflight ? groups.flatMap((group) => group.findings) : [];
-    const matters = Boolean(run.preflight) && notes.blocks + (remedies ? 0 : notes.comparison) > 0; // as `details` shows them
-    const tab = (key, text, isMarked = false) => h("button", { type: "button", class: "story-tab", "data-panel": key, "aria-expanded": String(panel === key), onclick: () => this.setPanel(panel === key ? null : key, key) },
-      text, isMarked && h("span", { class: "tab-mark", role: "img", "aria-label": "A note can change answers", title: "A note can change answers" }), icon("chevron", "caret"));
-    const broke = run.prompts.filter((p) => p.check_delta === "pass->fail").length;
-    // A run that someone can score has the tab from the start. A report shows it only when the run has measures.
-    const hasMeasureTab = run.status === "completed" && run.prompts.length > 0 && (measures.length > 0 || this.isLiveHost);
-    const canRerun = this.isLiveHost && run.mode === "gpu_diff" && !this.isRunning && broke > 0 && this.host.onRerunRegressions;
-    // A live run draws the strip again for each prompt, so give the focus back to the same control.
-    const focused = this.els.story.contains(document.activeElement) && document.activeElement;
-    const focusKey = focused && (focused.dataset.panel ? `[data-panel="${focused.dataset.panel}"]` : focused.dataset.filter ? `[data-filter="${focused.dataset.filter}"]`
-      : focused.dataset.measure ? `[data-measure="${CSS.escape(focused.dataset.measure)}"]` : null);
-
-    FL.fill(this.els.story,
-      h("div", { class: "story-strip" },
-        h("span", { class: `story-mark is-${story.tone}` }, icon(marks[story.tone])),
-        h("div", { class: "story-head" }, h("h1", { class: "story-title" }, story.headline)),
-        run.prompts.length > 0 && this.stats(story),
-        h("div", { class: "story-tabs" },
-          run.status === "queued" && this.isLiveHost && h("button", { type: "button", class: "btn", onclick: (ev) => { ev.currentTarget.disabled = true; this.cancelRun(); } }, "Cancel run"),
-          canRerun && h("button", { type: "button", class: "story-tab", title: `Run ${plural(broke, "prompt")} again with the same settings`, onclick: () => this.host.onRerunRegressions(run.run_id) }, "Re-run regressions"),
-          hasMeasureTab && tab("measures", measures.length ? "Measures" : "Add measure"), tab("summary", "Details", matters))),
-      // The panel has the same values, so the line goes away while it is open.
-      run.prompts.length > 0 && !this.isRunning && panel !== "measures" && FL.measures.row(this),
-      panel === "measures" && h("div", { class: `story-panel measures-panel ${this.isPanelEntering ? "is-entering" : ""}` }, FL.measures.panel(this)),
-      panel === "summary" && h("div", { class: `story-panel ${this.isPanelEntering ? "is-entering" : ""}` }, this.details(story, findings, point, remedies)));
-    if (focusKey) this.els.story.querySelector(focusKey)?.focus({ preventScroll: true });
-    this.fitStory();
-  }
-
-  /** What the run shows, the notes of its setup check, and its settings. */
-  details(story, findings, point, remedies) {
-    const { h, icon } = FL;
-    // The line of measures and the notes say these in full.
-    const said = new Set(["measure", findings.length > 0 && "setup"]);
-    const takeaways = story.takeaways.filter((item) => !said.has(item.kind));
-    // After an error, only the notes that stop a run are next to its fix. The others wait with the settings.
-    const isOpen = (f) => !remedies || f.scope === "blocks";
+    const findings = run.preflight ? explain.summarizePreflight(run.preflight).groups.flatMap((group) => group.findings) : [];
+    // A note that changes nothing in this comparison is with the settings. After an error, so is all that did not stop the run.
+    const isOpen = (f) => f.scope === "blocks" || (f.scope === "comparison" && !remedies);
     const [shown, folded] = [findings.filter(isOpen), findings.filter((f) => !isOpen(f))];
-    const settings = [folded.length > 0 && this.setupNotes(folded), this.runDetails()];
-    const hasMore = takeaways.length > 0 || shown.length > 0 || Boolean(remedies);
-    return [
-      takeaways.length > 0 && h("ul", { class: "takeaways" }, takeaways.map((item) => h("li", null, point(item)))),
-      shown.length > 0 && this.setupNotes(shown), // a note that stops a run points to the fixes below it
+    // The measures and the notes below say these in full.
+    const said = new Set(["measure", shown.length > 0 && "setup"]);
+    const points = story.takeaways.filter((item) => !said.has(item.kind));
+    const canRerun = this.isLiveHost && run.mode === "gpu_diff" && !this.isRunning && this.host.onRerunRegressions && run.prompts.some((p) => p.check_delta === "pass->fail");
+    const planned = Math.max(run.prompts.length, run.coverage?.total_prompts || run.progress?.total_prompts || 0);
+
+    FL.fill(this.els.detail, h("div", { class: "overview" },
+      h("h1", { class: "headline-title" }, story.headline),
+      run.status === "failed" && run.prompts.length > 0 && h("p", { class: "lead" }, `${run.prompts.length} of ${planned} prompts finished before the error.`),
+      points.length > 0 && h("div", { class: "points" }, points.map(({ text, promptId }) => h("p", null, text, promptId && [" ", h("button", { type: "button", class: "link", onclick: () => this.selectPrompt(promptId) }, "Open")]))),
+      shown.some((f) => f.scope === "blocks") && this.setupNotes(shown), // a note that stops a run points to the fixes below it
       remedies,
-      hasMore ? h("details", { class: "fold", open: this.isRunDetailsOpen, ontoggle: (ev) => { this.isRunDetailsOpen = ev.target.open; } }, h("summary", null, icon("chevron", "twist"), "Run settings"), settings) : settings,
-    ];
+      run.status === "queued" && this.isLiveHost && h("button", { type: "button", class: "btn", onclick: (ev) => { ev.currentTarget.disabled = true; this.cancelRun(); } }, "Cancel run"),
+      canRerun && h("button", { type: "button", class: "btn", title: "Run them again with the same settings", onclick: () => this.host.onRerunRegressions(run.run_id) }, "Re-run regressions"),
+      run.prompts.length > 0 && !this.isRunning && FL.measures.section(this, this.resultRows()),
+      shown.length > 0 && !shown.some((f) => f.scope === "blocks") && h("section", { class: "overview-section" }, h("h2", null, "Setup"), this.setupNotes(shown)),
+      h("details", { class: "fold", open: this.isRunDetailsOpen, ontoggle: (ev) => { this.isRunDetailsOpen = ev.target.open; } },
+        h("summary", null, icon("chevron", "twist"), "Run settings"), folded.length > 0 && this.setupNotes(folded), this.runDetails())));
   }
 
-  /**
-   * The counts go under the headline when the headline would get less than 480 px next to them. They and the
-   * buttons keep their width, so the headline would otherwise get narrow and tall.
-   */
-  fitStory() {
-    const strip = this.els.story.querySelector(".story-strip");
-    if (!strip) return;
-    const style = getComputedStyle(strip);
-    const sum = (selector) => [...strip.querySelectorAll(selector)].reduce((total, el) => total + el.getBoundingClientRect().width, 0);
-    const inner = strip.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-    const beside = sum(".story-mark") + sum(".stat") + sum(".story-tabs > *") + 3 * parseFloat(style.columnGap);
-    strip.classList.toggle("is-stacked", inner - beside < RunView.TITLE_MIN);
+  /** Rows over the measures: how many checks each side passed, by tag, and how often both put the same token first. */
+  resultRows() {
+    const { h, icon, plural } = FL;
+    const { prompts } = this.run;
+    const row = (title, hint, cells, text, tone, open) => h("tr", null, h("th", { scope: "row" }, title, hint && h("p", { class: "hint" }, hint)), cells,
+      h("td", { class: tone }, open ? h("button", { type: "button", class: "measure-open", title: "Show these prompts", "aria-label": `${title}: ${text}. Show these prompts`, onclick: open }, text, icon("chevron")) : text), this.isLiveHost && h("td"));
+    const checks = (title, list) => {
+      const of = (test) => list.filter((p) => test(p.check_delta)).length;
+      const [broke, fixed] = [of((d) => d === "pass->fail"), of((d) => d === "fail->pass")];
+      const first = this.visiblePrompts().find((p) => list.includes(p) && p.check_delta === (broke ? "pass->fail" : "fail->pass"));
+      return row(title, null, [of((d) => d.startsWith("pass")), of((d) => d.endsWith("pass"))].map((n) => h("td", null, `${n} of ${list.length}`)),
+        [broke && `${broke} regressed`, fixed && `${fixed} fixed`].filter(Boolean).join(", ") || "same", broke ? "is-bad" : fixed ? "is-good" : "muted", first && (() => this.selectPrompt(first.prompt_id)));
+    };
+    const checked = prompts.filter((p) => p.check_delta && p.check_delta !== "none");
+    const tags = [["guard", "Passed, must keep working"], ["target", "Passed, should improve"]].map(([tag, title]) => [title, checked.filter((p) => p.tag === tag)]).filter(([, list]) => list.length);
+    const counts = prompts.map((p) => FL.explain.agreement(p)).filter((a) => a?.total);
+    const total = counts.reduce((n, a) => n + a.total, 0);
+    return [
+      // With one tag for all, one row says it.
+      checked.length > 0 && (tags.length > 1 || tags[0]?.[1].length === checked.length ? tags.map(([title, list]) => checks(title, list)) : checks("Passed", checked)),
+      total > 0 && row("Token agreement", "How often both put the same token first", [h("td"), h("td")], `${Math.round((100 * counts.reduce((n, a) => n + a.same, 0)) / total)}% of ${plural(total, "token")}`, "muted", () => { this.setSort("difference"); this.selectPrompt(this.mostDifferent().prompt_id); }),
+    ].flat().filter(Boolean);
   }
 
-  /** Open one part under the story strip, or none. A part that closes plays its way out first. `from` is the key of the tab that was used. */
-  setPanel(panel, from = null) {
-    this.state.panel = panel;
-    this.removingMeasure = null;
-    // It opens at its full size at once, and only its content fades in. It closes at once.
-    this.isPanelEntering = Boolean(panel);
-    if (panel) this.lastOpened = "panel";
-    this.renderStory();
-    this.isPanelEntering = false;
-    // A click in Safari does not focus a button, so name the tab and do not count on the focus being there. The panel
-    // of a run without measures is only the form, so the focus goes into it.
-    const name = panel === "measures" && !FL.measures.list(this.run).length && this.els.story.querySelector('.measure-form [name="name"]');
-    if (name) name.focus({ preventScroll: true });
-    else if (from) this.els.story.querySelector(`[data-panel="${from}"]`)?.focus({ preventScroll: true });
+  mostDifferent() { return this.run.prompts.reduce((top, p) => ((FL.insights.promptKl(p) ?? -1) > (FL.insights.promptKl(top) ?? -1) ? p : top)); }
+
+  /** Open the overview. */
+  showOverview() {
+    if (this.onOverview) return;
+    this.leavePrompt();
+    Object.assign(this.state, { promptId: null, onlyKey: null });
+    this.showRow();
+    this.setXrayOpen(false);
+    this.renderDetail();
+    RunView.fadeIn(this.els.detail, this);
+    this.host.onSelect?.(null, null);
+  }
+
+  get onOverview() { return !this.state.promptId && !this.state.onlyKey; }
+
+  /** What belongs to one prompt ends when another page opens. */
+  leavePrompt() {
+    this.xray.cancelRequest();
+    this.xray.rebranch = null;
+    FL.hideTip();
+    Object.assign(this.state, { pos: null, form: null });
+    this.openBlocks.clear();
+    this.isPromptOpen = false;
+    this.removedNote = this.editing = this.editingScore = null;
+    this.els.detail.scrollTop = 0;
   }
 
   /**
@@ -316,44 +306,9 @@ FL.RunView = class RunView {
   }
 
 
-  /** The run in a few counts, such as "2 regressed, 3 changed, Strong difference". A click on a count filters the prompts. */
-  stats(story) {
-    const { counts } = story;
-    const { h, insights } = FL;
-    const { prompts } = this.run;
-    const checked = prompts.filter((p) => p.check_delta && p.check_delta !== "none");
-    const broke = checked.filter((p) => p.check_delta === "pass->fail").length;
-    const kls = prompts.map((p) => insights.promptKl(p)).filter(FL.isNum).sort((a, b) => a - b);
-    const median = kls.length ? (kls[(kls.length - 1) >> 1] + kls[kls.length >> 1]) / 2 : null;
-    const level = insights.level(median, { noiseFloor: this.run.noise_floor_kl });
-    const stat = (value, text, note, tone = "", filter = null) => {
-      const body = [value !== null && [h("b", null, value), " "], text];
-      return h("li", { class: `stat ${tone}`, title: note }, filter && value > 0
-        ? h("button", { type: "button", class: "stat-filter", "data-filter": filter, "aria-pressed": String(this.state.filter === filter), onclick: () => this.toggleFilter(filter) }, body) : body);
-    };
-    // A failed run has the error as its headline, so say here how far it got.
-    const planned = Math.max(prompts.length, this.run.coverage?.total_prompts || this.run.progress?.total_prompts || 0);
-    return h("div", { class: "stats" }, h("ul", { class: "stat-list", "aria-label": "Results" },
-      this.run.status === "failed" && stat(null, `${prompts.length} of ${planned} done`, "Prompts that finished before the run failed", "is-zero"),
-      // A headline that says "No regressions" already has this count.
-      checked.length ? !broke && /no regressions/i.test(story.headline) ? null : stat(broke, "regressed", "Passed in A, failed in B", broke ? "is-bad" : "is-zero", "broke")
-        : !FL.measures.list(this.run).length && stat(null, "No checks", "No prompt has a check to pass or fail", "is-zero"),
-      counts.fixed > 0 && stat(counts.fixed, "fixed", "Failed in A, passed in B", "is-good", "fixed"),
-      counts.both_failed > 0 && stat(counts.both_failed, "both failed", "Failed in A and in B", "", "both_failed"),
-      counts.changed > 0 && stat(counts.changed, "changed", "The answers differ", "", "changed"),
-      // Eval files: rows whose ID is in one file only. They have no result, so they have their own filter. Old runs
-      // have no list of them, and then the count is only text.
-      ["a", "b"].map((key) => this.run.coverage?.[`unmatched_${key}`] > 0 && stat(this.run.coverage[`unmatched_${key}`], `only in ${key.toUpperCase()}`,
-        `Rows that only file ${key.toUpperCase()} has, so they could not be compared`, "is-warn", this.onlyRows(key).length ? `only_${key}` : null)),
-      median !== null && stat(...(level.key === "identical" ? [null, "No difference"] : [[null, "Near-zero difference"], ["Tiny", "difference"], ["Noticeable", "difference"], ["Strong", "difference"]][level.step]),
-        `Typical prompt: ${level.label.toLowerCase()}, median ${level.klText}`, level.step ? "" : "is-zero")));
-  }
-
   setupNotes(findings) {
-    const { h, icon } = FL;
-    const look = { blocks: ["alert", "is-bad"], comparison: ["alert", "is-warn"], training: ["info", "muted"], speed: ["info", "muted"] };
-    const finding = (f) => h("li", { title: `${f.code}: ${f.raw}` }, icon(...look[f.scope]), h("div", { class: "finding-text" }, h("b", null, f.title), h("p", null, f.meaning)));
-    return h("ul", { class: "findings", "aria-label": "Setup" }, findings.map(finding));
+    const { h } = FL;
+    return h("div", { class: "points" }, findings.map((f) => h("p", { title: `${f.code}: ${f.raw}` }, h("b", null, `${f.title}.`), ` ${f.meaning}`)));
   }
 
   runDetails() {
@@ -385,13 +340,13 @@ FL.RunView = class RunView {
   }
 
   /**
-   * The bar under the story while the run is live. Progress comes often, so the row stays and only its text
+   * The bar at the top while the run is live. Progress comes often, so the row stays and only its text
    * changes: a rebuilt button would lose a click that is under way, and the focus.
    */
   renderProgress() {
     const { h, duration, num } = FL;
     const box = this.els.progress;
-    // A queued run is one line: the story says that it waits, and has the Cancel button.
+    // A queued run waits. The overview says so, and has the Cancel button.
     box.hidden = !this.isRunning || this.run.status === "queued";
     if (box.hidden) { FL.fill(box); this.progressEls = null; return; }
     if (!this.progressEls) {
@@ -409,8 +364,7 @@ FL.RunView = class RunView {
     const share = this.progressShare = Math.max(this.progressShare || 0, FL.explain.progressShare(p));
     const isKnown = share > 0;
     const { stage, message } = FL.explain.progressLine(p, this.run);
-    // The headline above already says how many prompts are done, or that the run waits.
-    els.stage.textContent = stage === this.headline ? "" : stage;
+    els.stage.textContent = stage;
     els.message.textContent = message === stage ? "" : message;
     els.eta.textContent = p.eta_sec > 0 ? `about ${duration(p.eta_sec)} left` : "";
     els.memory.textContent = FL.isNum(p.vram_used_gb) ? `${num(p.vram_used_gb, 1)}${p.vram_total_gb ? ` of ${num(p.vram_total_gb, 1)}` : ""} GB` : "";
@@ -433,66 +387,49 @@ FL.RunView = class RunView {
     } catch (err) {
       this.notify(err.message, "bad");
       if (this.progressEls?.cancel) this.progressEls.cancel.disabled = false;
-      if (this.run?.status === "queued") this.renderStory();
+      if (this.run?.status === "queued") this.renderDetail();
     }
   }
 
-  // ---------------------------------------------------------------- prompts
+  // ---------------------------------------------------------------- list
 
-  matches(p) {
-    const { filter } = this.state;
-    if (this.measureFilter !== null) return FL.measures.hasMoved(this.measureOf(this.measureFilter) || {}, p.prompt_id);
-    return filter === "all" || FL.explain.promptStatus(p).key === filter || (filter === "broke" && p.check_delta === "pass->fail");
-  }
-
-  visiblePrompts() {
+  /** The prompts in groups, as `[title, prompts]`: by outcome, the worst first, or only those that moved on one measure. */
+  promptGroups() {
+    const prompts = this.run?.prompts || [];
     const byId = (a, b) => RunView.ID_ORDER.compare(a.prompt_id, b.prompt_id);
     const kl = (p) => FL.insights.promptKl(p, this.state) ?? -1;
-    const order = {
-      impact: (a, b) => (b.triage_score || 0) - (a.triage_score || 0),
-      difference: (a, b) => kl(b) - kl(a),
-      id: byId,
-    }[this.state.sort];
-    // The prompts that moved on a measure: the worse ones first, then the larger change, unless the user sorts by ID.
-    const m = this.measureFilter !== null && this.state.sort !== "id" && this.measureOf(this.measureFilter);
-    const moved = (a, b) => {
-      if (!m) return 0;
-      const [x, y] = [FL.measures.moveOrder(m, a.prompt_id), FL.measures.moveOrder(m, b.prompt_id)];
-      return x[0] - y[0] || x[1] - y[1];
-    };
-    return (this.run?.prompts || []).filter((p) => this.matches(p)).sort((a, b) => moved(a, b) || order(a, b) || byId(a, b));
+    const order = { difference: (a, b) => kl(b) - kl(a), id: () => 0 }[this.state.sort] || ((a, b) => (b.triage_score || 0) - (a.triage_score || 0));
+    const sorted = (a, b) => order(a, b) || byId(a, b);
+    const m = this.measure;
+    if (m) {
+      const moved = (a, b) => {
+        const [x, y] = [FL.measures.moveOrder(m, a.prompt_id), FL.measures.moveOrder(m, b.prompt_id)];
+        return x[0] - y[0] || x[1] - y[1];
+      };
+      return [[m.name, prompts.filter((p) => FL.measures.hasMoved(m, p.prompt_id)).sort((a, b) => moved(a, b) || sorted(a, b))]];
+    }
+    const groups = Map.groupBy(prompts, (p) => FL.explain.promptStatus(p).key);
+    return ["unreliable", "broke", "fixed", "changed", "both_failed", "same"].filter((key) => groups.has(key))
+      .map((key) => [FL.explain.promptStatus(groups.get(key)[0]).label, groups.get(key).sort(sorted)]);
   }
 
-  /**
-   * Change the filter, the order or "Skip reasoning". A filter that hides the open prompt opens the first one that
-   * it shows. A filter that shows none keeps the open prompt, and the list says that nothing matches.
-   */
-  setView(patch) {
-    Object.assign(this.state, patch);
+  /** The prompts in the order of the list. */
+  visiblePrompts() { return this.promptGroups().flatMap(([, prompts]) => prompts); }
+
+  setSort(sort) {
+    this.state.sort = this.sortSelect.value = sort;
     this.renderPrompts();
-    if ("skipThink" in patch) this.renderDetail();
-    for (const el of this.els.story.querySelectorAll("[data-filter]")) el.setAttribute("aria-pressed", String(el.dataset.filter === this.state.filter));
-    for (const el of this.els.story.querySelectorAll("button[data-measure][aria-pressed]")) el.setAttribute("aria-pressed", String(`measure:${el.dataset.measure}` === this.state.filter));
-    if (!("filter" in patch)) return;
-    if (this.onlySide) {
-      const [first] = this.onlyRows(this.onlySide);
-      if (first) this.selectOnly(first);
-    } else if (this.state.onlyKey) {
-      // Back from the rows of one file: the prompt that was open before, if the filter shows it, else the first.
-      this.state.onlyKey = null;
-      const before = this.promptById(this.state.promptId);
-      const target = before && this.matches(before) ? before : this.visiblePrompts()[0];
-      if (target) this.selectPrompt(target.prompt_id, { isForced: true });
-    } else if (this.prompt && !this.matches(this.prompt)) {
-      const [first] = this.visiblePrompts();
-      if (first) this.selectPrompt(first.prompt_id);
-    }
+  }
+
+  /** Show only the prompts that moved on a measure, and open the first one. With no name, show all prompts. */
+  showMoved(name) {
+    this.state.measure = name;
+    this.renderPrompts();
+    const [first] = name ? this.visiblePrompts() : [];
+    if (first) this.selectPrompt(first.prompt_id);
   }
 
   // ---- rows of one eval file only
-
-  /** The side whose rows the list shows, "a" or "b", or null for the compared prompts. */
-  get onlySide() { return /^only_[ab]$/.test(this.state.filter) ? this.state.filter.slice(-1) : null; }
 
   /** The rows that only file `side` has, as the run keeps them: at most 200, each cut. */
   onlyRows(side) { return (this.run?.coverage?.unmatched || []).filter((row) => row.side === side); }
@@ -502,195 +439,148 @@ FL.RunView = class RunView {
     return key ? (this.run?.coverage?.unmatched || []).find((row) => `${row.side}:${row.prompt_id}` === key) || null : null;
   }
 
-  /** "200 of 340 shown" under a list that the run keeps only in part. */
-  onlyCap(side) {
-    const [shown, total] = [this.onlyRows(side).length, this.run.coverage?.[`unmatched_${side}`] || 0];
-    return total > shown && FL.h("p", { class: "hint list-cap" }, `${shown} of ${total} shown`);
-  }
-
   onlyRowButton(row) {
-    const { h } = FL;
     const key = `${row.side}:${row.prompt_id}`;
-    return h("button", {
-      type: "button", class: "prompt-row", "data-only": key, "aria-current": String(this.state.onlyKey === key), title: `${row.prompt_id}: ${row.prompt}`, onclick: () => this.selectOnly(row),
-    }, h("span", { class: "prompt-title" }, FL.explain.promptTitle({ prompt_text: row.prompt, prompt_id: row.prompt_id }, 90)),
-      h("span", { class: "prompt-facts" }, h("span", { class: "badge is-warn" }, `Only in ${row.side.toUpperCase()}`)));
+    return FL.h("button", { type: "button", class: "prompt-row", "data-row": `only:${key}`, title: `${row.prompt_id}: ${row.prompt}`, onclick: () => this.selectOnly(row) },
+      FL.h("span", { class: "prompt-title" }, FL.explain.promptTitle({ prompt_text: row.prompt, prompt_id: row.prompt_id }, 90)));
   }
 
   /** Open a row of one file. It has no result, so the X-ray closes. */
   selectOnly(row) {
     const key = `${row.side}:${row.prompt_id}`;
-    for (const el of this.listEls.list.querySelectorAll("[data-only]")) el.setAttribute("aria-current", String(el.dataset.only === key));
     if (this.state.onlyKey === key) return;
-    this.state.onlyKey = key;
-    this.state.form = null;
+    this.leavePrompt();
+    Object.assign(this.state, { promptId: null, onlyKey: key });
+    this.showRow();
     this.setXrayOpen(false);
-    this.els.detail.scrollTop = 0;
     this.renderDetail();
     RunView.fadeIn(this.els.detail, this);
+    this.host.onSelect?.(null, null);
   }
 
   /** A row of one file: its prompt and its one answer. There are no checks and no token scores to show. */
   renderOnly(row) {
     const { h, icon, explain } = FL;
     const side = row.side.toUpperCase();
-    const names = explain.names(this.run);
-    FL.fill(this.els.detail,
-      h("div", { class: "detail-head" }, h("h2", { class: "detail-title", title: row.prompt }, explain.promptTitle({ prompt_text: row.prompt, prompt_id: row.prompt_id }, 160))),
-      h("p", { class: "detail-tags tag" }, `${row.prompt_id} · only in file ${side}`),
-      h("div", { class: "summary is-warn" }, h("p", { class: "summary-text" }, h("span", { class: "summary-mark", role: "img", "aria-label": `Only in ${side}` }, icon("alert")),
-        `Only file ${side} has this row, so it was not compared.`)),
-      h("details", { class: "asked" }, h("summary", null, icon("chevron", "twist"), "Full prompt"), h("pre", { class: "text-block prompt-text" }, row.prompt)),
-      h("section", { class: "block answers-block is-tall" }, this.sectionHead("Answer", null),
-        h("div", { class: "answers is-one" }, h("article", { class: "answer", "aria-label": `Answer of file ${side}` },
-          h("div", { class: "answer-head" }, FL.charts.side(row.side), h("b", { class: "truncate", title: this.run[`model_${row.side}`]?.raw }, names[row.side])),
-          h("div", { class: "answer-body" }, row.answer || h("span", { class: "muted" }, "Empty answer"))))));
+    const title = explain.promptTitle({ prompt_text: row.prompt, prompt_id: row.prompt_id }, 160);
+    FL.fill(this.els.detail, h("div", { class: "page" },
+      h("h2", { class: "detail-title" }, title),
+      h("p", { class: "outcome" }, h("b", null, `Only in ${side}.`), " It was not compared, because the other file does not have this row."),
+      h("details", { class: "fold" }, h("summary", null, icon("chevron", "twist"), "Prompt details"), h("p", { class: "hint" }, row.prompt_id), h("pre", { class: "text-block prompt-text" }, row.prompt)),
+      h("div", { class: "answers is-one" }, h("article", { class: "answer", "aria-label": `Answer of file ${side}` },
+        h("div", { class: "answer-head" }, FL.charts.side(row.side), h("b", { class: "truncate", title: this.run[`model_${row.side}`]?.raw }, explain.names(this.run)[row.side])),
+        h("div", { class: "answer-body" }, row.answer || h("span", { class: "muted" }, "Empty answer"))))));
   }
 
-  /** Show only one kind of prompt and open its first one. The same count again shows all prompts. */
-  toggleFilter(filter) {
-    this.setView({ filter: this.state.filter === filter ? "all" : filter });
-  }
-
-  /** The controls and the list stay, so a pick in a menu keeps the focus, and a row that did not change is not drawn again. */
+  /** Draw the list. A row that did not change is not drawn again, so the list keeps its place and its focus. */
   renderPrompts() {
-    const { h, explain, controls } = FL;
-    const { prompts } = this.run;
-    const { filter, sort } = this.state;
-    const counts = { broke: 0 };
-    for (const p of prompts) {
-      const { key } = explain.promptStatus(p);
-      counts[key] = (counts[key] || 0) + 1;
-      if (p.check_delta === "pass->fail" && key !== "broke") counts.broke++;
-    }
-    const filters = [["all", "All prompts", prompts.length], ...[["broke", "Regressed"], ["changed", "Changed"], ["both_failed", "Both failed"], ["fixed", "Fixed"], ["same", "Same"], ["unreliable", "Invalid numbers"]]
-      .map(([key, text]) => [key, text, counts[key] || 0]).filter(([key, , n]) => n > 0 || key === filter),
-      ...["a", "b"].filter((key) => this.onlyRows(key).length).map((key) => [`only_${key}`, `Only in ${key.toUpperCase()}`, this.run.coverage[`unmatched_${key}`]]),
-      ...FL.measures.list(this.run).map((m) => [`measure:${m.name}`, `${m.name}`, prompts.filter((p) => FL.measures.hasMoved(m, p.prompt_id)).length])
-        .filter(([key, , n]) => n > 0 || key === filter)];
-    if (!this.listEls) {
-      const els = this.listEls = {
-        filter: controls.select({ label: "Show", cls: "is-quiet", options: filters, value: filter, onChange: (value) => this.setView({ filter: value }) }),
-        sort: controls.select({ label: "Sort by", cls: "is-quiet", options: [["impact", "Impact"], ["difference", "Difference"], ["id", "Prompt ID"]], value: sort, onChange: (value) => this.setView({ sort: value }) }),
-        list: h("div", { class: "prompt-list" }),
-      };
-      els.head = h("div", { class: "prompts-head" }, els.filter, els.sort);
-      els.list.addEventListener("scroll", () => {
+    const { h, icon } = FL;
+    const { run, measure } = this;
+    if (!this.list) {
+      this.list = h("div", { class: "prompt-list" });
+      this.list.addEventListener("scroll", () => {
         // A resize scrolls the list, too, before `followRow` runs. That is not the user.
-        if (this.listShape === RunView.shapeOf(els.list)) this.isRowFollowed = this.isRowInView();
+        if (this.listShape === RunView.shapeOf(this.list)) this.isRowFollowed = this.isRowInView();
       }, { passive: true });
-      this.listSize.observe(els.list);
-      FL.fill(this.els.prompts, els.head, els.list);
+      this.listSize.observe(this.list);
+      this.els.prompts.append(this.list);
     }
-    const { head, list } = this.listEls;
-    head.hidden = prompts.length < 2;
-    this.listEls.filter.setOptions(filters, filter);
-    this.listEls.sort.value = sort;
-    const rows = this.visiblePrompts();
+    const { list } = this;
     const scroll = list.scrollTop;
     const focused = list.contains(document.activeElement) && document.activeElement; // moving a row drops its focus
-    const empty = this.isRunning ? "Prompts show here when they finish." : prompts.length ? "No prompt matches this filter." : "No results.";
-    const onlySide = this.onlySide;
-    if (onlySide) list.replaceChildren(...this.onlyRows(onlySide).map((row) => this.onlyRowButton(row)), this.onlyCap(onlySide) || "");
-    else if (rows.length) list.replaceChildren(...rows.map((p) => this.promptRow(p)));
-    else FL.fill(list, h("p", { class: "empty" }, empty));
+    const group = (title, count, rows, extra = null, isBad = false) => [h("h3", { class: "group-title" }, h("span", { class: `truncate ${isBad ? "is-bad" : ""}` }, title), " ", h("span", { class: "muted" }, count), extra), rows];
+    // An old run has only the count of these rows.
+    const only = measure ? [] : ["a", "b"].map((side) => [side, this.onlyRows(side), run.coverage?.[`unmatched_${side}`] || 0]).filter(([, , count]) => count > 0);
+    if (!this.listHead) {
+      this.sortSelect = FL.controls.select({ label: "Sort by", cls: "is-quiet sort-select", options: [["impact", "Impact"], ["difference", "Difference"], ["id", "Prompt ID"]], value: this.state.sort, onChange: (value) => this.setSort(value) });
+      this.listHead = h("div", { class: "list-head" }, h("button", { type: "button", class: "prompt-row", "data-row": "overview", onclick: () => this.showOverview() }, h("span", { class: "prompt-title" }, "Overview")), this.sortSelect);
+    }
+    this.sortSelect.hidden = run.prompts.length < 2;
+    list.replaceChildren(this.listHead, ...[
+      this.promptGroups().map(([title, prompts]) => group(measure ? `Moved on ${title}` : title, prompts.length, prompts.map((p) => this.promptRow(p)),
+        measure && h("button", { type: "button", class: "btn btn-icon", title: "Show all prompts", "aria-label": "Show all prompts", onclick: () => this.showMoved(null) }, icon("close")), !measure && FL.explain.promptStatus(prompts[0]).tone === "bad")),
+      // The run keeps at most 200 rows of each file.
+      only.map(([side, rows, count]) => group(`Only in ${side.toUpperCase()}`, rows.length && count > rows.length ? `${rows.length} of ${count}` : count, rows.map((row) => this.onlyRowButton(row)))),
+    ].flat(Infinity));
+    this.markRow();
     list.scrollTop = scroll;
     this.followRow();
     if (focused?.isConnected) focused.focus({ preventScroll: true });
-    // The count in the bar over the prompt follows the filter and the order.
+    // The count in the bar over the prompt follows the list.
     const nav = this.els.detail.querySelector(".prompt-nav");
-    const next = this.prompt && !this.onlyRow && this.promptNav(this.prompt);
+    const next = this.prompt && this.promptNav(this.prompt);
     if (nav) nav.replaceWith(next || "");
     else if (next) this.els.detail.prepend(next);
   }
 
+  /** Mark the row of the open page. */
+  markRow() {
+    const { onlyKey, promptId } = this.state;
+    const key = onlyKey ? `only:${onlyKey}` : promptId ? `prompt:${promptId}` : "overview";
+    this.row = null;
+    for (const el of this.list.querySelectorAll(".prompt-row")) {
+      const isOpen = el.dataset.row === key;
+      if (isOpen) this.row = el;
+      el.setAttribute("aria-current", String(isOpen));
+    }
+  }
+
+  /** Mark the row of the page that opens, and bring it into view. */
+  showRow() {
+    this.isRowFollowed = true;
+    this.markRow();
+    if (this.row) this.reveal(this.row, this.list);
+  }
+
   static shapeOf(list) { return `${list.clientWidth}x${list.clientHeight}`; }
 
-  /** Whether any of the open prompt's row shows in the list. True for a list that is hidden or has no such row. */
+  /** Whether any of the open page's row shows in the list. True for a list that is hidden or has no such row. */
   isRowInView() {
-    const row = this.rows.get(this.state.promptId)?.el;
-    const list = this.listEls.list;
-    if (!row?.isConnected || !list.clientHeight) return true;
-    const [box, view] = [row.getBoundingClientRect(), list.getBoundingClientRect()];
+    if (!this.row?.isConnected || !this.list.clientHeight) return true;
+    const [box, view] = [this.row.getBoundingClientRect(), this.list.getBoundingClientRect()];
     return box.bottom > view.top && box.top < view.bottom;
   }
 
   followRow() {
-    const row = this.rows.get(this.state.promptId)?.el;
-    const list = this.listEls.list;
-    this.listShape = RunView.shapeOf(list);
-    if (this.isRowFollowed && row?.isConnected && list.clientHeight && list.scrollHeight > list.clientHeight) this.reveal(row, list);
+    this.listShape = RunView.shapeOf(this.list);
+    if (this.isRowFollowed && this.row?.isConnected && this.list.clientHeight && this.list.scrollHeight > this.list.clientHeight) this.reveal(this.row, this.list);
   }
 
   /** A row from the cache if its prompt shows the same, else a new one. */
   promptRow(p) {
     const { h, explain } = FL;
+    const mark = this.measure && FL.measures.rowMark(this.measure, p);
     const level = explain.promptLevel(p, this.run, this.state);
-    const status = explain.promptStatus(p);
-    const m = this.measureFilter !== null && this.measureOf(this.measureFilter);
-    const mark = m && FL.measures.rowMark(m, p);
-    const key = [status.key, level.key, level.klText, p.lockstep_source, mark?.textContent, mark?.className].join("|");
+    const bar = !mark && level.step > 0 && h("i", { class: "kl-bar" }, h("i", { style: { width: `${FL.insights.klFraction(level.kl) * 100}%` } }));
+    const key = [mark?.textContent, mark?.className, level.klText].join("|");
     let row = this.rows.get(p.prompt_id);
     if (row?.key !== key) {
-      row = {
-        key, el: h("button", {
-          type: "button", class: "prompt-row", "data-id": p.prompt_id, title: `${p.prompt_id}: ${explain.promptTitle(p, 400)}`, onclick: () => this.selectPrompt(p.prompt_id),
-        }, h("span", { class: "prompt-title" }, explain.promptTitle(p, 90)),
-          h("span", { class: "prompt-facts" }, this.statusBadge(p), mark, p.lockstep_source !== "none" && FL.charts.klMeter(level))),
-      };
+      row = { key, el: h("button", { type: "button", class: "prompt-row", "data-row": `prompt:${p.prompt_id}`, title: [explain.promptTitle(p, 400), level.step !== null && `${level.label}, ${level.klText}`].filter(Boolean).join("\n"), onclick: () => this.selectPrompt(p.prompt_id) },
+        h("span", { class: "prompt-title" }, explain.promptTitle(p, 90)), mark || bar) };
       this.rows.set(p.prompt_id, row);
     }
-    row.el.setAttribute("aria-current", String(p.prompt_id === this.state.promptId));
     return row.el;
   }
 
-  statusBadge(p) {
-    const { label, tone, hint } = FL.explain.promptStatus(p);
-    // Only a result that differs between the models has a color, so it stands out in a list where most rows failed in both.
-    return FL.h("span", { class: `badge is-${tone === "warn" ? "neutral" : tone}`, title: hint }, label);
-  }
-
-  /** Scroll and size reads come before the new prompt is drawn, so the browser lays out the page once, and not again for each read. */
-  selectPrompt(id, { isForced = false } = {}) {
+  selectPrompt(id) {
     if (!this.promptById(id)) return;
-    const row = this.rows.get(id)?.el;
-    if (row?.isConnected) this.reveal(row, this.listEls.list);
-    this.isRowFollowed = true;
-    const wasOnly = Boolean(this.state.onlyKey);
-    this.state.onlyKey = null;
-    if (id !== this.state.promptId || isForced || wasOnly) {
-      if (this.onlySide || !this.matches(this.promptById(id))) this.setView({ filter: "all" });
-      this.xray.cancelRequest();
-      FL.hideTip();
-      this.rows.get(this.state.promptId)?.el.setAttribute("aria-current", "false");
-      this.rows.get(id)?.el.setAttribute("aria-current", "true");
-      Object.assign(this.state, { promptId: id, pos: null, form: null });
-      this.openBlocks.clear();
-      this.isPromptOpen = false;
-      this.removedNote = null;
-      this.editing = null;
-      this.editingScore = null;
-      this.els.detail.scrollTop = 0;
+    if (id !== this.state.promptId) {
+      this.leavePrompt();
+      Object.assign(this.state, { promptId: id, onlyKey: null });
+      if (this.measure && !FL.measures.hasMoved(this.measure, id)) { this.state.measure = null; this.renderPrompts(); }
+      this.showRow();
       this.renderDetail();
       RunView.fadeIn(this.els.detail, this);
-      this.autoOpenXray();
+      this.followXray();
       if (matchMedia("(max-width: 760px)").matches) this.els.detail.scrollIntoView();
     }
     this.host.onSelect?.(id, this.isXrayOpen && this.token ? this.refOf(this.token) : null);
   }
 
+  /** Go to the next or previous row of the list. */
   stepPrompt(dir) {
-    if (this.onlySide) {
-      const rows = this.onlyRows(this.onlySide);
-      const at = rows.findIndex((row) => `${row.side}:${row.prompt_id}` === this.state.onlyKey);
-      const next = rows[at < 0 ? 0 : at + dir];
-      if (next) this.selectOnly(next);
-      return;
-    }
-    const list = this.visiblePrompts();
-    const at = list.findIndex((p) => p.prompt_id === this.state.promptId);
-    const next = list[at < 0 ? 0 : at + dir];
-    if (next) this.selectPrompt(next.prompt_id);
+    const rows = [...this.list.querySelectorAll(".prompt-row")];
+    rows[rows.indexOf(this.row) + dir]?.click();
   }
 
   // ---------------------------------------------------------------- one prompt
@@ -699,39 +589,30 @@ FL.RunView = class RunView {
     const { h, icon, explain } = FL;
     const p = this.prompt;
     const box = this.els.detail;
+    FL.hideTip();
     this.detailKey = this.currentDetailKey();
     this.tokenEls = new Map();
+    box.setAttribute("aria-label", p ? "Prompt" : this.onlyRow ? "Row of one file" : "Overview");
     this.tokenByPos = new Map((p?.lockstep_tokens || []).map((t) => [t.pos, t]));
-    this.trace = this.stream = this.momentsBox = this.stepLabel = this.hoveredPos = null;
-    const only = this.onlyRow;
-    if (only) { this.renderOnly(only); return; }
-    if (!p) {
-      FL.fill(box, h("p", { class: "empty" }, this.isRunning ? "The first result opens here." : this.run.prompts.length ? "Choose a prompt." : "Nothing to compare."));
-      return;
-    }
-    const tag = { guard: "Must keep working", target: "Should improve" }[p.tag];
-    const button = (kind, name, text, key, title = text) => h("button", {
-      type: "button", class: "btn btn-quiet", title: `${title} (${key})`, "data-form": kind, "aria-expanded": String(this.state.form === kind), onclick: (ev) => this.toggleForm(kind, ev.currentTarget),
-    }, icon(name), h("span", null, text));
-    const summary = explain.summarizePrompt(p, this.run);
-    const format = explain.formatNote(p, this.run);
-
-    const { tone, label } = summary.status;
-    FL.fill(box,
-      this.promptNav(p),
+    this.stream = this.stepLabel = null;
+    if (this.onlyRow) { this.renderOnly(this.onlyRow); return; }
+    if (!p) { this.renderOverview(); return; }
+    const button = (kind, name, text, key) => h("button", {
+      type: "button", class: "btn btn-icon", title: `${text} (${key})`, "aria-label": text, "data-form": kind, "aria-expanded": String(this.state.form === kind), onclick: (ev) => this.toggleForm(kind, ev.currentTarget),
+    }, icon(name));
+    const { status, text, note } = explain.summarizePrompt(p, this.run);
+    FL.fill(box, this.promptNav(p), h("div", { class: "page" },
       h("div", { class: "detail-head" },
-        h("h2", { class: "detail-title", title: explain.promptTitle(p, 400) }, explain.promptTitle(p, 160)), h("div", { class: "spacer" }),
-        this.isLiveHost && button("pin", "pin", "Pin", "x", "Pin to a suite file, with a check"), this.isLiveHost && button("annotate", "note", "Note", "a")),
-      h("p", { class: "detail-tags tag" }, [p.prompt_id, tag, p.category].filter(Boolean).join(" · ")),
+        h("h2", { class: "detail-title" }, explain.promptTitle(p, 160)), h("div", { class: "spacer" }),
+        this.isLiveHost && button("pin", "pin", "Pin to a suite file, with a check", "x"), this.isLiveHost && button("annotate", "note", "Add a note", "a")),
       this.state.form && this.renderForm(),
       this.annotationList(p),
-      this.needsSentence(p, summary.status) && h("div", { class: `summary is-${tone}` },
-        h("p", { class: "summary-text" }, h("span", { class: "summary-mark", role: "img", "aria-label": label, title: label }, icon(RunView.MARKS[tone])), summary.text)),
-      summary.note && h("p", { class: "notice" }, icon("alert"), summary.note),
-      this.promptBlock(p, format),
-      this.scores(p),
+      h("p", { class: "outcome" }, h("b", { class: { bad: "is-bad", good: "is-good" }[status.tone], title: status.hint }, `${status.label}.`), this.needsSentence(p, status) && ` ${text}`),
+      note && h("p", { class: "notice" }, icon("alert"), note),
+      this.promptBlock(p),
       this.answers(p),
-      this.tokens.length ? this.tokenSection(p) : h("p", { class: "hint tokens-block" }, this.run.mode === "results_diff" ? "Eval files have no token scores. Compare the models to get them." : "No token scores."));
+      this.scores(p)));
+    this.showStep();
   }
 
   /**
@@ -751,46 +632,46 @@ FL.RunView = class RunView {
       h("span", { class: "prompt-nav-count" }, `Prompt ${at + 1} of ${list.length}`), h("span", { class: "prompt-nav-title truncate" }, explain.promptTitle(p, 80)));
   }
 
-  /** Whether the outcome needs a sentence. The table of checks and measures, or the one card for two equal answers, can say it all. */
+  /** The label says it all for one card with the same answer, and where only the measures say what is better. */
   needsSentence(p, { key }) {
-    if (key === "unreliable" || p.k_samples > 1) return true;
     if (key === "same") return !this.isOneAnswer(p);
-    return !FL.explain.checkRows(p).length && !FL.measures.list(this.run).length;
+    return key !== "changed" || FL.explain.checkRows(p).length > 0 || !FL.measures.list(this.run).length;
   }
 
-  /** The whole prompt, folded. Its line also says when the chat formats differ, because that alone can change every answer. */
-  promptBlock(p, format) {
+  /** The whole prompt, its tag, and what each model read, folded. Its line says when the chat formats differ, because that alone can change every answer. */
+  promptBlock(p) {
     const { h, icon, plural } = FL;
+    const format = FL.explain.formatNote(p, this.run);
     const [a, b] = [p.rendered_prompt_a, p.rendered_prompt_b];
     const isDifferent = p.rendered_prompt_match === false && a !== null && b !== null;
     const [countA, countB] = [p.prompt_token_count_a, p.prompt_token_count_b];
     const counts = !countA && !countB ? "" : countA === countB ? plural(countA, "token") : `${countA} tokens in A, ${countB} in B`;
+    const tag = { guard: "Must keep working", target: "Should improve" }[p.tag];
     const messages = p.original_prompt?.messages || [];
     const asked = messages.length > 1 ? messages.map((m) => `${m.role}: ${m.content}`).join("\n\n") : p.prompt_text;
-    // The title above is the whole prompt.
-    if (!format && !isDifferent && !counts && FL.explain.promptTitle(p, 160) === asked.trim()) return null;
-    const text = [
+    return h("details", { class: "fold", open: this.isPromptOpen, ontoggle: (ev) => { this.isPromptOpen = ev.target.open; } },
+      h("summary", null, icon("chevron", "twist"), "Prompt", h("span", { class: "muted", title: format }, [p.prompt_id, tag, p.category, format && "different chat formats"].filter(Boolean).join(" · "))),
+      counts && h("p", { class: "hint" }, counts),
       h("pre", { class: "text-block prompt-text" }, asked),
       format && h("p", { class: "hint" }, [format, this.formatNote].filter(Boolean).join(" ")),
       isDifferent && [
         h("p", { class: "hint" }, "What each model read, with its chat tags. ", h("del", null, "Only A"), " ", h("ins", null, "Only B")),
         h("pre", { class: "text-block prompt-text" }, FL.diffText(a, b).map(([op, text]) => (op === "=" ? text : h(op === "-" ? "del" : "ins", null, text)))),
-      ],
-    ];
-    return h("details", { class: "asked", open: this.isPromptOpen, ontoggle: (ev) => { this.isPromptOpen = ev.target.open; } },
-      h("summary", null, icon("chevron", "twist"), "Full prompt", counts && h("span", { class: "tag" }, counts),
-        format && h("span", { class: "format-note", title: format }, icon("info"), "Different chat formats")), text);
-  }
-
-  sectionHead(title, help, ...controls) {
-    const { h } = FL;
-    return h("div", { class: "section-head" }, h("h3", null, title), help && FL.helpButton(help), h("div", { class: "spacer" }), controls);
+      ]);
   }
 
   // ---- answers
 
-  /** Marks help to find a small edit. On two answers that share few words they would cover almost all the text. */
-  isMarking(p) { return this.markChoices.get(p.prompt_id) ?? FL.explain.overlap(p) >= RunView.MARK_OVERLAP; }
+  /**
+   * What the answers highlight: "tokens" (how far the odds are apart), "words" (the changed words) or "off". It starts with
+   * the tokens when there are scores, and with the words when the answers are close. Marks on two answers that share few
+   * words would cover almost all the text.
+   */
+  marksOf(p) {
+    const { marks } = this.state;
+    if (marks === "words" || marks === "off" || (marks === "tokens" && this.tokens.length)) return marks;
+    return this.tokens.length ? "tokens" : FL.explain.overlap(p) >= RunView.MARK_OVERLAP ? "words" : "off";
+  }
 
   /** How one answer ended, in a few words for its header. The full sentence is the tooltip. Null if nobody knows. */
   endOf(p, key) {
@@ -818,24 +699,42 @@ FL.RunView = class RunView {
   answers(p) {
     const { h, explain } = FL;
     const [a, b] = [String(p.text_a ?? ""), String(p.text_b ?? "")];
-    const isSame = a === b;
-    const isMarking = !isSame && this.isMarking(p);
-    const runs = isMarking ? FL.diffText(a, b) : null;
-    const toggle = !isSame && h("label", { class: "switch", title: explain.overlap(p) < RunView.MARK_OVERLAP ? "Off at first, because the answers share few words" : null },
-      h("input", { type: "checkbox", role: "switch", checked: isMarking, onchange: (ev) => { this.markChoices.set(p.prompt_id, ev.target.checked); this.renderDetail(); this.els.detail.querySelector(".answers-block .switch input")?.focus({ preventScroll: true }); } }), "Highlight changes");
+    const marks = this.marksOf(p);
+    const runs = marks === "words" && a !== b ? FL.diffText(a, b) : null;
     const names = explain.names(this.run);
     const ends = { a: this.endOf(p, "a"), b: this.endOf(p, "b") };
-    const shared = this.sharedEnd(ends.a, ends.b); // said once, so the cards have room for the names
-    const card = (key, text) => h("article", { class: "answer", "aria-label": `Answer of ${this.sideWord.toLowerCase()} ${key.toUpperCase()}` },
-      h("div", { class: "answer-head" }, FL.charts.side(key), h("b", { class: "truncate", title: this.run[`model_${key}`].raw }, names[key]), !shared && ends[key] && this.endTag(ends[key], h("span", null, ends[key].short[0]), ends[key].short[1])),
-      h("div", { class: "answer-body" }, text ? this.answerText(key, text, p[`segments_${key}`], runs) : h("span", { class: "muted" }, "Empty answer")));
     const isOne = this.isOneAnswer(p);
-    const both = isOne && h("article", { class: "answer", "aria-label": "Answer of both models" },
-      h("div", { class: "answer-head" }, FL.charts.side("a"), FL.charts.side("b"), h("b", null, "Both models wrote this")),
-      h("div", { class: "answer-body" }, b ? this.answerText("b", b, p.segments_b, null) : h("span", { class: "muted" }, "Empty answers")));
-    return h("section", { class: `block answers-block ${this.tokens.length ? "" : "is-tall"}` },
-      this.sectionHead("Answers", "answers", shared && this.endTag({ kind: ends.a.kind, title: ends.a.title === ends.b.title ? ends.a.title : `A: ${ends.a.title}. B: ${ends.b.title}.` }, shared), toggle),
-      h("div", { class: `answers ${isOne ? "is-one" : ""}` }, isOne ? both : [card("a", a), card("b", b)]));
+    const body = (key, text) => (marks === "tokens" && key === this.side ? this.tokenStream(p)
+      : h("div", { class: "answer-body" }, text ? this.answerText(key, text, p[`segments_${key}`], runs) : h("span", { class: "muted" }, "Empty answer")));
+    const end = (key) => ends[key] && this.endTag(ends[key], h("span", null, ends[key].short[0]), ends[key].short[1]);
+    const card = (key, text) => h("article", { class: "answer", "aria-label": `Answer of ${this.sideWord.toLowerCase()} ${key.toUpperCase()}` },
+      h("div", { class: "answer-head" }, FL.charts.side(key), h("b", { class: "truncate", title: this.run[`model_${key}`].raw }, names[key]), end(key)), body(key, text));
+    const both = () => h("article", { class: "answer", "aria-label": "Answer of both models" },
+      h("div", { class: "answer-head" }, FL.charts.side("a"), FL.charts.side("b"), h("b", null, "Both models wrote this"), end("b")), body(this.side, b));
+    return [this.marksBar(p, marks, a !== b), h("div", { class: `answers ${isOne ? "is-one" : ""}` }, isOne ? both() : [card("a", a), card("b", b)])];
+  }
+
+  /** One line over the answers: the steps through the disagreements, how often the models agree, and what to highlight. */
+  marksBar(p, marks, isDifferent) {
+    const { h, icon, explain, insights, kl } = FL;
+    const options = [this.tokens.length && ["tokens", "Tokens", "How far apart the odds of the two models are, token by token"], isDifferent && ["words", "Words", "The words that changed"], ["off", "Off"]].filter(Boolean);
+    if (options.length < 2) return null;
+    const choose = (next) => { this.state.marks = next; this.renderDetail(); this.els.detail.querySelector(".marks-bar [aria-checked='true']")?.focus({ preventScroll: true }); };
+    const isTokens = marks === "tokens";
+    const hasSteps = isTokens && this.tokens.some((t) => this.isDisagreement(t));
+    this.stepButtons = [[-1, "Previous", "p", icon("chevron", "is-left")], [1, "Next", "n", icon("chevron")]].map(([dir, word, key, mark]) => h("button", {
+      type: "button", class: "btn btn-icon", title: `${word} disagreement (${key})`, "aria-label": `${word} disagreement`, onclick: () => this.stepDisagreement(dir),
+    }, mark));
+    const reasoning = isTokens && insights.reasoningHeadline(p);
+    const mean = insights.promptKl(p, this.state);
+    return [
+      h("div", { class: "marks-bar" },
+        hasSteps && h("div", { class: "stepper" }, this.stepButtons[0], this.stepButtons[1], this.stepLabel = h("span", { "aria-live": "polite", title: "Tokens where the models put different tokens first" })),
+        isTokens && h("span", { class: "muted" }, explain.agreement(p).text, mean !== null && `, KL ${kl(mean)}`), isTokens && FL.helpButton("lockstep"),
+        h("div", { class: "spacer" }),
+        reasoning && h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: this.state.skipThink, onchange: (ev) => { this.state.skipThink = ev.target.checked; this.renderDetail(); this.els.detail.querySelector(".marks-bar .switch input")?.focus({ preventScroll: true }); } }), "Skip reasoning"),
+        h("span", { class: "muted" }, "Highlight"), FL.segmented("Highlight", options, marks, choose)),
+      reasoning && FL.charts.headline(reasoning)];
   }
 
   /** The text of one answer, with changed words marked and its reasoning folded. */
@@ -904,127 +803,40 @@ FL.RunView = class RunView {
 
   // ---- checks and measures
 
-  /** One table: what passed or failed, then the value of each measure, for A and B. Null when there is neither. */
+  /** One table: what passed or failed, then the value of each measure, for A and B. Null when the sentence above says it all. */
   scores(p) {
     const { h, icon, explain, charts } = FL;
     const checks = explain.checkRows(p);
     const measures = FL.measures.rows(this, p);
-    if (!checks.length && !measures.length) return null;
+    if (checks.length < 2 && !measures.length) return null;
     const cell = (passed, length) => h("td", null, passed === null ? h("span", { class: "muted" }, "not run")
       : h("span", { class: `check ${passed ? "is-good" : "is-bad"}` }, icon(passed ? "check" : "close"), passed ? "Pass" : "Fail", length && h("span", { class: "muted" }, length)));
     const head = (key) => h("th", { scope: "col" }, charts.side(key), h("span", { class: "sr" }, `${this.sideWord} ${key.toUpperCase()}`));
     const title = checks.length && measures.length ? "Checks and measures" : checks.length ? "Checks" : "Measures";
-    return h("section", { class: "block scores-block", "aria-label": title },
-      h("table", { class: "scores" },
-        h("thead", null, h("tr", null, h("th", { scope: "col" }, title), head("a"), head("b"))),
-        h("tbody", null,
-          checks.map((row) => h("tr", { title: [row.name, row.detail].filter(Boolean).join(": ") }, h("th", { scope: "row" }, row.asks), cell(row.a, row.length_a), cell(row.b, row.length_b))),
-          measures)));
+    return h("table", { class: "scores" },
+      h("thead", null, h("tr", null, h("th", { scope: "col" }, title), head("a"), head("b"))),
+      h("tbody", null,
+        checks.map((row) => h("tr", { title: [row.name, row.detail].filter(Boolean).join(": ") }, h("th", { scope: "row" }, row.asks), cell(row.a, row.length_a), cell(row.b, row.length_b))),
+        measures));
   }
 
   // ---- tokens
 
-  tokenSection(p) {
-    const { h, icon, charts, explain, insights, kl } = FL;
-    const { skipThink } = this.state;
-    const { tokens } = this;
-    const steps = tokens.filter((t) => this.isDisagreement(t)).length;
-    const reasoning = insights.reasoningHeadline(p);
-    const mean = explain.promptLevel(p, this.run, this.state);
-    const [writer, other] = this.side === "a" ? ["A", "B"] : ["B", "A"];
-    const levels = new Set(tokens.map((t) => this.levelOf(t).step));
-    // Flat bars would only look like a fault, and one bar is not a chart. The text above says what changed.
-    const isFlat = tokens.length < 2 || (levels.size === 1 && levels.has(0));
-
-    this.trace = isFlat ? null : charts.klTrace(p, {
-      selectedPos: this.state.pos, skipThink, levelOf: (t) => this.levelOf(t),
-      onHover: (t, rect) => { this.hoverToken(t.pos); RunView.showCard(this.tokenCard(t), rect); },
-      onLeave: () => { this.hoverToken(null); FL.hideTip(); },
-      onPick: (t) => { FL.hideTip(); this.openToken(this.refOf(t)); },
-    });
-    this.stream = h("div", {
-      class: "stream", tabindex: 0, role: "group",
-      "aria-label": `Tokens that model ${writer} wrote. Use the left and right arrow keys to move, and Enter to open the X-ray.`,
+  /** The answer as its tokens. The color is the difference, a click opens the X-ray, and a line under a token is a disagreement. */
+  tokenStream(p) {
+    this.stream = FL.h("div", {
+      class: `answer-body stream is-from-${this.side}`, tabindex: 0, role: "group",
+      "aria-label": `Tokens that model ${this.side.toUpperCase()} wrote. Use the left and right arrow keys to move, and Enter to open the X-ray.`,
     }, this.streamNodes(p));
     this.wireStream(this.stream);
-    this.momentsBox = h("div", { class: "moments" });
-    this.wireMoments(this.momentsBox);
-
-    // One key for the chart and the text, next to the chart, because both use the same colors.
-    const legend = h("div", { class: "legend" },
-      [[2, "is-moderate", "Noticeable"], [3, "is-large", "Strong"]]
-        .filter(([step]) => levels.has(step)).map(([, cls, text]) => h("span", { class: "legend-item", title: `${text} difference in the odds for the next token` }, h("i", { class: `swatch tok ${cls}` }), text)),
-      levels.has(null) && h("span", { class: "legend-item" }, h("i", { class: "swatch tok is-unknown" }), "Not measured"),
-      steps > 0 && [
-        h("span", { class: "legend-item", title: `The models put different tokens first. In the text, ${other}'s first choice shows in small type above the token.` }, h("i", { class: "swatch is-flip-tick" }), "Disagreement")]);
-    const scale = `Each bar is one token. In a narrow chart, one bar can stand for a few tokens next to each other and shows the largest. The height is the KL on a square-root scale, full at KL ${insights.KL_FULL}. The dashed lines mark KL 1 and the tallest bar.`;
-
-    this.stepButtons = [[-1, "Previous", "p", icon("chevron", "is-left")], [1, "Next", "n", icon("chevron")]].map(([dir, word, key, mark]) => h("button", {
-      type: "button", class: "btn btn-icon", title: `${word} disagreement (${key})`, "aria-label": `${word} disagreement`, onclick: () => this.stepDisagreement(dir),
-    }, mark));
-    const node = h("section", { class: `block tokens-block is-from-${this.side}` },
-      this.sectionHead(["Token agreement ", h("span", { class: "agreement" }, explain.agreement(p).text, mean.kl !== null && h("span", { class: "muted", title: `${mean.label}. ${mean.detail}` }, ` · KL ${kl(mean.kl)}`))], "lockstep",
-        reasoning && h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: skipThink, onchange: (ev) => this.setView({ skipThink: ev.target.checked }) }), "Skip reasoning"),
-        steps > 0 && h("div", { class: "stepper" },
-          this.stepButtons[0],
-          this.stepLabel = h("span", { "aria-live": "polite", title: "Tokens where the models put different tokens first" }),
-          this.stepButtons[1])),
-      reasoning && charts.headline(reasoning),
-      h("div", { class: "trace" }, h("div", { class: "trace-head", title: this.trace ? scale : null }, legend, h("span", { class: "hint xray-hint" }, "Click a token to X-ray it")), this.trace),
-      this.momentsBox,
-      this.stream);
-    this.renderMoments();
-    this.showStep();
-    return node;
+    return this.stream;
   }
 
-  /** Light one token in the text and in the chart, or none. */
-  hoverToken(pos) {
-    if (pos === this.hoveredPos) return;
-    this.tokenEls?.get(this.hoveredPos)?.classList.remove("is-hover");
-    this.hoveredPos = pos;
-    this.tokenEls?.get(pos)?.classList.add("is-hover");
-    this.trace?.light(pos);
-  }
-
-  wireMoments(box) {
-    box.addEventListener("pointerover", (ev) => {
-      const el = ev.target.closest?.(".moment");
-      this.hoverToken(el ? Number(el.dataset.pos) : null);
-    });
-    box.addEventListener("pointerleave", () => this.hoverToken(null));
-  }
-
-  /** The tokens to open first, so nobody has to find the X-ray by chance. */
-  renderMoments() {
-    const { h, icon, explain, insights } = FL;
-    if (!this.momentsBox) return;
-    const list = insights.moments(this.prompt, this.run, 4, this.state);
-    if (!list.length) {
-      const top = explain.rankedTokens(this.prompt, this.run)[0];
-      FL.fill(this.momentsBox, top && h("p", { class: "calm" }, "No big differences",
-        h("button", { type: "button", class: "btn calm-open", "data-pos": top.token.pos, onclick: (ev) => this.openToken(top.ref, { anchor: ev.currentTarget }) }, icon("layers"), `Inspect token ${top.token.pos + 1}`)));
-      this.markMoment();
-      return;
-    }
-    /** What a click does. An icon marks the tokens whose layers are saved. */
-    const action = (entry) => (entry.isReady ? "Layer details saved — click to inspect" : this.canCompute ? "Load layers" : "Show the odds");
-    FL.fill(this.momentsBox,
-      h("div", { class: "moment-list", role: "group", "aria-label": list[0].isFirst ? "First disagreement and biggest differences" : "Biggest differences" }, list.map((entry) => {
-        const { token: t, change, isFirst } = entry;
-        // The first disagreement leads, marked as such. The others are in order of KL.
-        const rank = isFirst ? "First" : `#${list.filter((e) => !e.isFirst).indexOf(entry) + 1}`;
-        const what = isFirst ? "First disagreement" : entry.level.label;
-        // Two forms: A's first choice → B's, or one first choice for both with the odds of each. The arrow means one thing.
-        const [pa, pb, name] = [explain.percent(t.top1_prob_a), explain.percent(t.top1_prob_b), explain.tokenName];
-        const pair = change === "flip" ? [FL.tokenChip(t.top1_text_a), h("span", { class: "muted" }, "→"), FL.tokenChip(t.top1_text_b)] : [FL.tokenChip(t.top1_text_a), h("span", { class: "tag" }, `A ${pa} · B ${pb}`)];
-        const form = change === "flip" ? `A put ${name(t.top1_text_a)} first, B put ${name(t.top1_text_b)} first.` : `Both put ${name(t.top1_text_a)} first, A with ${pa} and B with ${pb}.`;
-        return h("button", {
-          type: "button", class: `moment ${isFirst ? "is-first" : ""}`, "aria-label": `Token ${t.pos + 1}. ${what}. ${insights.plainText(entry.headline)} ${entry.level.klText}. ${action(entry)}.`,
-          title: `Token ${t.pos + 1}: ${what.toLowerCase()}, ${entry.level.klText}. ${form} ${action(entry)}.`, "data-pos": t.pos,
-          "aria-current": String(this.isXrayOpen && t.pos === this.state.pos), onclick: (ev) => this.openToken(entry.ref, { anchor: ev.currentTarget }),
-        }, h("span", { class: "moment-rank" }, rank), h("span", { class: "moment-pair" }, pair));
-      })));
+  /** Show the tokens, for a shortcut or a link that goes to one. */
+  showTokens() {
+    if (this.stream || !this.tokens.length) return;
+    this.state.marks = "tokens";
+    this.renderDetail();
   }
 
   streamNodes(p) {
@@ -1045,15 +857,13 @@ FL.RunView = class RunView {
   }
 
   tokenNode(t) {
-    const { h, tokenText } = FL;
-    const { level, change } = { level: this.levelOf(t), change: FL.insights.change(t) };
-    const shown = t.token_text ? t.token_text.replace(/\n/g, "↵\n") : "∅";
-    const cut = shown.includes("\n") ? shown.indexOf("\n") : shown.length; // a <ruby> cannot hold a line break
-    const isMuted = this.state.skipThink && t.segment === "think";
-    const hasAlt = change === "flip" && !isMuted;
-    const el = h("span", {
-      class: ["tok", !isMuted && level.tintClass, hasAlt && "has-alt", t.pos === this.state.pos && "is-cursor"].filter(Boolean).join(" "), "data-pos": t.pos,
-    }, hasAlt ? h("span", { class: "alt" }, h("ruby", null, shown.slice(0, cut), h("rt", null, RunView.clip(tokenText(this.side === "a" ? t.top1_text_b : t.top1_text_a))))) : shown.slice(0, cut));
+    const { h } = FL;
+    const tint = this.state.skipThink && t.segment === "think" ? "" : this.levelOf(t).tintClass;
+    const isFlip = this.isDisagreement(t);
+    // A line break shows a sign only where there is something to see on it. An empty token always needs one.
+    const shown = t.token_text ? (tint || isFlip ? t.token_text.replace(/\n/g, "↵\n") : t.token_text) : "∅";
+    const cut = shown.includes("\n") ? shown.indexOf("\n") : shown.length;
+    const el = h("span", { class: ["tok", tint, isFlip && "is-flip", t.pos === this.state.pos && "is-cursor"].filter(Boolean).join(" "), "data-pos": t.pos }, shown.slice(0, cut));
     this.tokenEls.set(t.pos, el);
     // The line break and what follows it stay outside the box, so its fill and ring sit on one line.
     return cut < shown.length ? [el, shown.slice(cut)] : el;
@@ -1069,13 +879,12 @@ FL.RunView = class RunView {
     };
     stream.addEventListener("pointerover", (ev) => {
       const [t, el, pos] = tokenAt(ev);
-      if (!t) { hoveredPos = null; this.hoverToken(null); FL.hideTip(); return; }
+      if (!t) { hoveredPos = null; FL.hideTip(); return; }
       if (pos === hoveredPos) return;
       hoveredPos = pos;
-      this.hoverToken(pos);
       RunView.showCard(this.tokenCard(t), el.getClientRects()[0] || el.getBoundingClientRect());
     });
-    stream.addEventListener("pointerleave", () => { hoveredPos = null; this.hoverToken(null); FL.hideTip(); });
+    stream.addEventListener("pointerleave", () => { hoveredPos = null; FL.hideTip(); });
     stream.addEventListener("click", (ev) => {
       const [t] = tokenAt(ev);
       if (!t || String(getSelection())) return; // the user selected text to copy it
@@ -1280,6 +1089,7 @@ FL.RunView = class RunView {
   // ---------------------------------------------------------------- selected token
 
   setToken(pos, { reveal = false, card = false } = {}) {
+    this.showTokens();
     this.tokenEls.get(this.state.pos)?.classList.remove("is-cursor");
     this.state.pos = pos;
     const t = this.token;
@@ -1291,10 +1101,11 @@ FL.RunView = class RunView {
     }
     const el = this.tokenEls.get(pos);
     el.classList.add("is-cursor");
-    this.trace?.select(pos);
     this.showStep();
-    this.markMoment();
-    if (reveal) this.reveal(el, this.els.detail);
+    if (reveal) {
+      if (this.stream.scrollHeight > this.stream.clientHeight) this.reveal(el, this.stream);
+      this.reveal(el, this.els.detail);
+    }
     if (card) RunView.showCard(this.tokenCard(t), el.getClientRects()[0]);
     if (this.isXrayOpen) this.xray.follow();
   }
@@ -1309,13 +1120,6 @@ FL.RunView = class RunView {
     // Only as far as needed, so the rest of the pane moves as little as it can.
     if (box.top < view.top + 24) pane.scrollTop -= view.top + 24 - box.top;
     else if (box.bottom > view.bottom - 24) pane.scrollTop += Math.min(box.bottom - view.bottom + 24, box.top - view.top - 24);
-  }
-
-  /** Mark the token that the X-ray shows. A button that would open that same token again hides. */
-  markMoment() {
-    const isShown = (el) => this.isXrayOpen && Number(el.dataset.pos) === this.state.pos;
-    for (const el of this.momentsBox?.querySelectorAll(".moment") || []) el.setAttribute("aria-current", String(isShown(el)));
-    for (const el of this.momentsBox?.querySelectorAll(".calm-open") || []) el.hidden = isShown(el);
   }
 
   /** The label between the arrows, and the arrows themselves, off where there is no next or previous disagreement. */
@@ -1356,6 +1160,7 @@ FL.RunView = class RunView {
   }
 
   stepToken(dir) {
+    this.showTokens();
     const shown = this.tokens.filter((t) => this.tokenEls.has(t.pos));
     const at = shown.findIndex((t) => t.pos === this.state.pos);
     const next = shown[at < 0 ? 0 : Math.min(shown.length - 1, Math.max(0, at + dir))];
@@ -1398,7 +1203,6 @@ FL.RunView = class RunView {
     panel.classList.remove("is-leaving");
     panel.removeAttribute("style");
     this.isXrayOpen = isOpen;
-    if (isOpen) this.lastOpened = "xray";
     this.xray.skipFade = isOpen; // the panel has its own fade in, so its content does not fade again
     this.root.classList.toggle("has-xray", isOpen);
     if (box) {
@@ -1414,25 +1218,23 @@ FL.RunView = class RunView {
     }
     if (isInView) pane.scrollTop += anchor.getBoundingClientRect().top - (anchorTop ?? top);
     this.host.onXray?.(isOpen);
-    if (!isOpen) this.markMoment();
   }
 
-  /** Open the X-ray for a token, such as "g2.b.t0". Its odds show at once. Its layers load if they are not saved. */
   /**
-   * `anchor` is what the user clicked, such as a chip. It stays where it is while the panel opens, and the token text
-   * scrolls only as far as needed. Closing the panel puts it back, unless the user scrolled in between.
+   * Open the X-ray for a token, such as "g2.b.t0". Its odds show at once. Its layers load if they are not saved. The
+   * token stays where it is while the panel opens. Closing the panel puts it back, unless the user scrolled in between.
    */
-  openToken(ref, { anchor = null } = {}) {
+  openToken(ref) {
     const [, promptId, side, pos] = String(ref).match(/^(.+)\.([ab])\.t(\d+)$/) || [];
     const prompt = this.promptById(promptId);
     if (!prompt?.lockstep_tokens?.some((t) => t.pos === Number(pos)) || (prompt.lockstep_source === "a" ? "a" : "b") !== side) return;
     const wasOpen = this.isXrayOpen;
     if (!wasOpen) {
       this.xrayReturn = RunView.focusTarget(document.activeElement, this.els.detail, ".stream");
-      RunView.canAutoOpen = true; // opened again by the user, so it may open by itself again
     }
     if (promptId !== this.state.promptId) this.selectPrompt(promptId);
-    const place = anchor?.isConnected ? anchor : this.tokenEls?.get(Number(pos));
+    this.showTokens();
+    const place = this.tokenEls.get(Number(pos));
     if (!wasOpen) this.xrayPlace = place && { el: place, top: place.getBoundingClientRect().top };
     this.setXrayOpen(true, place);
     this.setToken(Number(pos), { reveal: true });
@@ -1441,19 +1243,12 @@ FL.RunView = class RunView {
     if (!this.internalsOf(ref)) this.xray.load();
   }
 
-  /**
-   * After the prompt changed: show its most important token. On a wide window, a prompt with saved layers opens the
-   * panel by itself. This never starts a computation.
-   */
-  autoOpenXray() {
-    const ranked = this.tokens.length ? FL.explain.rankedTokens(this.prompt, this.run) : [];
-    const ready = ranked.find((entry) => entry.isReady);
-    const entry = this.firstToken(ranked);
-    // Only where the panel fits next to the prompt list, so opening it by itself never hides or covers anything.
-    const canOpen = RunView.canAutoOpen && ready && this.root.clientWidth >= RunView.PANES.three;
-    if (!entry || !(this.isXrayOpen || canOpen)) { this.setXrayOpen(false); return; }
-    this.setXrayOpen(true);
-    this.setToken(entry.token.pos);
+  /** While the X-ray is open, it follows to the first token of the next prompt. It never opens by itself. */
+  followXray() {
+    if (!this.isXrayOpen) return;
+    const entry = this.tokens.length ? this.firstToken() : null;
+    if (entry) this.setToken(entry.token.pos);
+    else this.setXrayOpen(false);
   }
 
   /** The token to show first: where the models first disagree, else the one with saved layers, else the most different. */
@@ -1462,10 +1257,9 @@ FL.RunView = class RunView {
     return FL.insights.firstDisagreement(this.prompt, this.run, this.state) || ranked.find((entry) => entry.isReady) || ranked[0];
   }
 
-  /** Close the panel for the user. It does not open by itself again, also not for other runs. Returns false if it was closed. */
+  /** Close the panel for the user. Returns false if it was closed. */
   closeXray() {
     if (!this.isXrayOpen) return false;
-    RunView.canAutoOpen = false;
     this.xray.cancelRequest();
     this.xray.rebranch = null;
     const isLost = this.els.xray.contains(document.activeElement) || document.activeElement === document.body;
@@ -1499,6 +1293,7 @@ FL.RunView = class RunView {
     if (this.tokens.length) add(this.isXrayOpen ? "Close X-ray" : "Open X-ray", () => this.toggleXray(), "", "i");
     if (this.isLiveHost && !this.isRunning && this.host.onRerunRegressions && prompts.some((p) => p.check_delta === "pass->fail")) add("Re-run regressions", () => this.host.onRerunRegressions(runId));
     if (this.isLiveHost && !this.isRunning && this.host.onEditRun && this.run.mode === "gpu_diff") add("Run again", () => this.host.onEditRun(runId));
+    add("Overview", () => this.showOverview());
     // `search` has the whole prompt, because the shown text is cut.
     for (const p of prompts) {
       const messages = (p.original_prompt?.messages || []).map((m) => m.content);
@@ -1507,17 +1302,8 @@ FL.RunView = class RunView {
     return list;
   }
 
-  /** The least width of the headline next to the counts. */
-  static TITLE_MIN = 480;
-
-  /** Widths of the run pane that hold the prompt list, the prompt and the X-ray, or the prompt and the X-ray. As in run.css. */
-  static PANES = { three: 1060, two: 800 };
-
   /** The model pair that the server has in memory, as far as this page knows. See `isWarm`. */
   static warmPair = null;
-
-  /** Until the user closes the X-ray panel. Each run has its own view, so this is shared and lasts until the window closes. */
-  static canAutoOpen = true;
 
   /**
    * Where the focus goes back to when a form or a panel closes: `el` while it is on the page, else what `selector`
@@ -1533,15 +1319,9 @@ FL.RunView = class RunView {
     next?.focus({ preventScroll: true });
   }
 
-  /** At most `max` characters. A long token above the text would push the words under it apart. The hover card has all of it. */
-  static clip(text, max = 10) {
-    const chars = Array.from(text);
-    return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : text;
-  }
-
   /**
-   * The hover card of a token, under `rect` when it fits there, so it does not cover the chart and the list
-   * above the text. Above it when there is no room below.
+   * The hover card of a token, under `rect` when it fits there, so it does not cover the
+   * text before it. Above it when there is no room below.
    */
   static showCard(content, rect) {
     FL.showTip(content, { left: rect.left, top: -Infinity, bottom: rect.bottom });
@@ -1614,9 +1394,6 @@ FL.RunView = class RunView {
     no_loop: { label: "Stops by itself" },
   };
 
-  /** Icon for each tone of an outcome. */
-  static MARKS = { bad: "alert", warn: "alert", good: "check", change: "changed", neutral: "equal" };
-
   /** Below this share of common words, the changed words are not marked at first. */
   static MARK_OVERLAP = 0.25;
 
@@ -1634,12 +1411,11 @@ FL.RunView = class RunView {
     const isForm = FL.isTyping(ev.target);
     const isControl = ev.target.closest?.("button, summary, a, input");
     const act = {
-      // The last thing that opened closes first: the editor of a score, the Try token form, a form, then a story panel or the X-ray.
-      Escape: (this.editingScore || this.xray.rebranch || this.state.form || this.openPanel || this.isXrayOpen) && (() => {
+      // The last thing that opened closes first: the editor of a score, the Try token form, a form, then the X-ray.
+      Escape: (this.editingScore || this.xray.rebranch || this.state.form || this.isXrayOpen) && (() => {
         if (this.editingScore) { FL.measures.editScore(this, null); return; }
         if (this.xray.closeRebranch()) return;
         if (this.state.form) this.toggleForm(this.state.form);
-        else if (this.openPanel && (this.lastOpened === "panel" || !this.isXrayOpen)) this.setPanel(null, this.openPanel);
         else this.closeXray();
       }),
       j: () => this.stepPrompt(1), k: () => this.stepPrompt(-1),

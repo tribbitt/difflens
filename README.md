@@ -31,9 +31,10 @@ Windows does not work yet. [docs/windows.md](docs/windows.md) lists what is miss
 
 1. Pick Model A, the baseline, and Model B, the one you want to test. The list has the models of your last runs, your Hugging Face
    cache, and other checkpoints next to them. You can also type a folder or a Hugging Face name.
-2. Read the Setup card. It checks the files before any weights load, and says what can make the comparison misleading, such as
+2. Read Setup. It checks the files before any weights load, and says what can make the comparison misleading, such as
    two different chat formats.
-3. Press Compare. The prompts that got worse come first.
+3. Press Compare. The overview says what changed, and the list has the prompts that got worse first. In an answer, the color shows
+   where the models part. Click a token to see why.
 
 If you have no models yet, the page offers two small ones to try (540 MB together). Any other model from Hugging Face works, too: type
 its name, such as `HuggingFaceTB/SmolLM2-135M`.

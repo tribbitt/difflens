@@ -257,17 +257,28 @@ test("the instructions for an agent name the run and the two commands, and loop 
   assert.match(text, /"remaining" is 0/);
 });
 
-test("the page says it when two equal answers ended in two ways, and the table of checks says the rest", () => {
+test("a prompt says its outcome in a sentence, unless its label or the one card says it all", () => {
   const view = (p, run = {}) => Object.assign(Object.create(FL.RunView.prototype), { run: { mode: "results_diff", prompts: [p], measures: [], ...run } });
   const needs = (p, run) => view(p, run).needsSentence(p, FL.explain.promptStatus(p));
   const same = { prompt_id: "p1", text_a: "4", text_b: "4", stop_reason_a: "eos", stop_reason_b: "eos", lockstep_source: "none" };
   assert.equal(needs(same), false, "one card says that both wrote this");
   assert.equal(needs({ ...same, stop_reason_b: "max_tokens" }), true, "two cards with the same text");
+  assert.equal(needs({ ...same, text_b: "five" }), true, "no check and no measure");
+  assert.equal(needs({ ...same, text_b: "five" }, { measures: [{ name: "words" }] }), false, "the measures say which is better");
   const check = (passed) => [{ name: "max_length", passed, detail: `len=${passed ? 12 : 812}` }];
   const long = { ...same, text_b: "five", check_delta: "pass->fail", checks_a: check(true), checks_b: check(false), original_prompt: { checks: [{ type: "max_length", value: 500 }] } };
-  assert.equal(needs(long), false);
+  assert.equal(needs(long), true);
   const [row] = plain(FL.explain.checkRows(long));
   assert.deepEqual([row.length_a, row.length_b], ["12", "812"], "the table shows by how much");
-  assert.equal(needs({ ...long, k_samples: 4 }), true, "how many tries passed is not in the table");
-  assert.equal(needs({ ...same, text_b: "five" }), true, "no check and no measure");
+});
+
+test("the list groups the prompts by outcome with the worst first, or by one measure", () => {
+  const prompt = (id, check_delta, triage_score, text_b = "b") => ({ prompt_id: id, prompt_text: id, text_a: "a", text_b, check_delta, triage_score });
+  const prompts = [prompt("p1", "fail->fail", 9), prompt("p2", "pass->pass", 1, "a"), prompt("p10", "pass->fail", 2), prompt("p3", "pass->fail", 2), prompt("p4", "pass->fail", 5), prompt("p5", "fail->pass", 7)];
+  const words = { name: "words", kind: "number", values: { p1: { a: 3, b: 1, change: "worse" }, p2: { a: 1, b: 1, change: "same" }, p5: { a: 1, b: 9, change: "better" }, p4: { a: 9, b: 1, change: "worse" } } };
+  const view = Object.assign(Object.create(FL.RunView.prototype), { run: { prompts, measures: [words] }, state: { measure: null } });
+  const ids = () => plain(view.promptGroups().map(([title, list]) => [title, list.map((p) => p.prompt_id)]));
+  assert.deepEqual(ids(), [["Regressed", ["p4", "p3", "p10"]], ["Fixed", ["p5"]], ["Both failed", ["p1"]], ["Same", ["p2"]]]);
+  view.state.measure = "words";
+  assert.deepEqual(ids(), [["words", ["p4", "p1", "p5"]]], "the larger change first, and no prompt that stayed the same");
 });
