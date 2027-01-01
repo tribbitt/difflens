@@ -121,7 +121,7 @@
 @container answer (max-width: 300px) { .answer-end:not(.is-bad) span { display: none; } }
 .answer-body { flex: 1; min-height: 40px; padding: var(--s3) 0 var(--s1); overflow: auto;
   /* A shade at the bottom while there is more to scroll to. */
-  background: linear-gradient(transparent, var(--bg-window) 70%) bottom / 100% 32px no-repeat local, linear-gradient(transparent, var(--line)) bottom / 100% 16px no-repeat scroll;
+  background: linear-gradient(transparent, var(--bg-window) 60%) left bottom -1px / 100% 34px no-repeat local, linear-gradient(transparent, var(--line)) bottom / 100% 16px no-repeat scroll;
   font: var(--fs-body)/21px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 :is(.answer-body, .prompt-text) :is(del, ins) { padding: 1px 0; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
 /* The tint alone is too faint to find a change, so an underline in the model's color marks it too. */
@@ -193,6 +193,7 @@
 /* Fill is the difference, and a line under a token is a disagreement. A ring is the selected token. Most tokens of a normal run have no fill. */
 /* Isolated, so right-to-left tokens stay in the order they were written. */
 .tok { padding: 2px 0; cursor: pointer; border-radius: 2px; unicode-bidi: isolate; }
+.tok.is-small { background: var(--heat-1); color: var(--on-heat); }
 .tok.is-moderate { background: var(--heat-2); color: var(--on-heat); }
 .tok.is-large { background: var(--heat-3); color: var(--on-heat); }
 .tok.is-unknown { background: repeating-linear-gradient(135deg, var(--line-strong) 0 1px, transparent 1px 5px); }

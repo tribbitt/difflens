@@ -50,7 +50,7 @@ FL.charts = (() => {
   function tokenLabels(tokenA, tokenB, max = 22) {
     const same = tokenName(tokenA) === tokenName(tokenB);
     const label = (token) => {
-      const text = same ? `"${FL.tokenText(token)}"` : tokenName(token).replace(/^the stop token .*/, "the stop token");
+      const text = same ? `"${FL.tokenText(token)}"` : tokenName(token).replace(/^the EOS token .*/, "the EOS token");
       return text.length > max ? `${text.slice(0, max - 2)}…${text.endsWith("\"") ? "\"" : ""}` : text;
     };
     return [label(tokenA), label(tokenB)];
@@ -84,18 +84,17 @@ FL.charts = (() => {
    */
   function choicesTable(view, { isCompact = false, action, restAction } = {}) {
     if (!view.isValid) return null;
-    // The engine rounds to six digits, so 0 means "very small".
-    const small = (p) => (p < 1e-4 ? "<0.01%" : pct(p));
+    const { percent } = FL.explain;
     const odds = (key, p, limit, isTop) => h("span", { class: `odds is-${key} ${isTop ? "is-top" : ""}`, role: "cell" },
       h("i", { class: "odds-track" }, h("i", { style: { width: `${(p ?? 0) * 100}%` } })),
-      h("span", null, p !== null ? small(p) : limit < 1e-4 ? "<0.01%" : `<${pct(limit)}`));
+      h("span", null, p !== null ? percent(p) : `<${percent(limit).replace("<", "")}`));
     const head = (key) => h("span", { class: "odds-head", role: "columnheader" }, side(key), `Model ${key.toUpperCase()}`);
-    return h("div", { class: `choices ${isCompact ? "is-compact" : ""} ${action ? "has-action" : ""}`, role: "table", "aria-label": `Odds of the next token in each model. ${plainText(view.headline)}` },
-      h("div", { class: "choice-row is-head", role: "row" }, h("span", { role: "columnheader" }, "Next token"), head("a"), head("b"), action && h("span", { role: "columnheader" }, "Try")),
+    return h("div", { class: `choices ${isCompact ? "is-compact" : ""} ${action ? "has-action" : ""}`, role: "table", "aria-label": `Next-token probabilities of each model. ${plainText(view.headline)}` },
+      h("div", { class: "choice-row is-head", role: "row" }, h("span", { role: "columnheader" }, "Next token"), head("a"), head("b"), action && h("span", { role: "columnheader" }, "Rebranch")),
       view.rows.map((r) => h("div", { class: `choice-row ${r.isTopA || r.isTopB ? "is-pick" : ""}`, role: "row" },
         h("span", { class: "choice-token", role: "cell" }, FL.tokenChip(r.text), r.isWritten && !r.isTopA && !r.isTopB && h("span", { class: "tag" }, "written")),
         odds("a", r.probA, view.limitA, r.isTopA), odds("b", r.probB, view.limitB, r.isTopB), action && action(r))),
-      h("div", { class: "choice-row is-rest", role: "row" }, h("span", { role: "cell" }, "All others"), odds("a", view.restA), odds("b", view.restB), action && (restAction || h("span"))));
+      h("div", { class: "choice-row is-rest", role: "row" }, h("span", { role: "cell" }, "Tail mass"), odds("a", view.restA), odds("b", view.restB), action && (restAction || h("span"))));
   }
 
   // ---------------------------------------------------------------- layer charts
@@ -216,7 +215,7 @@ FL.charts = (() => {
   function splitMark(view, above, { x, pad, height, width }) {
     if (view.split < 0) return null;
     const at = x(view.split);
-    const text = `Split at L${view.splitLayer}`;
+    const text = `Inflection at L${view.splitLayer}`;
     const half = textWidth(text) / 2;
     const center = Math.min(width - half, Math.max(at, pad.l + textWidth(above) + 8 + half));
     const isAbove = center - half <= at && center - half >= pad.l + textWidth(above) + 8;

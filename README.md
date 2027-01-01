@@ -31,8 +31,10 @@ Windows does not work yet. [docs/windows.md](docs/windows.md) lists what is miss
 
 1. Pick Model A, the baseline, and Model B, the one you want to test. The list has the models of your last runs, your Hugging Face
    cache, and other checkpoints next to them. You can also type a folder or a Hugging Face name.
-2. Read Preflight. It checks the files before any weights load, and surfaces blocking errors, confounders (such as two different chat templates), and training warnings.
-3. Press Compare. The overview summarizes what changed, and the prompt list ranks regressions and high-divergence prompts first. In an answer, the highlight shows token-level KL divergence in nats. Click any token to inspect its top-k probabilities, rebranch, or open opt-in internals.
+2. Read Preflight. It checks the files before any weights load, and says what can make the comparison misleading, such as
+   two different chat templates.
+3. Press Compare. The overview says what changed, and the list has the prompts that got worse first. In an answer, the color is the
+   KL at each token. Click a token for its top-k probabilities, and to rebranch from it.
 
 If you have no models yet, the page offers two small ones to try (540 MB together). Any other model from Hugging Face works, too: type
 its name, such as `HuggingFaceTB/SmolLM2-135M`.
@@ -89,7 +91,9 @@ that fails an answer that repeats itself or hits the token limit. To keep a prom
 
 ## Custom evaluation metrics
 
-A check is binary pass/fail. A **metric** assigns each answer a number, a yes/no value, or a category label, and compares Model A and Model B with paired BCa bootstrap 95% confidence intervals, exact Wilcoxon / McNemar $p$-values, and Benjamini-Hochberg FDR $q$-values. Press **Add metric** in a run, or use `difflens metric` (`difflens measure` remains supported as an alias). Models do not re-run.
+A check is only pass or fail. A **metric** gives each answer a number, a yes or no, or a label, and shows how the two models compare
+on it. You choose what it looks for, and which direction is better, if any. DiffLens says "better" or "worse" only when a paired test
+over the prompts is significant. Press **Add metric** in a run, or use the terminal. The models do not run again.
 
 Rule-based metrics score immediately:
 

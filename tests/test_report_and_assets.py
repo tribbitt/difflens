@@ -46,9 +46,9 @@ def test_export_html_self_contained_and_escaped(tmp_path: Path) -> None:
 
     # Key UI / visualization elements present
     assert '"Regressed"' in html  # the filter of the prompt list
-    assert "Gap between the models" in html  # delta logit lens
-    assert "Layer differences" in html  # block-level DLA
-    assert "Internal state" in html  # residual stream shift
+    assert "Delta logit lens" in html
+    assert "Block DLA" in html
+    assert "Residual drift" in html
 
 
 def test_web_assets_served_offline_safe_and_shared_with_report(tmp_path: Path) -> None:
