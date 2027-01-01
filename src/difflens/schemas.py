@@ -15,6 +15,7 @@ from pydantic import (
     StrictInt,
     StrictStr,
     field_validator,
+    model_validator,
 )
 
 
@@ -32,15 +33,17 @@ def _new_annotation_id() -> str:
 
 
 class ModelRef(BaseModel):
-    """Parsed reference to a local, HuggingFace Hub, or remote SSH checkpoint."""
+    """Parsed reference to a local, HuggingFace Hub, remote SSH, or HTTP endpoint checkpoint."""
 
     raw: str
-    kind: Literal["local", "hf_hub", "ssh"]
+    kind: Literal["local", "hf_hub", "ssh", "endpoint", "mlx"]
     host: str | None = None  # SSH host alias from ~/.ssh/config or hostname
-    path: str  # Local path, remote path, or HF repo ID
+    path: str  # Local path, remote path, HF repo ID, or endpoint model name / URL
     base_model: str | None = None  # Optional explicit or detected base model for LoRA
     is_lora: bool = False
     revision: str | None = None
+    endpoint_url: str | None = None
+    backend_kind: Literal["hf", "sglang", "vllm", "openai", "mlx"] | None = None
 
 
 class RemedyOption(BaseModel):
@@ -206,6 +209,8 @@ class SamplingConfig(BaseModel):
     k: int = 1
     temperature: float = 0.6
     top_p: float = 0.95
+    top_k: int | None = None
+    min_p: float | None = None
     seed: int = 42
     max_new_tokens: int = 256
 
@@ -233,6 +238,15 @@ class MeasureSummary(BaseModel):
     same: int = 0
     changed: int = 0
     missing: int = 0
+    # Statistical inference fields (v2: paired BCa bootstrap CI, exact Wilcoxon / McNemar, BH-FDR)
+    delta_mean: float | None = None
+    ci_95_low: float | None = None
+    ci_95_high: float | None = None
+    p_value: float | None = None
+    q_value: float | None = None
+    test_name: str | None = None
+    verdict: Literal["worse", "better", "leaning_worse", "leaning_better", "changed", "unchanged"] | None = None
+    verdict_note: str | None = None
 
 
 class Measure(BaseModel):
@@ -244,8 +258,15 @@ class Measure(BaseModel):
     choices: list[str] | None = None
     better: str | None = None
     margin: StrictInt | StrictFloat = 0
+    segment: Literal["answer", "think", "full"] = "answer"
     values: dict[str, MeasureValue] = Field(default_factory=dict)
     summary: MeasureSummary = Field(default_factory=MeasureSummary)
+
+
+# Industry-standard aliases (measure -> metric; full backward compatibility preserved)
+MetricValue = MeasureValue
+MetricSummary = MeasureSummary
+Metric = Measure
 
 
 class DiffLensConfig(BaseModel):
@@ -254,6 +275,39 @@ class DiffLensConfig(BaseModel):
     measures: dict[str, str | dict[str, Any]] = Field(default_factory=dict)
     sampling: SamplingConfig = Field(default_factory=SamplingConfig)
     thresholds: ThresholdConfig = Field(default_factory=ThresholdConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _merge_metrics_alias(cls, data: Any) -> Any:
+        """Accept industry-standard `metrics:` in difflens.yaml alongside legacy `measures:`."""
+        if not isinstance(data, dict):
+            return data
+        has_metrics = "metrics" in data and data["metrics"] is not None
+        has_measures = "measures" in data and data["measures"] is not None
+        if not has_metrics:
+            return data
+        out = dict(data)
+        raw_metrics = out.pop("metrics")
+        if not isinstance(raw_metrics, dict):
+            raise ValueError("'metrics' in difflens.yaml must be a mapping of metric names to specs.")
+        merged: dict[str, Any] = {}
+        if has_measures:
+            if not isinstance(out["measures"], dict):
+                raise ValueError("'measures' in difflens.yaml must be a mapping of metric names to specs.")
+            merged.update(out["measures"])
+        seen_lower = {str(k).strip().lower() for k in merged}
+        for k, v in raw_metrics.items():
+            norm = str(k).strip().lower()
+            if norm in seen_lower:
+                raise ValueError(f"Duplicate metric name '{k}' defined under both 'metrics' and 'measures'.")
+            seen_lower.add(norm)
+            merged[k] = v
+        out["measures"] = merged
+        return out
+
+    @property
+    def metrics(self) -> dict[str, str | dict[str, Any]]:
+        return self.measures
 
     @field_validator("measures")
     @classmethod
@@ -313,13 +367,45 @@ class TokenCandidate(BaseModel):
     rank: int
 
 
+class TopKUnionItem(BaseModel):
+    """Cross-filled candidate across top-k(A) U top-k(B) with exact probabilities and log-probabilities."""
+
+    token_id: int
+    token_text: str
+    prob_a: float
+    prob_b: float
+    logp_a: float | None = None
+    logp_b: float | None = None
+    delta_logp: float | None = None
+    logit_a: float | None = None
+    logit_b: float | None = None
+    delta_logit: float | None = None
+    rank_a: int | None = None
+    rank_b: int | None = None
+
+
 class TokenDiff(BaseModel):
     pos: int  # 0-based position in completion
     token_id: int
     token_text: str
     segment: Literal["think", "answer", "tool"] = "answer"
+    # Core 7 orthogonal floats in nats (float32): kl_ab, kl_ba, js, tv, entropy_a, entropy_b, logp_a, logp_b
     kl: float
+    kl_ab: float | None = None
+    kl_ba: float = 0.0
     js: float = 0.0
+    tv: float = 0.0
+    entropy_a: float = 0.0
+    entropy_b: float = 0.0
+    logp_a: float | None = None
+    logp_b: float | None = None
+    delta_logp: float | None = None
+    # Exact Top-K upper bounds when running in endpoint / Top-K mode (lower bound is in the primary field)
+    kl_ab_upper: float | None = None
+    kl_ba_upper: float | None = None
+    js_upper: float | None = None
+    entropy_a_upper: float | None = None
+    entropy_b_upper: float | None = None
     prob_a: float
     prob_b: float
     top1_id_a: int
@@ -330,14 +416,31 @@ class TokenDiff(BaseModel):
     top1_prob_b: float
     rank_of_a_top1_in_b: int | None = None
     rank_of_b_top1_in_a: int | None = None
-    margin_a: float = 0.0  # p1 - p2 in Model A
+    margin_a: float = 0.0  # top-1 margin (p1 - p2) in Model A
+    margin_b: float = 0.0  # top-1 margin (p1 - p2) in Model B
     is_rank1_flip: bool = False
+    is_top1_flip: bool | None = None
     is_confident_flip: bool = False
+    is_forking: bool = False
+    is_non_finite: bool = False
     top_k_a: list[TokenCandidate] = Field(default_factory=list)
     top_k_b: list[TokenCandidate] = Field(default_factory=list)
+    top_k_union: list[TopKUnionItem] = Field(default_factory=list)
     new_vocab_mass_a: float = 0.0
     new_vocab_mass_b: float = 0.0
     oov_side: Literal["a", "b", "both", "none"] = "none"  # Model(s) whose vocabulary does not have `token_id`
+
+    @model_validator(mode="after")
+    def _sync_v2_aliases(self) -> TokenDiff:
+        if self.kl_ab is None:
+            self.kl_ab = self.kl
+        if self.is_top1_flip is None:
+            self.is_top1_flip = self.is_rank1_flip
+        else:
+            self.is_rank1_flip = self.is_top1_flip
+        if self.delta_logp is None and self.logp_a is not None and self.logp_b is not None:
+            self.delta_logp = round(self.logp_b - self.logp_a, 6)
+        return self
 
 
 class TopKDeltaItem(BaseModel):
@@ -434,6 +537,227 @@ class RebranchResult(BaseModel):
     oov_input_tokens_b: int = 0
 
 
+class RolloutSample(BaseModel):
+    """Single rollout sample retained when k > 1 for diversity and pass@k/maj@k analysis."""
+
+    sample_idx: int
+    text: str = ""
+    stop_reason: Literal["eos", "max_tokens", "loop", "unknown"] = "unknown"
+    token_count: int = 0
+    passed: bool | None = None
+    checks: list[CheckOutcome] = Field(default_factory=list)
+
+
+class IntervalBound(BaseModel):
+    lower: float
+    upper: float
+    point: float | None = None
+
+
+class EstimationMeta(BaseModel):
+    mode: Literal["exact", "topk_cross_lookup", "topk_plain", "results_only"] = "exact"
+    top_k: int | None = None
+    mean_tail_mass_a: float | None = None
+    mean_tail_mass_b: float | None = None
+    mean_js_bound_width: float | None = None
+    vocab_size_a: int | None = None
+    vocab_size_b: int | None = None
+    vocab_mismatch: bool = False
+    units: Literal["nats"] = "nats"
+
+
+class DivergenceSummary(BaseModel):
+    mean_kl_ab: float = 0.0
+    p50_kl_ab: float = 0.0
+    p90_kl_ab: float = 0.0
+    mean_kl_ba: float = 0.0
+    p50_kl_ba: float = 0.0
+    p90_kl_ba: float = 0.0
+    mean_js: float = 0.0
+    p50_js: float = 0.0
+    p90_js: float = 0.0
+    mean_tv: float = 0.0
+    speculative_acceptance_ceiling: float = 1.0
+    mean_entropy_a: float = 0.0
+    mean_entropy_b: float = 0.0
+    mean_delta_h: float = 0.0
+    forking_concentration_index: float | None = None
+    forking_js_top20: float | None = None
+    non_forking_js_bottom80: float | None = None
+    total_tokens_scored: int = 0
+    total_top1_flips: int = 0
+    total_confident_flips: int = 0
+    top1_flip_rate: float = 0.0
+    confident_flip_rate: float = 0.0
+    early_prefix_flip_rate: float = 0.0
+    pre_div_mean_js: float | None = None
+    post_div_mean_js: float | None = None
+    mean_delta_nll_a_on_b: float | None = None
+    mean_delta_nll_b_on_a: float | None = None
+    mean_implicit_reward: float | None = None
+    chi2_divergence_mean: float | None = None
+    js_interval: IntervalBound | None = None
+
+
+class LengthAndStopsSummary(BaseModel):
+    mean_tokens_a: float = 0.0
+    mean_tokens_b: float = 0.0
+    median_tokens_a: float = 0.0
+    median_tokens_b: float = 0.0
+    p90_tokens_a: float = 0.0
+    p90_tokens_b: float = 0.0
+    eos_rate_a: float = 0.0
+    eos_rate_b: float = 0.0
+    max_tokens_rate_a: float = 0.0
+    max_tokens_rate_b: float = 0.0
+    loop_rate_a: float = 0.0
+    loop_rate_b: float = 0.0
+    mean_think_tokens_a: float = 0.0
+    mean_think_tokens_b: float = 0.0
+    mean_answer_tokens_a: float = 0.0
+    mean_answer_tokens_b: float = 0.0
+
+
+class SegmentDivergence(BaseModel):
+    segment: Literal["think", "answer", "tool"]
+    token_count: int = 0
+    mean_kl_ab: float = 0.0
+    mean_kl_ba: float = 0.0
+    mean_js: float = 0.0
+    mean_delta_h: float = 0.0
+    confident_flips: int = 0
+    top1_flips: int = 0
+
+
+class DiversitySummary(BaseModel):
+    k: int = 1
+    pass_at_k_a: dict[str, float] = Field(default_factory=dict)
+    pass_at_k_b: dict[str, float] = Field(default_factory=dict)
+    maj_at_k_a: float | None = None
+    maj_at_k_b: float | None = None
+    ead2_a: float | None = None
+    ead2_b: float | None = None
+    self_bleu_a: float | None = None
+    self_bleu_b: float | None = None
+    vendi_a: float | None = None
+    vendi_b: float | None = None
+    vendi_backend: str | None = None
+    delta_vendi_ci_95: list[float] | None = None
+    delta_ead2_ci_95: list[float] | None = None
+    sharpening_flag: bool = False
+    note: str = ""
+
+
+class TokenShiftEntry(BaseModel):
+    token_id: int
+    token_text: str
+    eb_delta_logp: float
+    delta_mass_per_1k: float
+    monroe_z: float
+    prompt_t: float
+    n_prompts: int
+    prompt_ids: list[str] = Field(default_factory=list)
+
+
+class PhraseShiftEntry(BaseModel):
+    ngram: str
+    n: int
+    monroe_z: float
+    count_a: int
+    count_b: int
+    rate_per_1k_a: float
+    rate_per_1k_b: float
+    n_prompts: int
+    prompt_ids: list[str] = Field(default_factory=list)
+
+
+class ShiftLedgerSummary(BaseModel):
+    promoted_tokens: list[TokenShiftEntry] = Field(default_factory=list)
+    suppressed_tokens: list[TokenShiftEntry] = Field(default_factory=list)
+    promoted_ngrams: list[PhraseShiftEntry] = Field(default_factory=list)
+    suppressed_ngrams: list[PhraseShiftEntry] = Field(default_factory=list)
+    total_prompts: int = 0
+    total_tokens_scored: int = 0
+
+
+class NmfFactor(BaseModel):
+    factor_id: int
+    label: str
+    top_tokens: list[dict[str, Any]] = Field(default_factory=list)
+    top_prompt_ids: list[str] = Field(default_factory=list)
+    variance_share: float = 0.0
+
+
+class ParitySummary(BaseModel):
+    is_parity_mode: bool = False
+    max_abs_delta_logp: float = 0.0
+    p99_abs_delta_logp: float = 0.0
+    p95_abs_delta_logp: float = 0.0
+    max_grpo_ratio: float = 1.0
+    p99_grpo_ratio: float = 1.0
+    mean_seq_logratio_drift: float = 0.0
+    early_prefix_flip_rate: float = 0.0
+    tail_flip_rate: float = 0.0
+
+
+class RunSummary(BaseModel):
+    divergences: DivergenceSummary = Field(default_factory=DivergenceSummary)
+    length_and_stops: LengthAndStopsSummary = Field(default_factory=LengthAndStopsSummary)
+    segments: list[SegmentDivergence] = Field(default_factory=list)
+    diversity: DiversitySummary | None = None
+    shift_ledger: ShiftLedgerSummary | None = None
+    nmf_factors: list[NmfFactor] = Field(default_factory=list)
+    parity: ParitySummary | None = None
+
+
+class PromptIndexRow(BaseModel):
+    """Lightweight manifest row per prompt (full GUI bc9b0ca + v2 contract, zero token arrays)."""
+
+    prompt_id: str
+    title: str = ""
+    prompt_text: str = ""
+    tag: Literal["target", "guard", "neutral"] = "guard"
+    category: str | None = None
+    status: Literal["unreliable", "broke", "fixed", "both_failed", "changed", "same"] = "same"
+    text_equal: bool = True
+    text_identical: bool = True
+    word_overlap: float = 1.0
+    checks_a: list[CheckOutcome] = Field(default_factory=list)
+    checks_b: list[CheckOutcome] = Field(default_factory=list)
+    check_specs: list[CheckSpec] = Field(default_factory=list)
+    passed_a: bool | None = None
+    passed_b: bool | None = None
+    check_delta: Literal["pass->fail", "fail->pass", "pass->pass", "fail->fail", "none"] = "none"
+    pass_count_a: int | None = None
+    pass_count_b: int | None = None
+    k_samples: int = 1
+    sample_caution: str | None = None
+    non_finite_side: Literal["a", "b", "both", "none"] = "none"
+    lockstep_source: Literal["a", "b", "none"] = "none"
+    error: str | None = None
+    triage_tier: int = 0
+    triage_magnitude: float = 0.0
+    triage_score: float = 0.0
+    mean_kl: float = 0.0
+    mean_kl_ab: float = 0.0
+    mean_kl_ba: float = 0.0
+    mean_js: float = 0.0
+    max_kl: float = 0.0
+    max_kl_ab: float = 0.0
+    mean_delta_h: float = 0.0
+    confident_flips: int = 0
+    top1_flips: int = 0
+    token_count_a: int = 0
+    token_count_b: int = 0
+    think_tokens_a: int = 0
+    think_tokens_b: int = 0
+    stop_reason_a: Literal["eos", "max_tokens", "loop", "unknown"] = "unknown"
+    stop_reason_b: Literal["eos", "max_tokens", "loop", "unknown"] = "unknown"
+    has_non_finite_logits: bool = False
+    cached_internals_count: int = 0
+    shard_file: str | None = None
+
+
 class PromptDiffResult(BaseModel):
     prompt_id: str
     tag: Literal["target", "guard", "neutral"] = "guard"
@@ -454,14 +778,19 @@ class PromptDiffResult(BaseModel):
     stop_reason_b: Literal["eos", "max_tokens", "loop", "unknown"] = "unknown"
     token_count_a: int = 0
     token_count_b: int = 0
+    think_tokens_a: int = 0
+    think_tokens_b: int = 0
     segments_a: list[SegmentSpan] = Field(default_factory=list)
     segments_b: list[SegmentSpan] = Field(default_factory=list)
 
-    # Multi-sample k stats
+    # Multi-sample k stats + retained rollouts
     k_samples: int = 1
     pass_count_a: int | None = None
     pass_count_b: int | None = None
     sample_caution: str | None = None
+    rollouts_a: list[RolloutSample] = Field(default_factory=list)
+    rollouts_b: list[RolloutSample] = Field(default_factory=list)
+    rollouts_ref: str | None = None
 
     # Checks
     checks_a: list[CheckOutcome] = Field(default_factory=list)
@@ -470,17 +799,34 @@ class PromptDiffResult(BaseModel):
     passed_b: bool | None = None
     check_delta: Literal["pass->fail", "fail->pass", "pass->pass", "fail->fail", "none"] = "none"
 
-    # Lockstep metrics (exact raw token IDs)
+    # Lockstep metrics (exact raw token IDs; bidirectional lockstep_b + lockstep_a)
     lockstep_source: Literal["a", "b", "none"] = "none"
     lockstep_tokens: list[TokenDiff] = Field(default_factory=list)
+    lockstep_a: list[TokenDiff] = Field(default_factory=list)
+    lockstep_b: list[TokenDiff] = Field(default_factory=list)
     confident_flips: int = 0
     rank1_flips: int = 0
+    top1_flips: int | None = None
     mean_kl: float = 0.0
+    mean_kl_ab: float | None = None
+    mean_kl_ba: float = 0.0
+    mean_js: float = 0.0
+    mean_tv: float = 0.0
+    mean_delta_h: float = 0.0
     max_kl: float = 0.0
     answer_mean_kl: float = 0.0
     think_mean_kl: float | None = None
+    first_div_pos: int | None = None
+    pre_div_mean_js: float | None = None
+    post_div_mean_js: float | None = None
+    delta_nll_a_on_b: float | None = None
+    delta_nll_b_on_a: float | None = None
+    implicit_reward_total: float | None = None
+    chi2_mean: float | None = None
+    early_prefix_flip_rate: float = 0.0
     calibrated_divergence: float = 0.0  # ratio relative to noise floor
     noise_floor_kl: float = 0.0
+    raw_noise_floor_kl: float | None = None
     has_non_finite_logits: bool = False
     non_finite_side: Literal["a", "b", "both", "none"] = "none"
     oov_input_tokens_a: int = 0
@@ -502,8 +848,24 @@ class PromptDiffResult(BaseModel):
     internals: dict[str, TokenInternals] = Field(default_factory=dict)
     internals_errors: dict[str, str] = Field(default_factory=dict)
 
-    # Triage ranking score (higher = show first)
+    # Unsaturated lexicographic triage ranking (higher = show first)
+    triage_tier: int = 0
+    triage_magnitude: float = 0.0
     triage_score: float = 0.0
+
+    @model_validator(mode="after")
+    def _sync_prompt_v2_fields(self) -> PromptDiffResult:
+        if self.top1_flips is None:
+            self.top1_flips = self.rank1_flips
+        else:
+            self.rank1_flips = self.top1_flips
+        if self.mean_kl_ab is None:
+            self.mean_kl_ab = self.mean_kl
+        if not self.lockstep_b and self.lockstep_source == "b" and self.lockstep_tokens:
+            self.lockstep_b = self.lockstep_tokens
+        if not self.lockstep_a and self.lockstep_source == "a" and self.lockstep_tokens:
+            self.lockstep_a = self.lockstep_tokens
+        return self
 
 
 class Annotation(BaseModel):
@@ -560,9 +922,10 @@ class CoverageSummary(BaseModel):
 
 
 class RunBundle(BaseModel):
-    schema_version: str = "1.0"
+    schema_version: str = "2.0"
+    storage_layout: Literal["monolithic_v1", "sharded_v2"] = "sharded_v2"
     run_id: str
-    mode: Literal["gpu_diff", "results_diff"] = "gpu_diff"
+    mode: Literal["gpu_diff", "results_diff", "endpoint_diff", "prefill_diff", "mlx_diff"] = "gpu_diff"
     fingerprint: str
     created_at: str = Field(default_factory=utcnow_iso)
     started_at: str | None = None
@@ -575,16 +938,35 @@ class RunBundle(BaseModel):
     sampling: SamplingConfig = Field(default_factory=SamplingConfig)
     thresholds: ThresholdConfig = Field(default_factory=ThresholdConfig)
     preflight: PreflightReport | None = None
+    estimation: EstimationMeta = Field(default_factory=EstimationMeta)
     verdict: str = ""
     coverage: CoverageSummary = Field(default_factory=CoverageSummary)
+    summary: RunSummary | None = None
     noise_floor_kl: float = 0.0
+    prompt_index: list[PromptIndexRow] = Field(default_factory=list)
     prompts: list[PromptDiffResult] = Field(default_factory=list)
     measures: list[Measure] = Field(default_factory=list)
     annotations: list[Annotation] = Field(default_factory=list)
+    has_weights_diff: bool = False
+    weights_diff: dict[str, Any] | None = None
+    amplification: dict[str, Any] | None = None
     error: StructuredError | None = None
     html_report_path: str | None = None
     worker_pid: int | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_metrics_field(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "metrics" in data and not data.get("measures"):
+            out = dict(data)
+            out["measures"] = out.pop("metrics")
+            return out
+        return data
+
+    @property
+    def metrics(self) -> list[Measure]:
+        return self.measures
 
 
 def wrap_untrusted(text: str) -> dict[str, str]:

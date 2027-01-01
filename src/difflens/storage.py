@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import math
@@ -23,6 +24,7 @@ from difflens.schemas import (
     Annotation,
     Measure,
     PromptDiffResult,
+    RolloutSample,
     RunBundle,
     RunProgress,
     TokenInternals,
@@ -80,6 +82,48 @@ def _atomic_write_json(path: Path, data: Any, *, compact: bool = False) -> None:
     else:
         serialized = json.dumps(data, indent=2, ensure_ascii=False)
     _atomic_write_text(path, serialized)
+
+
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """Atomically write raw bytes via same-directory temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        if path.exists():
+            shutil.copymode(path, tmp_path)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json_gz(path: Path, data: Any) -> None:
+    """Atomically write compact UTF-8 JSON compressed with gzip."""
+    raw = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    _atomic_write_bytes(path, gzip.compress(raw, compresslevel=5))
+
+
+def _read_json_gz(path: Path) -> Any:
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        return json.loads(f.read())
+
+
+def _safe_internals_filename(token_ref: str) -> str:
+    digest = hashlib.sha256(token_ref.encode("utf-8")).hexdigest()[:16]
+    safe = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in token_ref)[:60]
+    return f"{safe}_{digest}.json.gz"
 
 
 def _validate_run_id(run_id: str) -> str:
@@ -154,6 +198,24 @@ class RunStore:
 
     def measures_file(self, run_id: str) -> Path:
         return self.run_dir(run_id) / "measures.json"
+
+    def metrics_file(self, run_id: str) -> Path:
+        return self.run_dir(run_id) / "metrics.json"
+
+    def weights_file(self, run_id: str) -> Path:
+        return self.run_dir(run_id) / "weights.json"
+
+    def shards_dir(self, run_id: str) -> Path:
+        return self.run_dir(run_id) / "shards"
+
+    def prompt_shards_dir(self, run_id: str) -> Path:
+        return self.shards_dir(run_id) / "prompts"
+
+    def internals_shards_dir(self, run_id: str) -> Path:
+        return self.shards_dir(run_id) / "internals"
+
+    def rollouts_shards_dir(self, run_id: str) -> Path:
+        return self.shards_dir(run_id) / "rollouts"
 
     def live_file(self, run_id: str) -> Path:
         return self.run_dir(run_id) / "live.json"
@@ -238,18 +300,16 @@ class RunStore:
 
     @classmethod
     def _live_prompt_entry(cls, p: PromptDiffResult, file_name: str) -> dict[str, Any]:
+        from difflens.checks import build_prompt_index_row
+
+        row = build_prompt_index_row(p).model_dump(mode="json")
         return {
-            "prompt_id": p.prompt_id,
+            **row,
             "file": file_name,
-            "outcome": cls._prompt_outcome(p),
+            "outcome": row["status"],
             "failed": p.error is not None,
             "mean_kl": float(p.mean_kl) if p.mean_kl is not None and math.isfinite(p.mean_kl) else None,
-            "tag": p.tag,
-            "category": p.category,
-            "check_delta": p.check_delta,
-            "confident_flips": p.confident_flips,
             "max_kl": float(p.max_kl) if p.max_kl is not None and math.isfinite(p.max_kl) else 0.0,
-            "triage_score": p.triage_score,
         }
 
     @staticmethod
@@ -344,26 +404,36 @@ class RunStore:
         return self._read_annotations_unlocked(run_id)
 
     def _read_measures_unlocked(self, run_id: str) -> list[Measure]:
-        mfile = self.measures_file(run_id)
-        if mfile.is_file():
-            try:
-                raw_measures = json.loads(mfile.read_text(encoding="utf-8"))
-                if isinstance(raw_measures, list):
-                    parsed: list[Measure] = []
-                    for item in raw_measures:
-                        try:
-                            parsed.append(Measure.model_validate(item))
-                        except Exception:
-                            continue
-                    return parsed
-            except Exception:
-                return []
+        # Prefer v2 `metrics.json`, falling back seamlessly to legacy `measures.json`
+        for path in (self.metrics_file(run_id), self.measures_file(run_id)):
+            if path.is_file():
+                try:
+                    raw_measures = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(raw_measures, list):
+                        parsed: list[Measure] = []
+                        for item in raw_measures:
+                            try:
+                                parsed.append(Measure.model_validate(item))
+                            except Exception:
+                                continue
+                        return parsed
+                except Exception:
+                    return []
         return []
 
+    def _write_measures_unlocked(self, run_id: str, measures: Sequence[Measure]) -> None:
+        payload = [m.model_dump(mode="json") for m in measures]
+        _atomic_write_json(self.metrics_file(run_id), payload)
+        _atomic_write_json(self.measures_file(run_id), payload)
+
     def read_measures(self, run_id: str) -> list[Measure]:
-        """Read persisted measures from `measures.json` without parsing `run.json`."""
+        """Read persisted metrics/measures without parsing `run.json`."""
         _validate_run_id(run_id)
         return self._read_measures_unlocked(run_id)
+
+    def read_metrics(self, run_id: str) -> list[Measure]:
+        """Alias for `read_measures` using canonical industry-standard terminology."""
+        return self.read_measures(run_id)
 
     @staticmethod
     def _status_payload(bundle: RunBundle, run_version: tuple[int, int]) -> dict[str, Any]:
@@ -389,7 +459,7 @@ class RunStore:
         )
 
     def save_run(self, bundle: RunBundle) -> Path:
-        """Persist a RunBundle, its annotations, and update the store index atomically."""
+        """Persist a RunBundle using `sharded_v2` layout (compact manifest `run.json` + gzipped prompt shards)."""
         _validate_run_id(bundle.run_id)
         bundle.updated_at = utcnow_iso()
 
@@ -398,11 +468,10 @@ class RunStore:
         rfile = self.run_file(bundle.run_id)
         afile = self.annotations_file(bundle.run_id)
         mfile = self.measures_file(bundle.run_id)
+        metfile = self.metrics_file(bundle.run_id)
 
         with self._run_lock(bundle.run_id):
-            # annotations.json and measures.json are authoritative once they exist: a stale
-            # save_run (e.g. from a finishing/cancelling job) must never resurrect deleted
-            # entries or overwrite scores/edits.
+            # annotations.json and metrics.json/measures.json are authoritative once they exist
             if afile.is_file():
                 bundle.annotations = self._read_annotations_unlocked(bundle.run_id)
             else:
@@ -414,7 +483,7 @@ class RunStore:
                         seen_ids.add(a.id)
                 bundle.annotations = deduped
 
-            if mfile.is_file():
+            if metfile.is_file() or mfile.is_file():
                 bundle.measures = self._read_measures_unlocked(bundle.run_id)
             else:
                 deduped_m: list[Measure] = []
@@ -426,13 +495,73 @@ class RunStore:
                         seen_names.add(key)
                 bundle.measures = deduped_m
 
-            from difflens.checks import bundle_dump_preserving_legacy
+            from difflens.checks import build_prompt_index_row, bundle_dump_preserving_legacy
+            from difflens.forensics import compute_run_summary
+
+            if bundle.prompts and bundle.summary is None:
+                bundle.summary = compute_run_summary(bundle)
+
+            if bundle.weights_diff is not None:
+                _atomic_write_json(self.weights_file(bundle.run_id), bundle.weights_diff, compact=True)
+                bundle.has_weights_diff = True
 
             _atomic_write_json(afile, [a.model_dump(mode="json") for a in bundle.annotations])
-            _atomic_write_json(mfile, [m.model_dump(mode="json") for m in bundle.measures])
-            _atomic_write_json(rfile, bundle_dump_preserving_legacy(bundle), compact=True)
-            self._write_status_unlocked(bundle, rfile)
-            self._clear_live_unlocked(bundle.run_id)
+            self._write_measures_unlocked(bundle.run_id, bundle.measures)
+
+            if bundle.storage_layout == "sharded_v2":
+                # Write all prompt shards + rollout shards BEFORE replacing run.json so lock-free readers
+                # never see missing shards or fewer prompts.
+                p_dir = self.prompt_shards_dir(bundle.run_id)
+                r_dir = self.rollouts_shards_dir(bundle.run_id)
+                written_shards: set[str] = set()
+                index_rows = []
+                full_dump = bundle_dump_preserving_legacy(bundle)
+                raw_prompts = full_dump.get("prompts") or []
+
+                for idx, (prompt_obj, p_dict) in enumerate(zip(bundle.prompts, raw_prompts)):
+                    shard_name = f"{idx:04d}.json.gz"
+                    rel_shard = f"shards/prompts/{shard_name}"
+                    written_shards.add(shard_name)
+
+                    # Store multi-sample rollouts in JSONL sidecar if present
+                    if prompt_obj.rollouts_a or prompt_obj.rollouts_b:
+                        rel_rollout = f"shards/rollouts/{idx:04d}.jsonl"
+                        rollout_lines = [
+                            json.dumps({"side": "a", **r.model_dump(mode="json")}, ensure_ascii=False)
+                            for r in prompt_obj.rollouts_a
+                        ] + [
+                            json.dumps({"side": "b", **r.model_dump(mode="json")}, ensure_ascii=False)
+                            for r in prompt_obj.rollouts_b
+                        ]
+                        _atomic_write_text(r_dir / f"{idx:04d}.jsonl", "\n".join(rollout_lines) + "\n")
+                        p_dict["rollouts_ref"] = rel_rollout
+                        prompt_obj.rollouts_ref = rel_rollout
+
+                    _atomic_write_json_gz(p_dir / shard_name, p_dict)
+                    index_rows.append(build_prompt_index_row(prompt_obj, shard_file=rel_shard))
+
+                bundle.prompt_index = index_rows
+                manifest = dict(full_dump)
+                manifest["schema_version"] = bundle.schema_version
+                manifest["storage_layout"] = "sharded_v2"
+                manifest["prompt_index"] = [r.model_dump(mode="json") for r in index_rows]
+                manifest["prompts"] = []
+                manifest["metrics"] = [m.model_dump(mode="json") for m in bundle.measures]
+                manifest["weights_diff"] = None
+                _atomic_write_json(rfile, manifest, compact=True)
+                self._write_status_unlocked(bundle, rfile)
+                self._clear_live_unlocked(bundle.run_id)
+
+                # Clean up stale prompt shards from any previous larger version
+                if p_dir.is_dir():
+                    for existing_shard in p_dir.iterdir():
+                        if existing_shard.name not in written_shards:
+                            existing_shard.unlink(missing_ok=True)
+            else:
+                bundle.prompt_index = [build_prompt_index_row(p) for p in bundle.prompts]
+                _atomic_write_json(rfile, bundle_dump_preserving_legacy(bundle), compact=True)
+                self._write_status_unlocked(bundle, rfile)
+                self._clear_live_unlocked(bundle.run_id)
 
         self._index_upsert(bundle)
         return rfile
@@ -462,8 +591,45 @@ class RunStore:
             st = os.fstat(f.fileno())
             return json.loads(f.read()), (st.st_ino, st.st_mtime_ns)
 
+    def _read_sharded_prompts(self, run_id: str, raw: dict[str, Any]) -> list[dict[str, Any]]:
+        """Hydrate all sharded prompt files (and any incremental O(1) internals shards) for a `sharded_v2` run."""
+        rdir = self.run_dir(run_id)
+        idx_rows = raw.get("prompt_index") or []
+        prompts_out: list[dict[str, Any]] = []
+        extra_internals: dict[str, dict[str, Any]] = {}
+        int_dir = self.internals_shards_dir(run_id)
+        if int_dir.is_dir():
+            for f in int_dir.iterdir():
+                if f.suffix == ".gz":
+                    try:
+                        ti = _read_json_gz(f)
+                        if isinstance(ti, dict) and ti.get("prompt_id") and ti.get("token_ref"):
+                            extra_internals.setdefault(str(ti["prompt_id"]), {})[str(ti["token_ref"])] = ti
+                    except Exception:
+                        continue
+
+        for row in idx_rows:
+            if not isinstance(row, dict):
+                continue
+            rel = row.get("shard_file")
+            if not rel:
+                continue
+            spath = rdir / str(rel)
+            if not spath.is_file():
+                continue
+            p_dict = _read_json_gz(spath)
+            pid = str(p_dict.get("prompt_id") or row.get("prompt_id") or "")
+            if pid in extra_internals:
+                im = p_dict.get("internals")
+                if not isinstance(im, dict):
+                    im = {}
+                    p_dict["internals"] = im
+                im.update(extra_internals[pid])
+            prompts_out.append(p_dict)
+        return prompts_out
+
     def _read_merged(self, run_id: str) -> tuple[dict[str, Any], tuple[int, int]]:
-        """Read `run.json` merged with the live progress files that belong to it."""
+        """Read `run.json` merged with sharded prompts and live progress files that belong to it."""
         raw, version = self._read_run_json(run_id)
         live = self._read_live(run_id, str(raw.get("updated_at")))
         if live is not None:
@@ -473,31 +639,187 @@ class RunStore:
             if live["prompts"]:
                 pdir = self.live_prompts_dir(run_id)
                 raw["prompts"] = [json.loads((pdir / e["file"]).read_text(encoding="utf-8")) for e in live["prompts"]]
+        elif raw.get("storage_layout") == "sharded_v2" and not raw.get("prompts") and raw.get("prompt_index"):
+            raw["prompts"] = self._read_sharded_prompts(run_id, raw)
         return raw, version
 
     def _load_run_unlocked(self, run_id: str) -> RunBundle:
         raw, _ = self._read_merged(run_id)
         return self._bundle_with_annotations(run_id, raw)
 
-    def _bundle_with_annotations(self, run_id: str, raw: dict[str, Any]) -> RunBundle:
-        from difflens.checks import normalize_bundle_inflection
+    def _bundle_with_annotations(self, run_id: str, raw: dict[str, Any], *, hydrate_v2: bool = True) -> RunBundle:
+        from difflens.checks import build_prompt_index_row, normalize_bundle_inflection
+        from difflens.forensics import compute_run_summary
 
         patched_raw = dict(raw)
+        # Preserve monolithic_v1 layout tag on legacy runs loaded from disk (without modifying disk)
+        if "storage_layout" not in patched_raw:
+            patched_raw["storage_layout"] = "monolithic_v1"
+
         has_afile = self.annotations_file(run_id).is_file()
-        has_mfile = self.measures_file(run_id).is_file()
+        has_mfile = self.metrics_file(run_id).is_file() or self.measures_file(run_id).is_file()
         if has_afile:
             patched_raw["annotations"] = []
         elif isinstance(raw.get("annotations"), list):
             patched_raw["annotations"] = [a.model_dump(mode="json") for a in _parse_annotations(raw["annotations"])]
         if has_mfile:
             patched_raw["measures"] = []
+            patched_raw.pop("metrics", None)
 
         bundle = RunBundle.model_validate(patched_raw)
         if has_afile:
             bundle.annotations = self._read_annotations_unlocked(run_id)
         if has_mfile:
             bundle.measures = self._read_measures_unlocked(run_id)
-        return normalize_bundle_inflection(bundle)
+        normalize_bundle_inflection(bundle)
+
+        # Upcast v1 runs in memory so GUI & CLI see one unified v2 shape without rewriting v1 files
+        if hydrate_v2 and bundle.prompts:
+            if not bundle.prompt_index:
+                bundle.prompt_index = [build_prompt_index_row(p) for p in bundle.prompts]
+            if bundle.summary is None:
+                bundle.summary = compute_run_summary(bundle)
+        wfile = self.weights_file(run_id)
+        if wfile.is_file():
+            bundle.has_weights_diff = True
+        return bundle
+
+    def load_manifest(self, run_id: str) -> dict[str, Any]:
+        """Fast O(1) manifest load: reads `run.json` + annotations + metrics WITHOUT reading prompt shards.
+
+        For legacy v1 monolithic runs, upcasts in memory and strips heavy `prompts[]` payloads.
+        """
+        raw, _ = self._read_run_json(run_id)
+        if raw.get("storage_layout") == "sharded_v2" and raw.get("prompt_index") is not None:
+            live = self._read_live(run_id, str(raw.get("updated_at")))
+            if live is not None:
+                raw["status"] = live["status"]
+                raw["progress"] = live["progress"]
+                raw["updated_at"] = live["updated_at"]
+                if live["prompts"]:
+                    raw["prompt_index"] = list(live["prompts"])
+            bundle = self._bundle_with_annotations(run_id, raw, hydrate_v2=False)
+        else:
+            bundle = self.load_run(run_id)
+        dumped = bundle.model_dump(mode="json")
+        dumped["prompts"] = []
+        dumped["metrics"] = dumped.get("measures", [])
+        return dumped
+
+    def load_prompt(self, run_id: str, prompt_id: str) -> PromptDiffResult:
+        """O(1) single-prompt load from its shard (or live prompt file), falling back to full load for v1 runs."""
+        raw, _ = self._read_run_json(run_id)
+        live = self._read_live(run_id, str(raw.get("updated_at")))
+        if live is not None and live.get("prompts"):
+            for entry in live["prompts"]:
+                if entry.get("prompt_id") == prompt_id and entry.get("file"):
+                    pfile = self.live_prompts_dir(run_id) / str(entry["file"])
+                    if pfile.is_file():
+                        return PromptDiffResult.model_validate(json.loads(pfile.read_text(encoding="utf-8")))
+
+        if raw.get("storage_layout") == "sharded_v2" and raw.get("prompt_index"):
+            rdir = self.run_dir(run_id)
+            for row in raw["prompt_index"]:
+                if isinstance(row, dict) and row.get("prompt_id") == prompt_id and row.get("shard_file"):
+                    spath = rdir / str(row["shard_file"])
+                    if spath.is_file():
+                        p_dict = _read_json_gz(spath)
+                        # Merge any O(1) incremental internals shards for this prompt
+                        int_dir = self.internals_shards_dir(run_id)
+                        if int_dir.is_dir():
+                            im = p_dict.get("internals")
+                            if not isinstance(im, dict):
+                                im = {}
+                                p_dict["internals"] = im
+                            for f in int_dir.iterdir():
+                                if f.suffix == ".gz":
+                                    try:
+                                        ti = _read_json_gz(f)
+                                        if isinstance(ti, dict) and ti.get("prompt_id") == prompt_id and ti.get("token_ref"):
+                                            im[str(ti["token_ref"])] = ti
+                                    except Exception:
+                                        continue
+                        return PromptDiffResult.model_validate(p_dict)
+            raise KeyError(f"Prompt '{prompt_id}' not found in run '{run_id}'")
+
+        bundle = self.load_run(run_id)
+        for p in bundle.prompts:
+            if p.prompt_id == prompt_id:
+                return p
+        raise KeyError(f"Prompt '{prompt_id}' not found in run '{run_id}'")
+
+    def load_rollouts(self, run_id: str, prompt_id: str) -> dict[str, list[dict[str, Any]]]:
+        """Load retained k-sample rollouts for one prompt."""
+        p = self.load_prompt(run_id, prompt_id)
+        if p.rollouts_a or p.rollouts_b:
+            return {
+                "a": [r.model_dump(mode="json") for r in p.rollouts_a],
+                "b": [r.model_dump(mode="json") for r in p.rollouts_b],
+            }
+        if p.rollouts_ref:
+            rpath = self.run_dir(run_id) / p.rollouts_ref
+            if rpath.is_file():
+                out: dict[str, list[dict[str, Any]]] = {"a": [], "b": []}
+                for line in rpath.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    side = row.pop("side", "b")
+                    if side in out:
+                        out[side].append(RolloutSample.model_validate(row).model_dump(mode="json"))
+                return out
+        return {"a": [], "b": []}
+
+    def search_prompts(self, run_id: str, query: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Search prompts by substring across prompt_id, prompt_text, category, and tag using the manifest."""
+        q = query.strip().lower()
+        manifest = self.load_manifest(run_id)
+        rows = manifest.get("prompt_index") or []
+        if not q:
+            return list(rows[:limit])
+        matched = [
+            r
+            for r in rows
+            if q in str(r.get("prompt_id") or "").lower()
+            or q in str(r.get("prompt_text") or "").lower()
+            or q in str(r.get("category") or "").lower()
+            or q in str(r.get("tag") or "").lower()
+        ]
+        return matched[:limit]
+
+    def save_weights_diff(self, run_id: str, weights_diff: dict[str, Any]) -> Path:
+        """Persist Tier-0 weight SVD diff sidecar (`weights.json`) for a run."""
+        _validate_run_id(run_id)
+        wfile = self.weights_file(run_id)
+        with self._run_lock(run_id):
+            _atomic_write_json(wfile, weights_diff, compact=True)
+            rfile = self.run_file(run_id)
+            if rfile.is_file():
+                raw, old_version = self._read_run_json(run_id)
+                raw["has_weights_diff"] = True
+                _atomic_write_json(rfile, raw, compact=True)
+                self._advance_status_version_if_matching(run_id, old_version, rfile)
+        return wfile
+
+    def load_weights_diff(self, run_id: str) -> dict[str, Any] | None:
+        """Load persisted Tier-0 weight diff sidecar (`weights.json`) if present."""
+        _validate_run_id(run_id)
+        wfile = self.weights_file(run_id)
+        if not wfile.is_file():
+            return None
+        return json.loads(wfile.read_text(encoding="utf-8"))
+
+    def _advance_status_version_if_matching(self, run_id: str, old_version: tuple[int, int], rfile: Path) -> None:
+        sfile = self.status_file(run_id)
+        if sfile.is_file():
+            try:
+                status_data = json.loads(sfile.read_text(encoding="utf-8"))
+                if isinstance(status_data, dict) and status_data.get("run_version") == [old_version[0], old_version[1]]:
+                    st = rfile.stat()
+                    status_data["run_version"] = [st.st_ino, st.st_mtime_ns]
+                    _atomic_write_json(sfile, status_data, compact=True)
+            except Exception:
+                pass
 
     def read_status(self, run_id: str) -> dict[str, Any]:
         """Read run status, progress, verdict, error, worker_pid, and live prompt summaries without parsing full run.json.
@@ -709,7 +1031,7 @@ class RunStore:
             if not self.run_file(run_id).is_file():
                 return
             base, _ = self._read_run_json(run_id)
-            if not base.get("prompts"):
+            if not base.get("prompts") and not base.get("prompt_index"):
                 self._write_live_unlocked(run_id, base, progress, prompt_result)
                 return
 
@@ -730,10 +1052,26 @@ class RunStore:
                 if not replaced:
                     bundle.prompts.append(prompt_result)
 
-            from difflens.checks import bundle_dump_preserving_legacy
+            from difflens.checks import build_prompt_index_row, bundle_dump_preserving_legacy
 
             rfile = self.run_file(run_id)
-            _atomic_write_json(rfile, bundle_dump_preserving_legacy(bundle), compact=True)
+            if bundle.storage_layout == "sharded_v2":
+                p_dir = self.prompt_shards_dir(run_id)
+                full_dump = bundle_dump_preserving_legacy(bundle)
+                raw_prompts = full_dump.get("prompts") or []
+                index_rows = []
+                for idx, (prompt_obj, p_dict) in enumerate(zip(bundle.prompts, raw_prompts)):
+                    shard_name = f"{idx:04d}.json.gz"
+                    _atomic_write_json_gz(p_dir / shard_name, p_dict)
+                    index_rows.append(build_prompt_index_row(prompt_obj, shard_file=f"shards/prompts/{shard_name}"))
+                bundle.prompt_index = index_rows
+                manifest = dict(full_dump)
+                manifest["prompt_index"] = [r.model_dump(mode="json") for r in index_rows]
+                manifest["prompts"] = []
+                manifest["metrics"] = [m.model_dump(mode="json") for m in bundle.measures]
+                _atomic_write_json(rfile, manifest, compact=True)
+            else:
+                _atomic_write_json(rfile, bundle_dump_preserving_legacy(bundle), compact=True)
             self._write_status_unlocked(bundle, rfile)
             self._clear_live_unlocked(run_id)
         self._index_upsert(bundle)
@@ -779,7 +1117,7 @@ class RunStore:
         token_ref: str,
         internals: TokenInternals,
     ) -> bool:
-        """Persist a single newly computed TokenInternals entry without modifying existing legacy entries.
+        """Persist a single newly computed TokenInternals entry in O(1) (sharded_v2) or in-place (v1).
 
         Returns False (no-op) if the run was deleted before the save acquired the run lock.
         """
@@ -789,6 +1127,23 @@ class RunStore:
             if not rfile.is_file():
                 return False
             raw, old_version = self._read_run_json(run_id)
+
+            if raw.get("storage_layout") == "sharded_v2" and raw.get("prompt_index"):
+                target_row = next(
+                    (r for r in raw["prompt_index"] if isinstance(r, dict) and r.get("prompt_id") == prompt_id),
+                    None,
+                )
+                if target_row is None:
+                    raise KeyError(f"Prompt '{prompt_id}' not found in run '{run_id}'")
+                int_file = self.internals_shards_dir(run_id) / _safe_internals_filename(token_ref)
+                existed = int_file.is_file()
+                _atomic_write_json_gz(int_file, internals.model_dump(mode="json"))
+                if not existed:
+                    target_row["cached_internals_count"] = int(target_row.get("cached_internals_count") or 0) + 1
+                _atomic_write_json(rfile, raw, compact=True)
+                self._advance_status_version_if_matching(run_id, old_version, rfile)
+                return True
+
             prompts = raw.get("prompts")
             target = None
             if isinstance(prompts, list):
@@ -804,16 +1159,7 @@ class RunStore:
                 target["internals"] = internals_map
             internals_map[token_ref] = internals.model_dump(mode="json")
             _atomic_write_json(rfile, raw, compact=True)
-            sfile = self.status_file(run_id)
-            if sfile.is_file():
-                try:
-                    status_data = json.loads(sfile.read_text(encoding="utf-8"))
-                    if isinstance(status_data, dict) and status_data.get("run_version") == [old_version[0], old_version[1]]:
-                        st = rfile.stat()
-                        status_data["run_version"] = [st.st_ino, st.st_mtime_ns]
-                        _atomic_write_json(sfile, status_data, compact=True)
-                except Exception:
-                    pass
+            self._advance_status_version_if_matching(run_id, old_version, rfile)
             return True
 
     def _load_annotations_for_write_unlocked(self, run_id: str) -> list[Annotation]:
@@ -886,10 +1232,10 @@ class RunStore:
     def _load_measures_for_write_unlocked(self, run_id: str) -> list[Measure]:
         if not self.run_file(run_id).is_file():
             raise FileNotFoundError(f"Run '{run_id}' not found in {self.runs_dir}")
-        if self.measures_file(run_id).is_file():
+        if self.metrics_file(run_id).is_file() or self.measures_file(run_id).is_file():
             return self._read_measures_unlocked(run_id)
         raw, _ = self._read_run_json(run_id)
-        raw_measures = raw.get("measures")
+        raw_measures = raw.get("measures") or raw.get("metrics")
         if isinstance(raw_measures, list):
             out: list[Measure] = []
             for item in raw_measures:
@@ -945,6 +1291,8 @@ class RunStore:
                     ops.append(("append", None, m))
 
             if ops:
+                from difflens.measures import apply_fdr_to_measures
+
                 for op, idx, m in ops:
                     scored = score_rule_measure(m, bundle.prompts) if m.rule is not None else m.model_copy(deep=True)
                     if scored.rule is None:
@@ -953,10 +1301,8 @@ class RunStore:
                         existing[idx] = scored
                     else:
                         existing.append(scored)
-                _atomic_write_json(
-                    self.measures_file(run_id),
-                    [m.model_dump(mode="json") for m in existing],
-                )
+                apply_fdr_to_measures(existing)
+                self._write_measures_unlocked(run_id, existing)
             bundle.measures = existing
         return bundle
 
@@ -968,10 +1314,10 @@ class RunStore:
             kept = [m for m in existing if m.name.lower() != target]
             if len(kept) == len(existing):
                 return False
-            _atomic_write_json(
-                self.measures_file(run_id),
-                [m.model_dump(mode="json") for m in kept],
-            )
+            from difflens.measures import apply_fdr_to_measures
+
+            apply_fdr_to_measures(kept)
+            self._write_measures_unlocked(run_id, kept)
             return True
 
     def score_measures(self, run_id: str, rows: Sequence[dict[str, Any]]) -> RunBundle:
@@ -981,16 +1327,13 @@ class RunStore:
         with self._run_lock(run_id):
             bundle = self._load_run_unlocked(run_id)
             updated = apply_measure_scores(bundle, rows)
-            _atomic_write_json(
-                self.measures_file(run_id),
-                [m.model_dump(mode="json") for m in updated],
-            )
+            self._write_measures_unlocked(run_id, updated)
             bundle.measures = updated
         return bundle
 
     def score_rule_measures(self, run_id: str) -> RunBundle:
         """Score all rule measures once on a finished run under the per-run lock, keeping hand scores."""
-        from difflens.measures import recompute_measure_summary, score_rule_measure
+        from difflens.measures import apply_fdr_to_measures, recompute_measure_summary, score_rule_measure
 
         with self._run_lock(run_id):
             bundle = self._load_run_unlocked(run_id)
@@ -1009,10 +1352,8 @@ class RunStore:
                     copy_m = m.model_copy(deep=True)
                     recompute_measure_summary(copy_m, bundle.prompts)
                     updated.append(copy_m)
-            _atomic_write_json(
-                self.measures_file(run_id),
-                [m.model_dump(mode="json") for m in updated],
-            )
+            apply_fdr_to_measures(updated)
+            self._write_measures_unlocked(run_id, updated)
             bundle.measures = updated
         return bundle
 
@@ -1069,10 +1410,10 @@ class RunStore:
                 added_any = True
 
             if added_any:
-                _atomic_write_json(
-                    self.measures_file(run_id),
-                    [m.model_dump(mode="json") for m in existing],
-                )
+                from difflens.measures import apply_fdr_to_measures
+
+                apply_fdr_to_measures(existing)
+                self._write_measures_unlocked(run_id, existing)
             bundle.measures = existing
         return bundle, conflicts
 
@@ -1114,9 +1455,10 @@ class RunStore:
                     _atomic_write_json(afile, [a.model_dump(mode="json") for a in merged])
                     bundle.annotations = merged
         mfile = self.measures_file(bundle.run_id)
-        if bundle.measures and mfile.is_file():
+        metfile = self.metrics_file(bundle.run_id)
+        if bundle.measures and (metfile.is_file() or mfile.is_file()):
             with self._run_lock(bundle.run_id):
-                if mfile.is_file():
+                if metfile.is_file() or mfile.is_file():
                     local_measures = self._read_measures_unlocked(bundle.run_id)
                     local_names = {m.name.lower() for m in local_measures}
                     merged_m = list(local_measures)
@@ -1124,7 +1466,7 @@ class RunStore:
                         if m.name.lower() not in local_names:
                             merged_m.append(m)
                             local_names.add(m.name.lower())
-                    _atomic_write_json(mfile, [m.model_dump(mode="json") for m in merged_m])
+                    self._write_measures_unlocked(bundle.run_id, merged_m)
                     bundle.measures = merged_m
         self.save_run(bundle)
         return bundle

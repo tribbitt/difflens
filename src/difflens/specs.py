@@ -12,6 +12,8 @@ from typing import Any, Literal
 from difflens.schemas import ModelRef, RemedyOption, RunBundle, StructuredError
 
 _SSH_URL_RE = re.compile(r"^ssh://([^/]+)/(.+)$")
+_ENDPOINT_URL_RE = re.compile(r"^(https?|sglang|vllm|openai)://(.+)$", re.IGNORECASE)
+_MLX_URL_RE = re.compile(r"^mlx://(.+)$", re.IGNORECASE)
 # [user@]host:path (avoid Windows drive letters or URLs with ://)
 _HOST_PATH_RE = re.compile(r"^((?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*):(.+)$")
 _HF_HUB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -143,6 +145,45 @@ def parse_model_ref(raw: str, base_model: str | None = None) -> ModelRef:
         if _HF_HUB_RE.match(repo_part):
             s = repo_part
             revision = rev_part
+
+    m_mlx = _MLX_URL_RE.match(s)
+    if m_mlx:
+        target = m_mlx.group(1)
+        return ModelRef(
+            raw=raw,
+            kind="mlx",
+            host=None,
+            path=target,
+            base_model=absolute_if_local_dir(base_model),
+            revision=revision,
+            backend_kind="mlx",
+        )
+
+    m_ep = _ENDPOINT_URL_RE.match(s)
+    if m_ep:
+        scheme = m_ep.group(1).lower()
+        rest = m_ep.group(2)
+        if scheme in {"http", "https"}:
+            url = f"{scheme}://{rest}"
+            backend_kind: Literal["hf", "sglang", "vllm", "openai", "mlx"] = "openai"
+        else:
+            url = f"http://{rest}"
+            backend_kind = scheme  # type: ignore[assignment]
+        # Optional `#model_name` fragment identifies which model/LoRA to request on the server
+        model_path = url
+        endpoint_url = url
+        if "#" in url:
+            endpoint_url, model_path = url.split("#", 1)
+        return ModelRef(
+            raw=raw,
+            kind="endpoint",
+            host=None,
+            path=model_path,
+            base_model=base_model,
+            revision=revision,
+            endpoint_url=endpoint_url.rstrip("/"),
+            backend_kind=backend_kind,
+        )
 
     m_url = _SSH_URL_RE.match(s)
     if m_url:
@@ -485,6 +526,14 @@ def fingerprint_model_ref(ref: ModelRef) -> str:
         return fingerprint_local_checkpoint(Path(os.path.expanduser(ref.path)), base_model=ref.base_model)
     if ref.kind == "hf_hub":
         return fingerprint_hub_model(ref.path, ref.revision)
+    if ref.kind == "endpoint":
+        key = f"endpoint:{ref.backend_kind or 'openai'}:{ref.endpoint_url or ''}:{ref.path}:{ref.base_model or ''}"
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    if ref.kind == "mlx":
+        p = Path(os.path.expanduser(ref.path))
+        if safe_path_exists(p):
+            return fingerprint_local_checkpoint(p, base_model=ref.base_model)
+        return hashlib.sha256(f"mlx:{ref.path}@{ref.revision or 'main'}".encode()).hexdigest()[:16]
     raise ValueError(f"Cannot fingerprint '{ref.raw}' from this machine: probe the SSH host instead.")
 
 
@@ -652,13 +701,18 @@ def compute_run_fingerprint(
     dtype: str,
     extra: dict[str, Any] | None = None,
 ) -> str:
-    """Compute canonical run fingerprint for caching & idempotency."""
+    """Compute canonical run fingerprint for caching & idempotency.
+
+    Optional v2 sampling keys (`top_k`, `min_p`) are omitted when `None` so every v1 run
+    retains its exact historical fingerprint.
+    """
+    canon_sampling = {k: v for k, v in sampling.items() if not (k in {"top_k", "min_p"} and v is None)}
     blob = {
         "schema": "1.0",
         "fp_a": fp_a,
         "fp_b": fp_b,
         "prompts": prompts_payload,
-        "sampling": sampling,
+        "sampling": canon_sampling,
         "dtype": dtype,
         "extra": extra or {},
     }

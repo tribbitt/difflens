@@ -12,6 +12,8 @@ import torch.nn.functional as F
 
 _LAYER_LIST_PATHS: tuple[tuple[str, ...], ...] = (
     ("model", "layers"),
+    ("language_model", "model", "layers"),
+    ("language_model", "layers"),
     ("model", "decoder", "layers"),
     ("transformer", "h"),
     ("gpt_neox", "layers"),
@@ -24,6 +26,8 @@ _LAYER_LIST_PATHS: tuple[tuple[str, ...], ...] = (
 
 _FINAL_NORM_PATHS: tuple[tuple[str, ...], ...] = (
     ("model", "norm"),
+    ("language_model", "model", "norm"),
+    ("language_model", "norm"),
     ("model", "norm_f"),
     ("model", "embedding_norm"),
     ("model", "final_norm"),
@@ -259,6 +263,25 @@ class ModelAccessor:
     def device(self) -> torch.device:
         dev, _ = _module_device_dtype(self.lm_head)
         return dev
+
+    @property
+    def input_device(self) -> torch.device:
+        """Device where `input_ids` must live (embed_tokens, NOT lm_head, for multi-GPU device_map='auto')."""
+        getter = getattr(self.base_model, "get_input_embeddings", None)
+        if callable(getter):
+            try:
+                emb = getter()
+                if isinstance(emb, nn.Module):
+                    dev, _ = _module_device_dtype(emb)
+                    if dev.type != "meta":
+                        return dev
+            except Exception:
+                pass
+        if self.layers:
+            dev, _ = _module_device_dtype(self.layers[0])
+            if dev.type != "meta":
+                return dev
+        return self.device
 
     @property
     def dtype(self) -> torch.dtype:
@@ -527,7 +550,7 @@ def capture_position_trace(
         if acc.final_norm is not None:
             handles.append(acc.final_norm.register_forward_hook(_final_norm_hook))
 
-        dev = acc.device
+        dev = acc.input_device
         inp = input_ids.to(dev)
         with torch.no_grad():
             try:
@@ -641,27 +664,47 @@ def _apply_final_norm_fp32(final_norm: nn.Module, x_f32: torch.Tensor) -> torch.
         b = bias.detach().to(device=x_f32.device, dtype=torch.float32) if isinstance(bias, torch.Tensor) else None
         return F.layer_norm(x_f32, final_norm.normalized_shape, w, b, float(final_norm.eps))
 
-    # Execute a detached float32 clone of the exact norm module so every custom forward() is exact
-    try:
-        norm_f32 = copy.deepcopy(final_norm).to(device=x_f32.device, dtype=torch.float32)
-        norm_f32.eval()
-        with torch.no_grad():
-            out = norm_f32(x_f32)
-            if isinstance(out, tuple):
-                out = out[0]
-            return out.to(device=x_f32.device, dtype=torch.float32)
-    except Exception:
-        norm_dev, norm_dt = _module_device_dtype(final_norm)
-        out = final_norm(x_f32.to(device=norm_dev, dtype=norm_dt))
-        if isinstance(out, tuple):
-            out = out[0]
-        return out.to(device=x_f32.device, dtype=torch.float32)
+    # Execute a detached float32 clone of the exact norm module so every custom forward() is exact.
+    # Skip deepcopy when Accelerate offload hooks (`_hf_hook`) are attached to avoid copying meta tensors.
+    if not hasattr(final_norm, "_hf_hook"):
+        try:
+            norm_f32 = copy.deepcopy(final_norm).to(device=x_f32.device, dtype=torch.float32)
+            norm_f32.eval()
+            with torch.no_grad():
+                out = norm_f32(x_f32)
+                if isinstance(out, tuple):
+                    out = out[0]
+                return out.to(device=x_f32.device, dtype=torch.float32)
+        except Exception:
+            pass
+    norm_dev, norm_dt = _module_device_dtype(final_norm)
+    out = final_norm(x_f32.to(device=norm_dev, dtype=norm_dt))
+    if isinstance(out, tuple):
+        out = out[0]
+    return out.to(device=x_f32.device, dtype=torch.float32)
+
+
+def _is_plain_float_linear(module: nn.Module) -> bool:
+    """True only for exact unquantized `nn.Linear` with fp16/bf16/fp32 non-meta weights.
+
+    Prevents direct `weight` matmul from corrupting bitsandbytes (Linear4bit/8bit),
+    TorchAO, FP8 (`weight_scale_inv`), or PEFT-wrapped `lm_head` layers.
+    """
+    if type(module) is not nn.Linear:
+        return False
+    if hasattr(module, "lora_A") or hasattr(module, "weight_scale_inv") or hasattr(module, "_hf_hook"):
+        return False
+    weight = getattr(module, "weight", None)
+    if not isinstance(weight, torch.Tensor):
+        return False
+    if weight.device.type == "meta":
+        return False
+    return weight.dtype in {torch.float16, torch.bfloat16, torch.float32}
 
 
 def _apply_lm_head_fp32(lm_head: nn.Module, x_f32: torch.Tensor, *, include_bias: bool) -> torch.Tensor:
     """Compute `lm_head(x)` in float32 using chunked matmul to avoid VRAM spikes on large vocabs."""
-    is_plain_linear = isinstance(lm_head, nn.Linear) and not hasattr(lm_head, "lora_A")
-    if is_plain_linear:
+    if _is_plain_float_linear(lm_head):
         weight = lm_head.weight
         bias = lm_head.bias if include_bias else None
         dev = weight.device
@@ -787,8 +830,7 @@ def project_linear_deltas_for_tokens(
             x = _apply_lm_head_fp32(accessor.project_out, x, include_bias=False)
 
         lm_head = accessor.lm_head
-        is_plain_linear = isinstance(lm_head, nn.Linear) and not hasattr(lm_head, "lora_A")
-        if is_plain_linear:
+        if _is_plain_float_linear(lm_head):
             weight = lm_head.weight
             vocab_size = int(weight.shape[0])
             valid_positions = [i for i, tid in enumerate(token_ids) if 0 <= int(tid) < vocab_size]

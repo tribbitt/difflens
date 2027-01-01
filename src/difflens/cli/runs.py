@@ -267,3 +267,55 @@ def cmd_export(
                 console.print(f"Exported offline HTML report -> [green]{rich_escape(result['html_path'])}[/green]")
             if "bundle_path" in result:
                 console.print(f"Exported portable bundle -> [green]{rich_escape(result['bundle_path'])}[/green]")
+
+
+def cmd_cancel(
+    run_id: str = typer.Argument(..., help="Run ID to cancel."),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Cancel an active asynchronous diff job."""
+    from difflens.jobs import cancel_job
+
+    with reported_errors(json_output=json_output):
+        store = get_store()
+        try:
+            ok = cancel_job(run_id, store=store)
+        except FileNotFoundError:
+            fail_run_not_found(store, run_id, json_output=json_output)
+        if json_output:
+            emit_json({"ok": True, "run_id": run_id, "cancelled": ok})
+        else:
+            console.print(f"Cancel requested for [cyan]{rich_escape(run_id)}[/cyan] (cancelled={ok}).")
+
+
+def cmd_rm(
+    run_id: str = typer.Argument(..., help="Run ID to delete."),
+    force: bool = typer.Option(False, "--force", "-f", help="Cancel if running before deleting."),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Delete a saved run from the local store."""
+    from difflens.jobs import cancel_job, get_job_status
+
+    with reported_errors(json_output=json_output):
+        store = get_store()
+        try:
+            st = get_job_status(run_id, store=store)
+        except FileNotFoundError:
+            fail_run_not_found(store, run_id, json_output=json_output)
+        if st.get("status") in {"queued", "running"}:
+            if not force:
+                fail(
+                    StructuredError(
+                        error_code="RUN_ACTIVE",
+                        message=f"Run '{run_id}' is still running. Cancel it first or pass --force.",
+                    ),
+                    EXIT_RUNTIME_ERROR,
+                    json_output=json_output,
+                    suggested_command=command_line("cancel", run_id),
+                )
+            cancel_job(run_id, store=store)
+        deleted = store.delete_run(run_id)
+        if json_output:
+            emit_json({"ok": True, "run_id": run_id, "deleted": deleted})
+        else:
+            console.print(f"Deleted run [cyan]{rich_escape(run_id)}[/cyan] (deleted={deleted}).")

@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 
 from difflens.checks import (
+    build_prompt_index_row,
     compute_check_delta,
     compute_triage_score,
     evaluate_checks,
@@ -61,12 +62,15 @@ from difflens.engine.lockstep import (
 )
 from difflens.engine.logits_store import _SequentialLogitsStore
 from difflens.errors import is_out_of_memory
+from difflens.forensics import compute_run_summary
 from difflens.schemas import (
+    EstimationMeta,
     ModelRef,
     PreflightReport,
     PromptDiffResult,
     PromptItem,
     RebranchResult,
+    RolloutSample,
     RunBundle,
     RunProgress,
     SamplingConfig,
@@ -318,7 +322,11 @@ class DiffEngine:
         non_finite_mask_b: torch.Tensor | None = None,
         oov_input_tokens_a: int = 0,
         oov_input_tokens_b: int = 0,
+        secondary_lockstep_a: list[TokenDiff] | None = None,
+        raw_noise_floor_kl: float | None = None,
     ) -> PromptDiffResult:
+        import math
+
         h = self.handle
         prim_a = gen_a.primary
         prim_b = gen_b.primary
@@ -333,11 +341,37 @@ class DiffEngine:
         pass_count_a: int | None = None
         pass_count_b: int | None = None
         sample_caution: str | None = None
+        rollouts_a: list[RolloutSample] = []
+        rollouts_b: list[RolloutSample] = []
 
         if k_samples > 1:
+            for s_idx, o in enumerate(gen_a.all_outputs):
+                s_checks, s_ok = evaluate_checks(item.checks, o.text, o.stop_reason)
+                rollouts_a.append(
+                    RolloutSample(
+                        sample_idx=s_idx,
+                        text=o.text,
+                        stop_reason=o.stop_reason,
+                        token_count=len(o.token_ids),
+                        passed=s_ok,
+                        checks=s_checks,
+                    )
+                )
+            for s_idx, o in enumerate(gen_b.all_outputs):
+                s_checks, s_ok = evaluate_checks(item.checks, o.text, o.stop_reason)
+                rollouts_b.append(
+                    RolloutSample(
+                        sample_idx=s_idx,
+                        text=o.text,
+                        stop_reason=o.stop_reason,
+                        token_count=len(o.token_ids),
+                        passed=s_ok,
+                        checks=s_checks,
+                    )
+                )
             if item.checks:
-                pass_count_a = sum(1 for o in gen_a.all_outputs if evaluate_checks(item.checks, o.text, o.stop_reason)[1] is True)
-                pass_count_b = sum(1 for o in gen_b.all_outputs if evaluate_checks(item.checks, o.text, o.stop_reason)[1] is True)
+                pass_count_a = sum(1 for r in rollouts_a if r.passed is True)
+                pass_count_b = sum(1 for r in rollouts_b if r.passed is True)
                 passed_a = pass_count_a >= (k_samples + 1) // 2
                 passed_b = pass_count_b >= (k_samples + 1) // 2
                 if k_samples < 10:
@@ -371,15 +405,90 @@ class DiffEngine:
             tok_target = h.tokenizer_b if lockstep_source == "b" else h.tokenizer_a
             _map_tokens_to_segments(lockstep_ids, lockstep_tokens, seg_target, tok_target)
 
+        lockstep_b = lockstep_tokens if lockstep_source == "b" else []
+        lockstep_a = (
+            lockstep_tokens
+            if lockstep_source == "a"
+            else (list(secondary_lockstep_a) if secondary_lockstep_a is not None else [])
+        )
+        if lockstep_a and lockstep_source == "b" and segments_a:
+            _map_tokens_to_segments(prim_a.token_ids, lockstep_a, segments_a, h.tokenizer_a)
+
+        # Exclude non-finite sentinel tokens from v2 finite averages (never contaminate means with 100.0!)
+        finite_toks = [t for t in lockstep_tokens if not t.is_non_finite]
+        stat_toks = finite_toks if finite_toks else lockstep_tokens
+
         confident_flips = sum(1 for t in lockstep_tokens if t.is_confident_flip)
-        rank1_flips = sum(1 for t in lockstep_tokens if t.is_rank1_flip)
-        mean_kl = sum(t.kl for t in lockstep_tokens) / len(lockstep_tokens) if lockstep_tokens else 0.0
+        top1_flips = sum(1 for t in lockstep_tokens if (t.is_top1_flip if t.is_top1_flip is not None else t.is_rank1_flip))
+
+        mean_kl_ab = (
+            sum(float(t.kl_ab if t.kl_ab is not None else t.kl) for t in finite_toks) / len(finite_toks) if finite_toks else 0.0
+        )
+        mean_kl_ba = sum(float(t.kl_ba) for t in finite_toks) / len(finite_toks) if finite_toks else 0.0
+        mean_js = sum(float(t.js) for t in finite_toks) / len(finite_toks) if finite_toks else 0.0
+        mean_tv = sum(float(t.tv) for t in finite_toks) / len(finite_toks) if finite_toks else 0.0
+        mean_delta_h = sum(float(t.entropy_b - t.entropy_a) for t in finite_toks) / len(finite_toks) if finite_toks else 0.0
+        # Keep legacy mean_kl non-zero if all tokens are non-finite (matches test_nan_logit_injection)
+        mean_kl = mean_kl_ab if finite_toks else (sum(t.kl for t in stat_toks) / len(stat_toks) if stat_toks else 0.0)
         max_kl = max((t.kl for t in lockstep_tokens), default=0.0)
 
-        answer_kls = [t.kl for t in lockstep_tokens if t.segment == "answer"]
-        think_kls = [t.kl for t in lockstep_tokens if t.segment == "think"]
+        answer_kls = [float(t.kl_ab if t.kl_ab is not None else t.kl) for t in finite_toks if t.segment == "answer"]
+        think_kls = [float(t.kl_ab if t.kl_ab is not None else t.kl) for t in finite_toks if t.segment == "think"]
         answer_mean_kl = (sum(answer_kls) / len(answer_kls)) if answer_kls else mean_kl
         think_mean_kl = round(sum(think_kls) / len(think_kls), 6) if think_kls else None
+
+        # Pre-divergence (strictly on-policy) vs post-divergence partitioning at first token split t*
+        first_div_pos: int | None = None
+        min_len = min(len(prim_a.token_ids), len(prim_b.token_ids))
+        for p_idx in range(min_len):
+            if prim_a.token_ids[p_idx] != prim_b.token_ids[p_idx]:
+                first_div_pos = p_idx
+                break
+        if first_div_pos is None and len(prim_a.token_ids) != len(prim_b.token_ids):
+            first_div_pos = min_len
+
+        pre_div_mean_js: float | None = None
+        post_div_mean_js: float | None = None
+        if finite_toks:
+            if first_div_pos is None:
+                pre_div_mean_js = round(mean_js, 6)
+            else:
+                pre_js = [float(t.js) for t in finite_toks if t.pos <= first_div_pos]
+                post_js = [float(t.js) for t in finite_toks if t.pos > first_div_pos]
+                if pre_js:
+                    pre_div_mean_js = round(sum(pre_js) / len(pre_js), 6)
+                if post_js:
+                    post_div_mean_js = round(sum(post_js) / len(post_js), 6)
+
+        # Cross-NLL, Implicit Token Reward R(t) = sum_t (logp_b - logp_a), and chi^2 tail on finite tokens
+        dlogps_b = [float(t.delta_logp) for t in (lockstep_b or finite_toks) if not t.is_non_finite and t.delta_logp is not None]
+        delta_nll_a_on_b = round(-sum(dlogps_b) / len(dlogps_b), 6) if dlogps_b else None
+        implicit_reward_total = round(sum(dlogps_b), 4) if dlogps_b else None
+
+        dlogps_a = [float(t.delta_logp) for t in lockstep_a if not t.is_non_finite and t.delta_logp is not None]
+        delta_nll_b_on_a = round(-sum(dlogps_a) / len(dlogps_a), 6) if dlogps_a else None
+
+        chi2_terms: list[float] = []
+        for t in finite_toks:
+            if t.delta_logp is not None and math.isfinite(t.delta_logp):
+                r_clamped = math.exp(min(6.0, max(-6.0, float(t.delta_logp))))
+                chi2_terms.append((r_clamped - 1.0) ** 2)
+        chi2_mean = round(sum(chi2_terms) / len(chi2_terms), 4) if chi2_terms else None
+
+        early_toks = [t for t in finite_toks if t.pos < 16]
+        early_flips = sum(1 for t in early_toks if (t.is_top1_flip if t.is_top1_flip is not None else t.is_rank1_flip))
+        early_prefix_flip_rate = round(early_flips / len(early_toks), 4) if early_toks else 0.0
+
+        think_tokens_a = sum(
+            (s.token_end - s.token_start)
+            for s in segments_a
+            if s.kind == "think" and s.token_start is not None and s.token_end is not None
+        )
+        think_tokens_b = sum(
+            (s.token_end - s.token_start)
+            for s in segments_b
+            if s.kind == "think" and s.token_start is not None and s.token_end is not None
+        )
 
         effective_floor = max(float(noise_floor_kl), _NOISE_FLOOR_MIN)
         calibrated_div = mean_kl / effective_floor
@@ -403,12 +512,16 @@ class DiffEngine:
             stop_reason_b=prim_b.stop_reason,
             token_count_a=len(prim_a.token_ids),
             token_count_b=len(prim_b.token_ids),
+            think_tokens_a=think_tokens_a,
+            think_tokens_b=think_tokens_b,
             segments_a=segments_a,
             segments_b=segments_b,
             k_samples=k_samples,
             pass_count_a=pass_count_a,
             pass_count_b=pass_count_b,
             sample_caution=sample_caution,
+            rollouts_a=rollouts_a,
+            rollouts_b=rollouts_b,
             checks_a=checks_a,
             checks_b=checks_b,
             passed_a=passed_a,
@@ -416,14 +529,31 @@ class DiffEngine:
             check_delta=check_delta,  # type: ignore[arg-type]
             lockstep_source=lockstep_source,
             lockstep_tokens=lockstep_tokens,
+            lockstep_a=lockstep_a,
+            lockstep_b=lockstep_b,
             confident_flips=confident_flips,
-            rank1_flips=rank1_flips,
+            rank1_flips=top1_flips,
+            top1_flips=top1_flips,
             mean_kl=round(mean_kl, 6),
+            mean_kl_ab=round(mean_kl_ab, 6),
+            mean_kl_ba=round(mean_kl_ba, 6),
+            mean_js=round(mean_js, 6),
+            mean_tv=round(mean_tv, 6),
+            mean_delta_h=round(mean_delta_h, 6),
             max_kl=round(max_kl, 6),
             answer_mean_kl=round(answer_mean_kl, 6),
             think_mean_kl=think_mean_kl,
+            first_div_pos=first_div_pos,
+            pre_div_mean_js=pre_div_mean_js,
+            post_div_mean_js=post_div_mean_js,
+            delta_nll_a_on_b=delta_nll_a_on_b,
+            delta_nll_b_on_a=delta_nll_b_on_a,
+            implicit_reward_total=implicit_reward_total,
+            chi2_mean=chi2_mean,
+            early_prefix_flip_rate=early_prefix_flip_rate,
             calibrated_divergence=round(calibrated_div, 4),
             noise_floor_kl=round(effective_floor, 6),
+            raw_noise_floor_kl=round(raw_noise_floor_kl, 8) if raw_noise_floor_kl is not None else None,
             has_non_finite_logits=has_non_finite,
             non_finite_side=non_finite_side,
             oov_input_tokens_a=oov_input_tokens_a,
@@ -974,6 +1104,8 @@ class DiffEngine:
         sampling: SamplingConfig,
         thresholds: ThresholdConfig,
         noise_floor_kl: float,
+        *,
+        bidirectional: bool = True,
     ) -> PromptDiffResult:
         """Generate and score one prompt while both models are loaded (dual or lora_hot_swap)."""
         h = self.handle
@@ -989,7 +1121,27 @@ class DiffEngine:
         with h.use_model("b") as model_b:
             logits_b, oov_b = self._score_completion(model_b, "b", plan.prompt_ids, plan.completion_ids)
 
-        return self._build_prompt_result(
+        secondary_lockstep_a: list[TokenDiff] | None = None
+        if bidirectional and plan.source == "b" and gen_a.primary.token_ids:
+            if gen_a.primary.token_ids == gen_b.primary.token_ids and ids_a == ids_b:
+                # Identical completion & prompt: reuse primary lockstep_b without extra forward pass
+                secondary_lockstep_a = None
+            else:
+                with h.use_model("a") as model_a:
+                    la_on_a, _ = self._score_completion(model_a, "a", ids_a, gen_a.primary.token_ids)
+                with h.use_model("b") as model_b:
+                    lb_on_a, _ = self._score_completion(model_b, "b", ids_a, gen_a.primary.token_ids)
+                secondary_lockstep_a, _, _ = _compute_lockstep_token_diffs_with_health(
+                    lockstep_ids=gen_a.primary.token_ids,
+                    logits_a=la_on_a,
+                    logits_b=lb_on_a,
+                    tokenizer_a=h.tokenizer_a,
+                    tokenizer_b=h.tokenizer_b,
+                    lockstep_source="a",
+                    thresholds=thresholds,
+                )
+
+        res = self._build_prompt_result(
             item=item,
             rendered_a=ra,
             rendered_b=rb,
@@ -1006,7 +1158,12 @@ class DiffEngine:
             noise_floor_kl=noise_floor_kl,
             oov_input_tokens_a=oov_a,
             oov_input_tokens_b=oov_b,
+            secondary_lockstep_a=secondary_lockstep_a,
         )
+        if bidirectional and plan.source == "b" and not res.lockstep_a and gen_a.primary.token_ids == gen_b.primary.token_ids:
+            res.lockstep_a = list(res.lockstep_b)
+            res.delta_nll_b_on_a = res.delta_nll_a_on_b
+        return res
 
     def run_diff(
         self,
@@ -1019,6 +1176,8 @@ class DiffEngine:
         top_n_internals: int = 5,
         run_id: str | None = None,
         on_progress: ProgressCallback | None = None,
+        bidirectional: bool = True,
+        parity_mode: bool = False,
     ) -> RunBundle:
         """Execute full free-run + exact lockstep + top-N internals diff across all prompts.
 
@@ -1036,6 +1195,8 @@ class DiffEngine:
                 top_n_internals=top_n_internals,
                 run_id=run_id,
                 on_progress=on_progress,
+                bidirectional=bidirectional,
+                parity_mode=parity_mode,
             )
 
     def _run_diff(
@@ -1049,6 +1210,8 @@ class DiffEngine:
         top_n_internals: int,
         run_id: str | None,
         on_progress: ProgressCallback | None,
+        bidirectional: bool = True,
+        parity_mode: bool = False,
     ) -> RunBundle:
         sampling = sampling or SamplingConfig()
         thresholds = thresholds or ThresholdConfig()
@@ -1208,7 +1371,14 @@ class DiffEngine:
                     pr: PromptDiffResult | None = None
                     if idx not in prompt_errors:
                         with self._isolate_prompt_errors(idx, prompt_errors):
-                            pr = self._diff_prompt_coresident(item, rendered_list[idx], sampling, thresholds, noise_floor_kl)
+                            pr = self._diff_prompt_coresident(
+                                item,
+                                rendered_list[idx],
+                                sampling,
+                                thresholds,
+                                noise_floor_kl,
+                                bidirectional=bidirectional,
+                            )
                     if pr is None:
                         pr = _failed_prompt_result(item, prompt_errors[idx])
                     prompt_results.append(pr)
@@ -1269,7 +1439,9 @@ class DiffEngine:
         self._emit_progress(on_progress, done_progress)
 
         now = utcnow_iso()
-        return RunBundle(
+        vocab_a = getattr(h.tokenizer_a, "vocab_size", None)
+        vocab_b = getattr(h.tokenizer_b, "vocab_size", None)
+        bundle = RunBundle(
             run_id=rid,
             mode="gpu_diff",
             fingerprint=run_fp,
@@ -1284,6 +1456,12 @@ class DiffEngine:
             sampling=sampling,
             thresholds=thresholds,
             preflight=preflight,
+            estimation=EstimationMeta(
+                mode="exact",
+                vocab_size_a=int(vocab_a) if isinstance(vocab_a, int) else None,
+                vocab_size_b=int(vocab_b) if isinstance(vocab_b, int) else None,
+                vocab_mismatch=bool(vocab_a and vocab_b and int(vocab_a) != int(vocab_b)),
+            ),
             verdict=verdict,
             coverage=coverage,
             noise_floor_kl=round(effective_noise_floor, 6),
@@ -1295,8 +1473,158 @@ class DiffEngine:
                 "gpu_index": self.gpu_index,
                 "sequential": h.strategy == "sequential",
                 "trust_remote_code": self.trust_remote_code,
+                "bidirectional": bidirectional,
+                "parity_mode": parity_mode,
             },
         )
+        bundle.summary = compute_run_summary(bundle, is_parity_mode=parity_mode)
+        bundle.prompt_index = [build_prompt_index_row(p) for p in bundle.prompts]
+        return bundle
+
+    def run_prefill_diff(
+        self,
+        corpus: list[tuple[PromptItem, str, str | None]],
+        *,
+        thresholds: ThresholdConfig | None = None,
+        preflight: PreflightReport | None = None,
+        suite_source: str = "external_corpus",
+        run_id: str | None = None,
+        parity_mode: bool = False,
+        on_progress: ProgressCallback | None = None,
+    ) -> RunBundle:
+        """Zero-decode prefill-only lockstep diff on imported rollouts or human gold completions.
+
+        Each tuple is `(PromptItem, completion_b_or_ref, optional_completion_a)`. Both models score
+        each reference completion in a single teacher-forced prefill pass (no autoregressive decode).
+        """
+        with self._unload_on_failure():
+            thresholds = thresholds or ThresholdConfig()
+            rid = run_id or uuid.uuid4().hex[:12]
+            t_start = time.monotonic()
+            started_at = utcnow_iso()
+            h = self.handle
+            total = len(corpus)
+            prompt_results: list[PromptDiffResult] = []
+            prompt_durations: list[float] = []
+
+            with h.use_model("a") as model_a:
+                first_ids = render_prompt(h.tokenizer_a, corpus[0][0])[1] if corpus else []
+                noise_floor_kl = _estimate_noise_floor(model_a, first_ids, h.device)
+
+            for idx, (item, text_b, text_a_opt) in enumerate(corpus):
+                t0 = time.monotonic()
+                text_a = text_a_opt if text_a_opt is not None else text_b
+                ra, ids_a = render_prompt(h.tokenizer_a, item)
+                rb, ids_b = render_prompt(h.tokenizer_b, item)
+                ids_a = _ensure_nonempty_prompt_ids(ids_a, h.tokenizer_a)
+                ids_b = _ensure_nonempty_prompt_ids(ids_b, h.tokenizer_b)
+                comp_ids_b = [int(t) for t in h.tokenizer_b.encode(text_b, add_special_tokens=False)]
+                comp_ids_a = [int(t) for t in h.tokenizer_a.encode(text_a, add_special_tokens=False)]
+
+                gen_a = _PromptSideGen(
+                    primary=_GenOutput(text=text_a, token_ids=comp_ids_a, stop_reason="eos"),
+                    all_outputs=[_GenOutput(text=text_a, token_ids=comp_ids_a, stop_reason="eos")],
+                )
+                gen_b = _PromptSideGen(
+                    primary=_GenOutput(text=text_b, token_ids=comp_ids_b, stop_reason="eos"),
+                    all_outputs=[_GenOutput(text=text_b, token_ids=comp_ids_b, stop_reason="eos")],
+                )
+                plan = _plan_lockstep(ids_a, ids_b, gen_a, gen_b)
+                with h.use_model("a") as model_a:
+                    logits_a, oov_a = self._score_completion(model_a, "a", plan.prompt_ids, plan.completion_ids)
+                with h.use_model("b") as model_b:
+                    logits_b, oov_b = self._score_completion(model_b, "b", plan.prompt_ids, plan.completion_ids)
+
+                secondary_a: list[TokenDiff] | None = None
+                if plan.source == "b" and comp_ids_a and (comp_ids_a != comp_ids_b or ids_a != ids_b):
+                    with h.use_model("a") as model_a:
+                        la_on_a, _ = self._score_completion(model_a, "a", ids_a, comp_ids_a)
+                    with h.use_model("b") as model_b:
+                        lb_on_a, _ = self._score_completion(model_b, "b", ids_a, comp_ids_a)
+                    secondary_a, _, _ = _compute_lockstep_token_diffs_with_health(
+                        lockstep_ids=comp_ids_a,
+                        logits_a=la_on_a,
+                        logits_b=lb_on_a,
+                        tokenizer_a=h.tokenizer_a,
+                        tokenizer_b=h.tokenizer_b,
+                        lockstep_source="a",
+                        thresholds=thresholds,
+                    )
+
+                pr = self._build_prompt_result(
+                    item=item,
+                    rendered_a=ra,
+                    rendered_b=rb,
+                    prompt_ids_a=ids_a,
+                    prompt_ids_b=ids_b,
+                    gen_a=gen_a,
+                    gen_b=gen_b,
+                    logits_a=logits_a,
+                    logits_b=logits_b,
+                    lockstep_source=plan.source,
+                    lockstep_ids=plan.completion_ids,
+                    sampling=SamplingConfig(mode="greedy", k=1, max_new_tokens=max(1, len(comp_ids_b))),
+                    thresholds=thresholds,
+                    noise_floor_kl=noise_floor_kl,
+                    oov_input_tokens_a=oov_a,
+                    oov_input_tokens_b=oov_b,
+                    secondary_lockstep_a=secondary_a,
+                )
+                if plan.source == "b" and not pr.lockstep_a and comp_ids_a == comp_ids_b:
+                    pr.lockstep_a = list(pr.lockstep_b)
+                    pr.delta_nll_b_on_a = pr.delta_nll_a_on_b
+                prompt_results.append(pr)
+                prompt_durations.append(time.monotonic() - t0)
+                self._emit_prompt_done(on_progress, pr, idx + 1, total, prompt_durations)
+
+            prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
+            coverage, verdict = summarize_coverage_and_verdict(prompt_results, suite_source=suite_source)
+            fp_a = (preflight.model_a.fingerprint if preflight else None) or fingerprint_model_ref(self.ref_a)
+            fp_b = (preflight.model_b.fingerprint if preflight else None) or fingerprint_model_ref(self.ref_b)
+            run_fp = compute_run_fingerprint(
+                fp_a=fp_a,
+                fp_b=fp_b,
+                prompts_payload=[item.model_dump() for item, _, _ in corpus],
+                sampling=SamplingConfig().model_dump(),
+                dtype=self.dtype,
+                extra={"mode": "prefill_diff", "suite_source": suite_source},
+            )
+            now = utcnow_iso()
+            bundle = RunBundle(
+                run_id=rid,
+                mode="prefill_diff",
+                fingerprint=run_fp,
+                created_at=now,
+                started_at=started_at,
+                updated_at=now,
+                duration_sec=round(max(0.0, time.monotonic() - t_start), 2),
+                status="completed",
+                progress=RunProgress(
+                    stage="completed",
+                    message=verdict,
+                    completed_prompts=total,
+                    total_prompts=total,
+                ),
+                model_a=self.ref_a,
+                model_b=self.ref_b,
+                thresholds=thresholds,
+                preflight=preflight,
+                estimation=EstimationMeta(mode="exact"),
+                verdict=verdict,
+                coverage=coverage,
+                noise_floor_kl=round(max(float(noise_floor_kl), _NOISE_FLOOR_MIN), 6),
+                prompts=prompt_results,
+                metadata={
+                    "strategy": h.strategy,
+                    "device": str(h.device),
+                    "dtype": str(h.dtype),
+                    "prefill_only": True,
+                    "parity_mode": parity_mode,
+                },
+            )
+            bundle.summary = compute_run_summary(bundle, is_parity_mode=parity_mode)
+            bundle.prompt_index = [build_prompt_index_row(p) for p in bundle.prompts]
+            return bundle
 
     def _rebranch_side(
         self,

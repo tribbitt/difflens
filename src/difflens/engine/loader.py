@@ -515,14 +515,17 @@ def _from_pretrained_causal_lm(
     dtype: torch.dtype,
     revision: str | None = None,
     trust_remote_code: bool = False,
+    device_map: str | dict[str, Any] | None = None,
 ) -> nn.Module:
-    """Load an AutoModelForCausalLM compatible across transformers 4.x and 5.x."""
+    """Load an AutoModelForCausalLM compatible across transformers 4.x and 5.x (including multi-GPU device_map)."""
     common: dict[str, Any] = {
         "trust_remote_code": trust_remote_code,
         "low_cpu_mem_usage": True,
     }
     if revision is not None:
         common["revision"] = revision
+    if device_map is not None:
+        common["device_map"] = device_map
 
     try:
         model = AutoModelForCausalLM.from_pretrained(source, dtype=dtype, **common)
@@ -531,11 +534,27 @@ def _from_pretrained_causal_lm(
     return model
 
 
+def _is_sharded_or_quantized(model: nn.Module) -> bool:
+    """Return True if a model uses Accelerate `hf_device_map` or in-place quantization (BnB/GPTQ/AWQ/FP8)."""
+    if getattr(model, "hf_device_map", None):
+        return True
+    if getattr(model, "is_loaded_in_4bit", False) or getattr(model, "is_loaded_in_8bit", False):
+        return True
+    if getattr(model, "quantization_method", None) is not None:
+        return True
+    base = getattr(model, "get_base_model", lambda: None)()
+    if base is not None and base is not model:
+        return _is_sharded_or_quantized(base)
+    return False
+
+
 def _prepare_eval_model(model: nn.Module, device: torch.device) -> nn.Module:
-    model.to(device)
+    if not _is_sharded_or_quantized(model):
+        model.to(device)
     model.eval()
     for p in model.parameters():
-        p.requires_grad_(False)
+        if p.is_floating_point() or p.is_complex():
+            p.requires_grad_(False)
     return model
 
 

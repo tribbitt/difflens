@@ -9,7 +9,7 @@ import re
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from difflens.checks import evaluate_check, extract_answer_text
+from difflens.checks import evaluate_check, extract_answer_text, extract_think_text
 from difflens.schemas import (
     CheckSpec,
     DiffLensConfig,
@@ -20,11 +20,13 @@ from difflens.schemas import (
     RunBundle,
 )
 
-_ALLOWED_SPEC_FIELDS = frozenset({"name", "rule", "ask", "kind", "scale", "choices", "better", "margin"})
+_ALLOWED_SPEC_FIELDS = frozenset({"name", "rule", "ask", "kind", "scale", "choices", "better", "margin", "segment"})
+_VALID_SEGMENTS = frozenset({"answer", "think", "full"})
 _LINE_BREAK_CHARS = ("\n", "\r", "\u2028", "\u2029", "\u0085")
 _VALID_KINDS = frozenset({"number", "yes_no", "choice"})
 _NUMBER_BETTER = frozenset({"higher", "lower"})
 _YES_NO_BETTER = frozenset({"yes", "no"})
+_LEANING_VERDICT_NOTE = "Directional shift observed, but not statistically significant (p >= 0.05 or 95% CI crosses 0)."
 
 MeasureScalar = bool | int | float | str | None
 
@@ -199,6 +201,13 @@ def parse_measure(raw: dict[str, Any]) -> Measure:
             raise ValueError("'margin' is only allowed for number measures.")
         margin = raw_margin if kind == "number" else 0
 
+    raw_segment = raw.get("segment")
+    segment: Literal["answer", "think", "full"] = "answer"
+    if raw_segment is not None:
+        if not isinstance(raw_segment, str) or raw_segment not in _VALID_SEGMENTS:
+            raise ValueError(f"Invalid segment '{raw_segment}'; expected 'answer', 'think', or 'full'.")
+        segment = raw_segment  # type: ignore[assignment]
+
     return Measure(
         name=name,
         rule=rule,
@@ -208,6 +217,7 @@ def parse_measure(raw: dict[str, Any]) -> Measure:
         choices=choices,
         better=better,
         margin=margin,
+        segment=segment,
     )
 
 
@@ -229,6 +239,8 @@ def measure_to_spec_dict(measure: Measure) -> dict[str, Any]:
         spec["better"] = measure.better
     if measure.kind == "number" and measure.margin != 0:
         spec["margin"] = measure.margin
+    if measure.segment != "answer":
+        spec["segment"] = measure.segment
     return spec
 
 
@@ -258,6 +270,7 @@ def measure_specs_equal(a: Measure, b: Measure) -> bool:
         and a.choices == b.choices
         and a.better == b.better
         and float(a.margin) == float(b.margin)
+        and a.segment == b.segment
     )
 
 
@@ -330,12 +343,17 @@ def _parse_extracted_number(raw: str) -> int | float | None:
 
 
 def score_rule_value(measure: Measure, text: str, stop_reason: str = "unknown") -> bool | int | float | None:
-    """Evaluate a rule measure on one answer. Never raises on a bad rule or value."""
+    """Evaluate a rule measure on one answer (or `<think>` / `full` segment). Never raises on a bad rule or value."""
     if not measure.rule:
         return None
     try:
         kind, op, arg = _parse_rule(measure.rule)
-        answer = extract_answer_text(text)
+        if measure.segment == "think":
+            answer = extract_think_text(text)
+        elif measure.segment == "full":
+            answer = text or ""
+        else:
+            answer = extract_answer_text(text)
 
         if op == "words":
             val: bool | int | float | None = len(answer.split())
@@ -419,11 +437,270 @@ def compare_measure_values(
     return "changed"
 
 
+# ---------------------------------------------------------------------------
+# Paired statistical inference (BCa bootstrap CI, exact Wilcoxon / McNemar, BH-FDR)
+# ---------------------------------------------------------------------------
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _norm_ppf(p: float) -> float:
+    """Acklam's rational approximation to the standard normal inverse CDF (accurate to ~1e-9)."""
+    p = min(max(p, 1e-12), 1.0 - 1e-12)
+    a = (
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    )
+    plow = 0.02425
+    phigh = 1.0 - plow
+    if p < plow:
+        q = math.sqrt(-2.0 * math.log(p))
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        )
+    if p <= phigh:
+        q = p - 0.5
+        r = q * q
+        return (
+            (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5])
+            * q
+            / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+        )
+    q = math.sqrt(-2.0 * math.log(1.0 - p))
+    return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+        (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+    )
+
+
+def paired_bca_bootstrap_ci(
+    deltas: Sequence[float],
+    *,
+    alpha: float = 0.05,
+    n_resamples: int = 2000,
+    seed: int = 42,
+) -> tuple[float, float] | None:
+    """Compute a deterministic paired BCa (bias-corrected & accelerated) bootstrap CI for mean(deltas)."""
+    n = len(deltas)
+    if n < 2:
+        return None
+    import numpy as np
+
+    arr = np.asarray(deltas, dtype=np.float64)
+    obs = float(arr.mean())
+    if float(np.ptp(arr)) == 0.0:
+        return round(obs, 6), round(obs, 6)
+
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(n_resamples, n))
+    boot_means = arr[idx].mean(axis=1)
+    boot_means.sort()
+
+    # Bias-correction factor z0
+    prop_less = float(np.mean(boot_means < obs))
+    prop_less = min(max(prop_less, 1.0 / (2 * n_resamples)), 1.0 - 1.0 / (2 * n_resamples))
+    z0 = _norm_ppf(prop_less)
+
+    # Acceleration factor a via jackknife
+    total = float(arr.sum())
+    jack = (total - arr) / (n - 1)
+    jack_mean = float(jack.mean())
+    diff = jack_mean - jack
+    denom = float(np.sum(diff**2)) ** 1.5
+    acc = float(np.sum(diff**3)) / (6.0 * denom) if denom > 1e-15 else 0.0
+
+    z_lo = _norm_ppf(alpha / 2.0)
+    z_hi = _norm_ppf(1.0 - alpha / 2.0)
+
+    def _adj_q(z_a: float) -> float:
+        d = 1.0 - acc * (z0 + z_a)
+        if abs(d) < 1e-9:
+            return alpha / 2.0 if z_a < 0 else 1.0 - alpha / 2.0
+        q = _norm_cdf(z0 + (z0 + z_a) / d)
+        return min(max(q, 0.0), 1.0)
+
+    q_lo = _adj_q(z_lo)
+    q_hi = _adj_q(z_hi)
+    lo = float(np.quantile(boot_means, q_lo))
+    hi = float(np.quantile(boot_means, q_hi))
+    return round(lo, 6), round(hi, 6)
+
+
+def exact_mcnemar_pvalue(b_count: int, c_count: int) -> float:
+    """Two-sided exact McNemar p-value using log-space binomial probabilities (overflow-safe)."""
+    n = b_count + c_count
+    if n <= 0:
+        return 1.0
+    k = min(b_count, c_count)
+    log_half = -math.log(2.0)
+    log_n_fact = math.lgamma(n + 1)
+    tail = 0.0
+    for i in range(k + 1):
+        log_p = log_n_fact - math.lgamma(i + 1) - math.lgamma(n - i + 1) + n * log_half
+        tail += math.exp(log_p)
+    return min(1.0, 2.0 * tail)
+
+
+def wilcoxon_signed_rank_pvalue(deltas: Sequence[float]) -> float:
+    """Two-sided Wilcoxon signed-rank p-value (exact DP for n_nz <= 20, continuity-corrected normal above)."""
+    nz = [float(d) for d in deltas if abs(float(d)) > 1e-12]
+    n = len(nz)
+    if n == 0:
+        return 1.0
+
+    # Assign average ranks to |d|
+    order = sorted(range(n), key=lambda i: abs(nz[i]))
+    ranks = [0.0] * n
+    tie_groups: list[int] = []
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and abs(abs(nz[order[j]]) - abs(nz[order[i]])) <= 1e-12:
+            j += 1
+        avg_rank = 0.5 * (i + 1 + j)
+        for k in range(i, j):
+            ranks[order[k]] = avg_rank
+        if j - i > 1:
+            tie_groups.append(j - i)
+        i = j
+
+    w_plus = sum(ranks[idx] for idx in range(n) if nz[idx] > 0)
+    w_minus = sum(ranks[idx] for idx in range(n) if nz[idx] < 0)
+    w_obs = min(w_plus, w_minus)
+
+    # Exact DP when no ties and n <= 20
+    if not tie_groups and n <= 20:
+        max_sum = n * (n + 1) // 2
+        dp = [0] * (max_sum + 1)
+        dp[0] = 1
+        for r in range(1, n + 1):
+            for s in range(max_sum, r - 1, -1):
+                dp[s] += dp[s - r]
+        obs_int = int(round(w_obs))
+        total_ways = 1 << n
+        p = 2.0 * sum(dp[: obs_int + 1]) / total_ways
+        return min(1.0, p)
+
+    mean_w = n * (n + 1) / 4.0
+    var_w = n * (n + 1) * (2 * n + 1) / 24.0
+    if tie_groups:
+        var_w -= sum(t * (t * t - 1) for t in tie_groups) / 48.0
+    if var_w <= 1e-12:
+        return 1.0
+    z = (abs(w_plus - mean_w) - 0.5) / math.sqrt(var_w)
+    z = max(0.0, z)
+    return min(1.0, 2.0 * (1.0 - _norm_cdf(z)))
+
+
+def _compute_metric_verdict(
+    measure: Measure,
+    delta_mean: float | None,
+    ci_low: float | None,
+    ci_high: float | None,
+    p_or_q: float | None,
+    worse: int,
+    improved: int,
+    changed: int,
+) -> tuple[Literal["worse", "better", "leaning_worse", "leaning_better", "changed", "unchanged"], str | None]:
+    if measure.better is None:
+        if changed > 0 or (delta_mean is not None and abs(delta_mean) > float(measure.margin) + 1e-9):
+            return "changed", None
+        return "unchanged", None
+
+    if delta_mean is None:
+        if worse == 0 and improved == 0:
+            return "unchanged", None
+        direction_is_better = improved > worse
+        sig = p_or_q is not None and p_or_q < 0.05
+        if direction_is_better:
+            return ("better", None) if sig else ("leaning_better", _LEANING_VERDICT_NOTE)
+        return ("worse", None) if sig else ("leaning_worse", _LEANING_VERDICT_NOTE)
+
+    margin = float(measure.margin)
+    if abs(delta_mean) <= margin + 1e-9 and worse == 0 and improved == 0:
+        return "unchanged", None
+
+    if measure.kind == "number":
+        want_positive = measure.better == "higher"
+    elif measure.kind == "yes_no":
+        want_positive = measure.better == "yes"
+    else:
+        want_positive = True
+
+    signed_effect = delta_mean if want_positive else -delta_mean
+    if abs(signed_effect) <= margin + 1e-9:
+        if worse == 0 and improved == 0:
+            return "unchanged", None
+        return ("leaning_better", _LEANING_VERDICT_NOTE) if improved >= worse else ("leaning_worse", _LEANING_VERDICT_NOTE)
+
+    ci_excludes_zero = (
+        ci_low is not None and ci_high is not None and ((ci_low > 0.0 and ci_high > 0.0) or (ci_low < 0.0 and ci_high < 0.0))
+    )
+    is_sig = (p_or_q is not None and p_or_q < 0.05) and (ci_excludes_zero or ci_low is None) and abs(signed_effect) > margin
+    if signed_effect > 0:
+        return ("better", None) if is_sig else ("leaning_better", _LEANING_VERDICT_NOTE)
+    return ("worse", None) if is_sig else ("leaning_worse", _LEANING_VERDICT_NOTE)
+
+
+def apply_fdr_to_measures(measures: Sequence[Measure]) -> None:
+    """Compute Benjamini-Hochberg FDR q-values across all metrics with finite p-values and refresh verdicts."""
+    indexed = [
+        (i, m.summary.p_value)
+        for i, m in enumerate(measures)
+        if m.summary.p_value is not None and math.isfinite(m.summary.p_value)
+    ]
+    k = len(indexed)
+    if k == 0:
+        return
+    indexed.sort(key=lambda pair: pair[1])  # type: ignore[arg-type]
+    q_vals = [1.0] * k
+    running_min = 1.0
+    for rank in range(k, 0, -1):
+        p = float(indexed[rank - 1][1])  # type: ignore[arg-type]
+        running_min = min(running_min, p * k / rank)
+        q_vals[rank - 1] = min(1.0, running_min)
+    for pos, (m_idx, _) in enumerate(indexed):
+        m = measures[m_idx]
+        s = m.summary
+        s.q_value = round(q_vals[pos], 6)
+        verdict, note = _compute_metric_verdict(
+            m, s.delta_mean, s.ci_95_low, s.ci_95_high, s.q_value, s.worse, s.improved, s.changed
+        )
+        s.verdict = verdict
+        s.verdict_note = note
+
+
 def recompute_measure_summary(
     measure: Measure,
     prompts: Sequence[PromptDiffResult],
 ) -> MeasureSummary:
-    """Recompute `change` on each stored value and aggregate `MeasureSummary` over non-error prompts."""
+    """Recompute `change` on each stored value and aggregate `MeasureSummary` with paired statistics."""
     eligible_pids = [p.prompt_id for p in prompts if not p.error]
     eligible_set = set(eligible_pids)
 
@@ -438,6 +715,9 @@ def recompute_measure_summary(
     b_nums: list[float] = []
     a_yes = 0
     b_yes = 0
+    yes_no_deltas: list[float] = []
+    mcnemar_b = 0  # A=True, B=False (or A=better, B!=better)
+    mcnemar_c = 0  # A=False, B=True (or A!=better, B=better)
     a_counts: dict[str, int] = dict.fromkeys(measure.choices or [], 0)
     b_counts: dict[str, int] = dict.fromkeys(measure.choices or [], 0)
 
@@ -474,27 +754,70 @@ def recompute_measure_summary(
                 a_nums.append(float(val_a))  # type: ignore[arg-type]
                 b_nums.append(float(val_b))  # type: ignore[arg-type]
             elif measure.kind == "yes_no":
-                if val_a is True:
+                ba = val_a is True
+                bb = val_b is True
+                if ba:
                     a_yes += 1
-                if val_b is True:
+                if bb:
                     b_yes += 1
+                yes_no_deltas.append(float(int(bb) - int(ba)))
+                if ba and not bb:
+                    mcnemar_b += 1
+                elif not ba and bb:
+                    mcnemar_c += 1
             else:
                 sa, sb = str(val_a), str(val_b)
                 a_counts[sa] = a_counts.get(sa, 0) + 1
                 b_counts[sb] = b_counts.get(sb, 0) + 1
+                if measure.better is not None:
+                    ba = sa == measure.better
+                    bb = sb == measure.better
+                    yes_no_deltas.append(float(int(bb) - int(ba)))
+                    if ba and not bb:
+                        mcnemar_b += 1
+                    elif not ba and bb:
+                        mcnemar_c += 1
 
     agg_a: float | dict[str, int] | None = None
     agg_b: float | dict[str, int] | None = None
+    delta_mean: float | None = None
+    ci_low: float | None = None
+    ci_high: float | None = None
+    p_value: float | None = None
+    test_name: str | None = None
+
     if compared > 0:
         if measure.kind == "number":
             agg_a = round(sum(a_nums) / compared, 6)
             agg_b = round(sum(b_nums) / compared, 6)
+            deltas = [b - a for a, b in zip(a_nums, b_nums)]
+            delta_mean = round(sum(deltas) / compared, 6)
+            ci = paired_bca_bootstrap_ci(deltas)
+            if ci is not None:
+                ci_low, ci_high = ci
+            p_value = round(wilcoxon_signed_rank_pvalue(deltas), 6)
+            test_name = "wilcoxon_signed_rank"
         elif measure.kind == "yes_no":
             agg_a = round(a_yes / compared, 6)
             agg_b = round(b_yes / compared, 6)
+            delta_mean = round(agg_b - agg_a, 6)
+            ci = paired_bca_bootstrap_ci(yes_no_deltas)
+            if ci is not None:
+                ci_low, ci_high = ci
+            p_value = round(exact_mcnemar_pvalue(mcnemar_b, mcnemar_c), 6)
+            test_name = "mcnemar_exact"
         else:
             agg_a = a_counts
             agg_b = b_counts
+            if measure.better is not None and yes_no_deltas:
+                delta_mean = round(sum(yes_no_deltas) / compared, 6)
+                ci = paired_bca_bootstrap_ci(yes_no_deltas)
+                if ci is not None:
+                    ci_low, ci_high = ci
+                p_value = round(exact_mcnemar_pvalue(mcnemar_b, mcnemar_c), 6)
+                test_name = "mcnemar_exact"
+
+    verdict, verdict_note = _compute_metric_verdict(measure, delta_mean, ci_low, ci_high, p_value, worse, improved, changed)
 
     summary = MeasureSummary(
         a=agg_a,
@@ -505,6 +828,14 @@ def recompute_measure_summary(
         same=same,
         changed=changed,
         missing=missing,
+        delta_mean=delta_mean,
+        ci_95_low=ci_low,
+        ci_95_high=ci_high,
+        p_value=p_value,
+        q_value=p_value,
+        test_name=test_name,
+        verdict=verdict,
+        verdict_note=verdict_note,
     )
     measure.summary = summary
     return summary
@@ -550,6 +881,7 @@ def apply_measures_to_bundle(
             recompute_measure_summary(fallback, bundle.prompts)
             scored.append(fallback)
     bundle.measures = scored
+    apply_fdr_to_measures(bundle.measures)
     return bundle
 
 
@@ -699,12 +1031,12 @@ def apply_measure_scores(
         if not isinstance(row, dict):
             raise ValueError(f"Row {idx}: expected an object.")
 
-        allowed_row_keys = {"measure", "value", "why", "key", "prompt_id", "side"}
+        allowed_row_keys = {"measure", "metric", "value", "why", "key", "prompt_id", "side"}
         extra_keys = [k for k in row if k not in allowed_row_keys]
         if extra_keys:
             raise ValueError(f"Row {idx}: unknown field(s) {', '.join(repr(k) for k in extra_keys)}.")
 
-        raw_mname = row.get("measure")
+        raw_mname = row.get("measure") if row.get("measure") is not None else row.get("metric")
         if not isinstance(raw_mname, str) or not raw_mname.strip():
             raise ValueError(f"Row {idx}: missing 'measure' name.")
         measure = measure_by_lower.get(raw_mname.strip().lower())
@@ -776,5 +1108,6 @@ def apply_measure_scores(
     for m in measures:
         if m.name.lower() in touched:
             recompute_measure_summary(m, bundle.prompts)
+    apply_fdr_to_measures(measures)
 
     return measures

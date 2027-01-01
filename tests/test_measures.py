@@ -388,7 +388,7 @@ def test_blind_answers_to_score_deduplicates_equal_answers_and_scores_atomically
     scored = store.load_run("run_blind")
     p_dump = next(m for m in scored.measures if m.name == "polite").model_dump(mode="json")
     assert p_dump["values"]["p_diff"] == {"a": 4, "b": 2, "why_a": "", "why_b": "terse", "change": "worse"}
-    assert p_dump["summary"] == {
+    for key, val in {
         "a": 4.5,
         "b": 3.5,
         "compared": 2,
@@ -397,7 +397,10 @@ def test_blind_answers_to_score_deduplicates_equal_answers_and_scores_atomically
         "same": 1,
         "changed": 0,
         "missing": 0,
-    }
+        "delta_mean": -1.0,
+        "verdict": "leaning_worse",
+    }.items():
+        assert p_dump["summary"][key] == val
     t_dump = next(m for m in scored.measures if m.name == "tone").model_dump(mode="json")
     assert t_dump["summary"]["a"] == {"formal": 1, "casual": 0}
     assert t_dump["summary"]["b"] == {"formal": 0, "casual": 1}

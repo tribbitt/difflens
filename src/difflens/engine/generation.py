@@ -106,14 +106,14 @@ def _build_generation_config(
             "do_sample": True,
             "temperature": max(float(sampling.temperature), 1e-5),
             "top_p": float(sampling.top_p),
-            "top_k": 0,  # Off. `None` means "not set", which `generate()` replaces with 50
+            "top_k": int(sampling.top_k) if sampling.top_k is not None else 0,  # `None` -> 50 in transformers
+            "min_p": float(sampling.min_p) if sampling.min_p is not None else None,
         }
     else:
-        mode_kwargs = {"do_sample": False, "temperature": None, "top_p": None, "top_k": None}
+        mode_kwargs = {"do_sample": False, "temperature": None, "top_p": None, "top_k": None, "min_p": None}
     return GenerationConfig(
         **mode_kwargs,
         typical_p=None,
-        min_p=None,
         repetition_penalty=1.0,
         no_repeat_ngram_size=0,
         max_new_tokens=int(sampling.max_new_tokens),
@@ -138,7 +138,14 @@ def _generate_one(
             f"Prompt token ID {max(prompt_ids)} is outside the model's {vocab_limit}-row input embedding. "
             "The tokenizer has tokens that the model was never resized for."
         )
-    input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+    # Respect multi-GPU device_map='auto' input embedding device if present
+    input_dev = device
+    if getattr(model, "hf_device_map", None):
+        try:
+            input_dev = ModelAccessor(model).input_device
+        except Exception:
+            input_dev = device
+    input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=input_dev)
     attention_mask = torch.ones_like(input_ids)
 
     eos_ids = _collect_eos_ids(model, tokenizer)

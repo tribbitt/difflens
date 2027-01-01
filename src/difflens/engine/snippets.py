@@ -40,7 +40,7 @@ def _model_loader_expr(
     dtype_expr: str | None,
     trust_remote_code: bool = False,
 ) -> str:
-    base_kwargs: list[str] = []
+    base_kwargs: list[str] = ['device_map="auto"']
     if dtype_expr is not None:
         base_kwargs.append(f"torch_dtype={dtype_expr}")
     if trust_remote_code:
@@ -137,9 +137,11 @@ def generate_repro_snippet(
     safe_prompt_preview = _safe_str(prompt_result.prompt_text[:120])
     safe_model_b_path = _safe_str(bundle.model_b.path)
 
-    return f"""# DiffLens repro: prompt_id={safe_prompt_id} @ token {pos} (side={safe_side})
+    return f"""# DiffLens v2 standalone repro: prompt_id={safe_prompt_id} @ token {pos} (side={safe_side})
 # Prompt: {safe_prompt_preview}
+import math
 import torch
+import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 {peft_import}
 PROMPT_ID = {safe_prompt_id}
@@ -151,28 +153,36 @@ tokenizer = {tok_expr}
 model_a = {load_a}.eval()
 model_b = {load_b}.eval()
 
-def trace_layers(model, ids):
-    from difflens.engine.hooks import ModelAccessor, capture_position_trace, clamp_token_ids, project_to_vocab
+@torch.no_grad()
+def next_token_logprobs(model, ids):
+    emb = model.get_input_embeddings().weight
+    vocab_limit = int(emb.shape[0])
+    safe_ids = [t if 0 <= t < vocab_limit else 0 for t in ids]
+    inp = torch.tensor([safe_ids], dtype=torch.long, device=emb.device)
+    logits = model(input_ids=inp, use_cache=False).logits[0, -1].float().cpu()
+    return logits, F.log_softmax(logits, dim=-1)
 
-    ids, _ = clamp_token_ids(model, tokenizer, ids)  # a model can lack tokens that the other model added
-    acc = ModelAccessor(model)
-    tr = capture_position_trace(model, torch.tensor([ids]), target_pos=len(ids) - 1, accessor=acc)
-    lens = [project_to_vocab(acc, r) for r in tr.layer_residuals]
-    return tr.final_logits, tr.layer_residuals, lens
+logits_a, log_pa = next_token_logprobs(model_a, PREFIX_IDS)
+logits_b, log_pb = next_token_logprobs(model_b, PREFIX_IDS)
+pa, pb = log_pa.exp(), log_pb.exp()
+v = min(pa.shape[-1], pb.shape[-1])
+kl_ab = float((pa[:v] * (log_pa[:v] - log_pb[:v])).sum().clamp(min=0.0))
+kl_ba = float((pb[:v] * (log_pb[:v] - log_pa[:v])).sum().clamp(min=0.0))
+log_m = torch.logaddexp(log_pa[:v], log_pb[:v]) - math.log(2.0)
+js = float(0.5 * ((pa[:v] * (log_pa[:v] - log_m)).sum() + (pb[:v] * (log_pb[:v] - log_m)).sum()).clamp(min=0.0))
+h_a = float(-(pa * log_pa).sum())
+h_b = float(-(pb * log_pb).sum())
+print(f"pos={pos}: KL(A||B)={{kl_ab:.4f}} KL(B||A)={{kl_ba:.4f}} JS={{js:.4f}} H(A)={{h_a:.3f}} H(B)={{h_b:.3f}} dH={{h_b-h_a:+.3f}} nats")
 
-logits_a, res_a, lens_a = trace_layers(model_a, PREFIX_IDS)
-logits_b, res_b, lens_b = trace_layers(model_b, PREFIX_IDS)
 tok_a = TOK_A_ID if TOK_A_ID is not None else int(logits_a.argmax())
-if TOK_B_ID is not None and TOK_B_ID != tok_a:
-    tok_b = TOK_B_ID
-else:
-    cand_b = int(logits_b.argmax())
-    tok_b = cand_b if cand_b != tok_a else int(logits_b.topk(min(2, logits_b.shape[-1])).indices[-1])
-print(f"Comparing A={{tokenizer.decode([tok_a])!r}} vs B={{tokenizer.decode([tok_b])!r}} at pos {pos}")
-for l, (ra, rb, la, lb) in enumerate(zip(res_a, res_b, lens_a, lens_b)):
-    d_logit = (lb[tok_b] - lb[tok_a]) - (la[tok_b] - la[tok_a])
-    l2 = float((rb - ra).norm().item()) if ra.shape == rb.shape else abs(float(rb.norm().item()) - float(ra.norm().item()))
-    print(f"L{{l:02d}}: delta_logit={{d_logit:+.3f}}  residual_L2={{l2:.4f}}")
+tok_b = TOK_B_ID if (TOK_B_ID is not None and TOK_B_ID != tok_a) else int(logits_b.argmax())
+print(f"A={{tokenizer.decode([tok_a])!r}} (pA={{pa[tok_a]:.4f}}, pB={{pb[tok_a]:.4f}}) vs B={{tokenizer.decode([tok_b])!r}} (pA={{pa[tok_b]:.4f}}, pB={{pb[tok_b]:.4f}})")
+
+# Counterfactual rebranch: force tok_b (or tok_a) and compare greedy continuations
+# for name, m in (("A", model_a), ("B", model_b)):
+#     dev = m.get_input_embeddings().weight.device
+#     out = m.generate(torch.tensor([PREFIX_IDS + [tok_b]], device=dev), max_new_tokens=64, do_sample=False)
+#     print(name, tokenizer.decode(out[0, len(PREFIX_IDS):], skip_special_tokens=True))
 
 # Optional nnsight equivalent:
 # from nnsight import LanguageModel

@@ -52,44 +52,43 @@ difflens diff <model_a> <model_b> --from-run <run_id> --only-regressions --async
 
 ```bash
 difflens show <run_id> --json
+difflens show <run_id> --ledger --json
+difflens show <run_id> --weights --json
 difflens show <run_id> <prompt_id> --json
 difflens show <run_id> <token_ref> --lens --json
 difflens show <run_id> <token_ref> --snippet
+difflens amplify <model_a> <model_b> -p "<prompt>" --alpha 0,0.5,1.0,1.5 --json
+difflens weights <ckpt_a> <ckpt_b> --json
+difflens import <file_a> <file_b> --json
+difflens probe <run_id> <prompt_id|token_ref> --op think-curve|rebranch|anchors|swaps|causal-lora|causal-patch|moe-routing --json
 ```
 
 - A token ref is `<prompt_id>.<a|b>.t<pos>`, for example `g1.b.t4`. Take it from `top_token_ref` or `cached_internals_refs`.
-- `token_a` and `token_b` are the tokens that A and B prefer. A positive `delta_logit` favors `token_b`.
-- `inflection_layer` is the split layer: the earliest layer from which Model A favors its token and Model B favors its token continuously through the final layer (with at least a 0.25-logit total gap, ignoring within-0.1-logit noise near zero). It is `null` when the models have different layer counts, agree at the final layer, or end within 0.25 logit of a tie. `largest_step_layer` is the layer with the largest single-layer change of the logit gap; quote `inflection_summary`.
-- `dla_summary` says if the peak layer pushes toward or against the choice of B.
-- `internals_cached: false` means that this token has no layer data.
-- `--full` adds every layer (about 25 KB for a token). For a whole run it can pass 700 KB, so send that to a file.
+- All divergences (`kl_ab`, `kl_ba`, `js`, `entropy_a`, `entropy_b`, `delta_logp`) are in `nats` (float32).
+- `token_a` and `token_b` are the top-1 tokens of A and B. A positive `delta_logit` favors `token_b`.
+- `inflection_layer` is the earliest layer from which Model A favors its token and Model B favors its token continuously through the final layer (at least 0.25-logit total gap). Logit lens and Block DLA have `evidence_type: "observational"`; use `difflens probe --op causal-lora` or `--op causal-patch` for `evidence_type: "causal"`.
+- `dla_summary` states whether the peak layer pushes toward or against `token_b`.
+- `internals_cached: false` means this token has no cached layer trace.
+- `--full` adds every layer (~25 KB per token). For a whole run it can exceed 700 KB; redirect to a file if needed.
 
-## 4. Measure what the user cares about
+## 4. Define and score evaluation metrics
 
-A check is pass or fail. A measure gives each answer a number, a yes or no, or a label, and compares A with B on it. Add one to any
-finished run. No model loads again.
+A check is binary pass/fail. A **metric** assigns each answer a number, yes/no, or category label, and computes paired BCa bootstrap 95% CIs, exact Wilcoxon / McNemar `p_value`, BH-FDR `q_value`, and statistical `verdict` (`worse`, `better`, `leaning_worse`, `leaning_better`, `changed`, `unchanged`). `difflens measure` remains supported as an alias.
 
 ```bash
-difflens measure add <run_id> words --rule words --json
-difflens measure add <run_id> polite --ask "How polite is it? 1 is rude, 5 is very polite." --scale 1-5 --better higher --json
-difflens measure add <run_id> tone --ask "What tone does it have?" --choices formal,casual --json
-difflens measure next <run_id> --json
-difflens measure score <run_id> scores.jsonl --json
+difflens metric add <run_id> words --rule words --json
+difflens metric add <run_id> polite --ask "How polite is it? 1 is rude, 5 is very polite." --scale 1-5 --better higher --json
+difflens metric add <run_id> tone --ask "What tone does it have?" --choices formal,casual --json
+difflens metric next <run_id> --json
+difflens metric score <run_id> scores.jsonl --json
 ```
 
-- `--rule` scores at once: `words`, `characters`, `count:REGEX`, `number:REGEX`, `json`, `no_loop`, `contains:TEXT`, `not_contains:TEXT`, `regex:REGEX`.
-- `--ask` waits for you. `next` gives `questions` and up to 20 `answers`, and does not say which model wrote them. Read each answer, and
-  write one line for each of its `measures`: `{"key": "...", "measure": "polite", "value": 4, "why": "..."}`. A label must
-  be exactly one of `choices`. Use `true` or `false` for yes or no. If `remaining` was not 0, run `next` again after `score`.
-- In a `summary`, `a` is Model A and `b` is Model B: the mean, the share of yes from 0 to 1, or the count of each label.
-- Score all answers with the same standard, from the text alone. Do not open the run to see which model wrote one.
-- For your own metric, leave out `--rule` and `--ask`, and give `prompt_id`, `side` (`a` or `b`), `measure`, and `value` on each line.
-- Set `--better` only if the user has a clear preference. Without it, a difference counts as `changed`, not `worse`.
-- A bad line saves nothing: the message names the line. `moved_prompt_ids` in `difflens show <run_id> --json` are the prompts to read first.
-- To use measures in each new run, put them in `difflens.yaml` and pass it as `--suite`:
+- `--rule` scores immediately: `words`, `characters`, `count:REGEX`, `number:REGEX`, `json`, `no_loop`, `contains:TEXT`, `not_contains:TEXT`, `regex:REGEX`.
+- `--ask` collects blind scores. `next` returns `questions` and up to 20 anonymized `answers` without model identities. Write one JSONL row per needed metric: `{"key": "...", "metric": "polite", "value": 4, "why": "..."}` (`"measure"` is also accepted).
+- To configure metrics for every run, put `metrics:` (legacy `measures:` also works) in `difflens.yaml`:
 
 ```yaml
-measures:
+metrics:
   words: words
   polite: {ask: "How polite is it? 1 is rude, 5 is very polite.", scale: [1, 5], better: higher}
 ```

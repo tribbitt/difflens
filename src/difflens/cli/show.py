@@ -274,6 +274,15 @@ def cmd_show(
     lens: bool = typer.Option(False, "--lens", help="Add a summary of the layers for a token ref. With --full, add every layer."),
     annotations: bool = typer.Option(False, "--annotations", help="Include human annotations."),
     snippet: bool = typer.Option(False, "--snippet", help="Output minimal Python repro snippet for a token ref."),
+    ledger: bool = typer.Option(
+        False, "--ledger", help="Show Corpus Shift Ledger (promoted/suppressed tokens, n-grams, and NMF factors)."
+    ),
+    weights_view: bool = typer.Option(False, "--weights", help="Show attached Tier-0 weight diff summary."),
+    status_filter: Literal["all", "broke", "fixed", "changed", "same", "unreliable"] = typer.Option(
+        "all", "--filter", help="Filter prompts by status."
+    ),
+    limit: int = typer.Option(10, "--limit", min=1, max=500, help="Number of prompts to show in run summary."),
+    offset: int = typer.Option(0, "--offset", min=0, help="Prompt offset for pagination."),
     full: bool = typer.Option(False, "--full", help="Include full untruncated output. For a whole run this can pass 700 KB."),
     json_output: bool = typer.Option(False, "--json", help="Emit structured JSON output."),
 ) -> None:
@@ -308,6 +317,57 @@ def cmd_show(
 
         # Case 1: Run-level view
         if token_ref is None:
+            if weights_view:
+                wdata = store.load_weights_diff(run_id) or bundle.weights_diff
+                if wdata is None:
+                    fail(
+                        StructuredError(error_code="NOT_FOUND", message=f"Run '{run_id}' has no attached Tier-0 weight diff."),
+                        EXIT_USAGE_ERROR,
+                        json_output=json_output,
+                    )
+                if json_output:
+                    emit_json({"ok": True, "run_id": run_id, "weights": wdata})
+                else:
+                    console.print(f"[bold]Tier-0 Weight Diff for {rich_escape(run_id)}[/bold]: mode={wdata.get('mode')}")
+                    console.print(wdata.get("group_frob_totals"), markup=False)
+                return
+
+            if ledger:
+                sl = bundle.summary.shift_ledger if bundle.summary else None
+                nmf = bundle.summary.nmf_factors if bundle.summary else []
+                payload_l = {
+                    "ok": True,
+                    "run_id": run_id,
+                    "shift_ledger": sl.model_dump() if sl else None,
+                    "nmf_factors": [f.model_dump() for f in nmf],
+                }
+                if json_output:
+                    emit_json(payload_l)
+                else:
+                    if sl is None:
+                        console.print("No shift ledger computed for this run.")
+                    else:
+                        console.print("[bold]Promoted Tokens:[/bold]")
+                        for e in sl.promoted_tokens[:10]:
+                            console.print(
+                                f"  +{e.token_text!r}  EB_dlogp={e.eb_delta_logp:+.3f}  Z={e.monroe_z:+.2f}  prompts={e.n_prompts}",
+                                markup=False,
+                            )
+                        console.print("[bold]Suppressed Tokens:[/bold]")
+                        for e in sl.suppressed_tokens[:10]:
+                            console.print(
+                                f"  -{e.token_text!r}  EB_dlogp={e.eb_delta_logp:+.3f}  Z={e.monroe_z:+.2f}  prompts={e.n_prompts}",
+                                markup=False,
+                            )
+                        if nmf:
+                            console.print("[bold]Diff Mining NMF Factors:[/bold]")
+                            for f in nmf:
+                                console.print(
+                                    f"  F{f.factor_id} ({f.variance_share:.0%}): {f.label} -> {f.top_prompt_ids[:5]}",
+                                    markup=False,
+                                )
+                return
+
             if full:
                 if json_output:
                     emit_json(wrap_bundle(bundle))
@@ -316,9 +376,21 @@ def cmd_show(
                 return
 
             if json_output:
-                emit_json({"ok": True, **format_run_summary_json(bundle, store, include_annotations=annotations)})
+                emit_json(
+                    {
+                        "ok": True,
+                        **format_run_summary_json(
+                            bundle,
+                            store,
+                            top_n=limit,
+                            offset=offset,
+                            status_filter=status_filter,
+                            include_annotations=annotations,
+                        ),
+                    }
+                )
             else:
-                print_run_summary(bundle, store)
+                print_run_summary(bundle, store, limit=limit, offset=offset, status_filter=status_filter)
                 if annotations and bundle.annotations:
                     console.print("\n[bold]Annotations:[/bold]")
                     for a in bundle.annotations:

@@ -1044,7 +1044,8 @@ def test_snippet_runs_when_the_prefix_has_tokens_that_model_a_lacks(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # `torch_dtype` is deprecated in new transformers versions
         exec(compile(snippet, "snippet.py", "exec"), {"__name__": "repro"})
-    assert "L02: delta_logit=" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "KL(A||B)=" in out and "JS=" in out
 
 
 def test_clamp_token_ids_prefers_unk_then_eos_then_zero(tiny_checkpoints: dict[str, Path | int]) -> None:
@@ -1434,12 +1435,13 @@ def test_forward_completion_logits_with_logits_to_keep_matches_full_forward_on_c
     try:
         with handle.use_model("a") as model:
             assert _supports_logits_to_keep(model)
-            # Backend / shape gating: disabled for short prompts, MPS T < 16, and unverified backends like CUDA
+            # Backend / shape gating: disabled for short prompts & MPS T < 16; enabled for CPU & CUDA T >= 2
             assert not _should_use_logits_to_keep(model, 64, 32, torch.device("cpu"))
             assert _should_use_logits_to_keep(model, 256, 2, torch.device("cpu"))
             assert not _should_use_logits_to_keep(model, 256, 8, torch.device("mps"))
             assert _should_use_logits_to_keep(model, 256, 16, torch.device("mps"))
-            assert not _should_use_logits_to_keep(model, 512, 64, torch.device("cuda"))
+            assert _should_use_logits_to_keep(model, 512, 64, torch.device("cuda"))
+            assert not _should_use_logits_to_keep(model, 64, 64, torch.device("cuda"))
 
             # Short prompt (safe path) and long prompt (logits_to_keep active) on CPU
             for prompt_ids, comp_ids in (

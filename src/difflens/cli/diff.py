@@ -175,15 +175,24 @@ def _resolve_sampling_with_cfg(
     *,
     k: int,
     temp: float,
+    top_k: int | None,
+    min_p: float | None,
     seed: int,
     max_tokens: int,
 ) -> SamplingConfig:
-    """Apply YAML cfg.sampling defaults, honoring any CLI flags explicitly set by the user."""
+    """Apply YAML cfg.sampling defaults, honoring any CLI flags explicitly set by the user.
+
+    Explicitly typing `--temp > 0` enables sampled decoding even when `k == 1`.
+    """
+    temp_typed = is_typed(ctx, "temp")
+    want_sampled = (k > 1) or (temp_typed and float(temp) > 0.0)
     if cfg is None:
         return SamplingConfig(
-            mode="sampled" if k > 1 else "greedy",
+            mode="sampled" if want_sampled else "greedy",
             k=k,
             temperature=temp,
+            top_k=top_k,
+            min_p=min_p,
             seed=seed,
             max_new_tokens=max_tokens,
         )
@@ -191,9 +200,20 @@ def _resolve_sampling_with_cfg(
     sampling = cfg.sampling.model_copy(deep=True)
     if is_typed(ctx, "k"):
         sampling.k = k
-        sampling.mode = "sampled" if k > 1 else "greedy"
-    if is_typed(ctx, "temp"):
+        if k > 1:
+            sampling.mode = "sampled"
+        elif not (temp_typed and float(temp) > 0.0):
+            sampling.mode = "greedy"
+    if temp_typed:
         sampling.temperature = temp
+        if float(temp) > 0.0:
+            sampling.mode = "sampled"
+        elif sampling.k <= 1:
+            sampling.mode = "greedy"
+    if is_typed(ctx, "top_k"):
+        sampling.top_k = top_k
+    if is_typed(ctx, "min_p"):
+        sampling.min_p = min_p
     if is_typed(ctx, "seed"):
         sampling.seed = seed
     if is_typed(ctx, "max_tokens"):
@@ -398,6 +418,8 @@ def _run_here(
             suite_source=params["suite_source"],
             top_n_internals=params["top_n_internals"],
             run_id=run_id,
+            bidirectional=bool(params.get("bidirectional", True)),
+            parity_mode=bool(params.get("parity_mode", False)),
         )
     finally:
         try:
@@ -430,11 +452,27 @@ def cmd_diff(
     run_async: bool = typer.Option(False, "--async", help="Start diff job in background and return run_id immediately."),
     force: bool = typer.Option(False, "--force", help="Ignore cached runs with the same fingerprint and re-run."),
     k: int = typer.Option(1, "--k", min=1, help="Number of samples per prompt."),
-    temp: float = typer.Option(0.6, "--temp", help="Sampling temperature when k > 1."),
+    temp: float = typer.Option(
+        0.6, "--temp", help="Sampling temperature (explicitly passing --temp > 0 enables sampling even at k=1)."
+    ),
+    top_k: int | None = typer.Option(None, "--top-k", min=0, help="Top-k sampling filter (0 disables)."),
+    min_p: float | None = typer.Option(None, "--min-p", min=0.0, max=1.0, help="Min-p sampling filter."),
     seed: int = typer.Option(42, "--seed", help="Random seed."),
     max_tokens: int = typer.Option(256, "--max-tokens", min=1, help="Max new tokens per prompt."),
     dtype: str = typer.Option("bf16", "--dtype", callback=_normalize_dtype, help="Weight precision (bf16, fp16, fp32, auto)."),
     top_n_internals: int = typer.Option(5, "--top-n-internals", min=0, help="Precompute internals for top-N diverged tokens."),
+    unidirectional: bool = typer.Option(
+        False, "--unidirectional", help="Score only Model B's completion (skip reverse lockstep_a pass)."
+    ),
+    parity: bool = typer.Option(False, "--parity", help="Enable train-vs-inference / precision parity telemetry summary."),
+    with_weights: bool = typer.Option(
+        False, "--weights", help="Also run Tier-0 zero-GPU streaming weight diff and attach weights.json."
+    ),
+    from_corpus: Path | None = typer.Option(
+        None,
+        "--from-corpus",
+        help="Zero-decode prefill-only lockstep diff on an imported eval/rollout/gold corpus file.",
+    ),
     trust_remote_code: bool = typer.Option(False, "--trust-remote-code", help="Allow custom HuggingFace modeling code."),
     fail_on_regression: bool = typer.Option(False, "--fail-on-regression", help="Exit 10 if regressions breach threshold."),
     json_output: bool = typer.Option(False, "--json", help="Emit bounded agent-friendly JSON output."),
@@ -521,7 +559,89 @@ def cmd_diff(
             prompts, cfg, suite_source = load_suite_checked(suite)
             thresholds = cfg.thresholds.model_copy(deep=True) if cfg is not None else ThresholdConfig()
         measures = resolve_run_measures(suite_cfg=cfg, prev_bundle=prev_bundle)
-        sampling = _resolve_sampling_with_cfg(ctx, cfg, k=k, temp=temp, seed=seed, max_tokens=max_tokens)
+        sampling = _resolve_sampling_with_cfg(
+            ctx, cfg, k=k, temp=temp, top_k=top_k, min_p=min_p, seed=seed, max_tokens=max_tokens
+        )
+
+        # Direct dispatch for remote endpoint (SGLang/vLLM/OpenAI) or Apple Silicon MLX backends
+        if ref_a.kind == "endpoint" or ref_b.kind == "endpoint":
+            from difflens.engine.endpoint_backend import EndpointDiffEngine
+
+            ep_engine = EndpointDiffEngine(ref_a, ref_b)
+            bundle = ep_engine.run_diff(
+                prompts,
+                sampling=sampling,
+                thresholds=thresholds,
+                suite_source=suite_source,
+                bidirectional=not unidirectional,
+                parity_mode=parity,
+            )
+            apply_measures_to_bundle(bundle, measures)
+            store.save_run(bundle)
+            if json_output:
+                emit_json({"ok": True, **format_run_summary_json(bundle, store)})
+            else:
+                print_run_summary(bundle, store)
+            if fail_on_regression and is_regression_breach(bundle):
+                raise typer.Exit(EXIT_REGRESSION_BREACH)
+            return
+
+        if ref_a.kind == "mlx" or ref_b.kind == "mlx":
+            from difflens.engine.mlx_backend import MlxDiffEngine
+
+            mlx_engine = MlxDiffEngine(ref_a, ref_b)
+            try:
+                bundle = mlx_engine.run_diff(
+                    prompts,
+                    sampling=sampling,
+                    thresholds=thresholds,
+                    suite_source=suite_source,
+                    bidirectional=not unidirectional,
+                    parity_mode=parity,
+                )
+            finally:
+                mlx_engine.unload()
+            apply_measures_to_bundle(bundle, measures)
+            store.save_run(bundle)
+            if json_output:
+                emit_json({"ok": True, **format_run_summary_json(bundle, store)})
+            else:
+                print_run_summary(bundle, store)
+            if fail_on_regression and is_regression_breach(bundle):
+                raise typer.Exit(EXIT_REGRESSION_BREACH)
+            return
+
+        # Zero-decode prefill-only mode on imported corpus / human gold JSONL
+        if from_corpus is not None:
+            from difflens.engine.diff_engine import DiffEngine
+            from difflens.importers import import_eval_artifact
+
+            _, recs = import_eval_artifact(from_corpus)
+            corpus = [(r.to_prompt_item(), r.output, None) for r in recs]
+            eng = DiffEngine(
+                ref_a,
+                ref_b,
+                dtype=dtype,
+                gpu_index=gpu,
+                sequential=sequential,
+                trust_remote_code=trust_remote_code,
+            )
+            try:
+                bundle = eng.run_prefill_diff(
+                    corpus,
+                    thresholds=thresholds,
+                    suite_source=str(from_corpus),
+                    parity_mode=parity,
+                )
+            finally:
+                eng.unload()
+            apply_measures_to_bundle(bundle, measures)
+            store.save_run(bundle)
+            if json_output:
+                emit_json({"ok": True, **format_run_summary_json(bundle, store)})
+            else:
+                print_run_summary(bundle, store)
+            return
 
         from difflens.preflight import run_preflight
 
@@ -554,6 +674,8 @@ def cmd_diff(
             "sampling": sampling.model_dump(),
             "thresholds": thresholds.model_dump(),
             "measures": [measure_to_spec_dict(m) for m in measures],
+            "bidirectional": not unidirectional,
+            "parity_mode": parity,
         }
         if report.model_a.fingerprint:
             params["fp_a"] = report.model_a.fingerprint
@@ -603,6 +725,11 @@ def cmd_diff(
                 bundle = _run_here(store, run_id, params, prompts, sampling, thresholds, report)
             bundle.fingerprint = fingerprint
             apply_measures_to_bundle(bundle, measures)
+            if with_weights and ref_a.kind == "local" and ref_b.kind == "local":
+                from difflens.weights import diff_weights
+
+                bundle.weights_diff = diff_weights(ref_a.path, ref_b.path)
+                bundle.has_weights_diff = True
             store.save_run(bundle)
 
         if json_output:

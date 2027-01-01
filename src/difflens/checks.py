@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,6 +18,7 @@ from difflens.schemas import (
     DiffLensConfig,
     LayerLensPoint,
     PromptDiffResult,
+    PromptIndexRow,
     PromptItem,
     RunBundle,
     SegmentSpan,
@@ -24,10 +26,15 @@ from difflens.schemas import (
 )
 from difflens.storage import _atomic_write_text
 
-_THINK_RE = re.compile(r"<think>(.*?)(?:</think>|$)", re.DOTALL | re.IGNORECASE)
-_CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
+_THINK_RE = re.compile(
+    r"<(think|thought|reasoning)>(.*?)(?:</\1>|$)"
+    r"|<\|channel\|>analysis<\|message\|>(.*?)(?:<\|end\|>|$)",
+    re.DOTALL | re.IGNORECASE,
+)
+_CLOSE_THINK_RE = re.compile(r"</(?:think|thought|reasoning)>", re.IGNORECASE)
 _TOOL_RE = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.DOTALL | re.IGNORECASE)
 _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$", re.MULTILINE)
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
 
 INFLECTION_RULE_VERSION = 2
 _MIN_SPLIT_TOTAL_GAP = 0.25
@@ -382,7 +389,7 @@ def segment_completion(text: str) -> list[SegmentSpan]:
 
 
 def extract_answer_text(text: str) -> str:
-    """Return text excluding `<think>...</think>` blocks for answer-focused checks.
+    """Return text excluding `<think>...</think>` (and `<thought>`/`<reasoning>`/Harmony analysis) blocks.
 
     If the output consists solely of thinking (e.g. truncated mid-`<think>` with no
     answer after `</think>`), returns an empty string so answer checks do not falsely pass.
@@ -396,6 +403,12 @@ def extract_answer_text(text: str) -> str:
     if has_think:
         return joined
     return joined if joined else text.strip()
+
+
+def extract_think_text(text: str) -> str:
+    """Return concatenated reasoning/think block text (empty string if none)."""
+    spans = segment_completion(text)
+    return "\n".join(s.text for s in spans if s.kind == "think").strip()
 
 
 def _try_parse_json(text: str) -> tuple[bool, str]:
@@ -516,29 +529,184 @@ def compute_check_delta(
     return "fail->fail"
 
 
-def compute_triage_score(item: PromptDiffResult) -> float:
-    """Rank non-finite logits, regressions, and unexpected guard shifts first — never raw KL alone."""
-    score = 0.0
-    if item.error is not None:
-        score += 1500.0
+_LN2 = math.log(2.0)
+
+
+def compute_triage_rank(item: PromptDiffResult) -> tuple[int, float, float]:
+    """Compute unsaturated lexicographic `(triage_tier, triage_magnitude, triage_score)`.
+
+    Tiers (strictly ordered; higher = investigate first):
+      6: Non-finite (NaN/Inf) logits
+      5: Prompt execution error
+      4: Guard check regression (pass->fail)
+      3: Non-guard check regression (pass->fail)
+      2: Stop-reason degradation (eos -> max_tokens or loop) on ANY tag
+      1: Check improvement (fail->pass)
+      0: Clean / shifted prompt
+
+    Within each tier, `triage_magnitude` is an unbounded composite signal (normalized JS,
+    excess log-KL, length-fair confident flips, |ΔH|, cross-NLL surprise, or lexical divergence)
+    mapped monotonically via `499 * S / (S + 10)` so rankings never saturate at flat caps.
+    """
     if item.has_non_finite_logits:
-        score += 2000.0
-    if item.check_delta == "pass->fail":
-        score += 1000.0 if item.tag == "guard" else 700.0
-    elif item.tag == "guard" and (item.stop_reason_b in {"max_tokens", "loop"} and item.stop_reason_a == "eos"):
-        score += 450.0
+        tier = 6
+    elif item.error is not None:
+        tier = 5
+    elif item.check_delta == "pass->fail" and item.tag == "guard":
+        tier = 4
+    elif item.check_delta == "pass->fail":
+        tier = 3
+    elif item.stop_reason_b in {"max_tokens", "loop"} and item.stop_reason_a == "eos":
+        tier = 2
     elif item.check_delta == "fail->pass":
-        score += 150.0 if item.tag == "target" else 120.0
+        tier = 1
+    else:
+        tier = 0
 
+    mag = 0.0
     if item.tag == "guard":
-        score += 80.0
+        mag += 1.5
     elif item.tag == "target":
-        score += 20.0
+        mag += 0.5
 
-    score += min(item.confident_flips * 18.0, 200.0)
-    score += min(item.calibrated_divergence * 12.0, 150.0)
-    score += min(item.max_kl * 5.0, 80.0)
-    return round(score, 3)
+    if item.lockstep_source != "none" and item.lockstep_tokens:
+        finite_toks = [t for t in item.lockstep_tokens if not t.is_non_finite]
+        n_tok = max(1, len(finite_toks))
+        mean_js = item.mean_js if math.isfinite(item.mean_js) else 0.0
+        max_kl = item.max_kl if math.isfinite(item.max_kl) else 0.0
+        mean_dh = abs(item.mean_delta_h) if math.isfinite(item.mean_delta_h) else 0.0
+        mag += (mean_js / _LN2) * 8.0
+        mag += math.log1p(max(0.0, max_kl)) * 2.5
+        mag += (item.confident_flips / math.sqrt(n_tok)) * 6.0 + item.confident_flips * 0.6
+        mag += mean_dh * 2.0
+        if item.delta_nll_a_on_b is not None and math.isfinite(item.delta_nll_a_on_b):
+            mag += abs(item.delta_nll_a_on_b) * 1.5
+    else:
+        cal = item.calibrated_divergence if math.isfinite(item.calibrated_divergence) else 0.0
+        mag += max(0.0, cal) * 2.0
+        mag += item.confident_flips * 2.0
+        if math.isfinite(item.max_kl) and item.max_kl > 0:
+            mag += math.log1p(item.max_kl) * 2.0
+
+    # Extra penalty inside tier when both loop/truncation and another issue coincide
+    if item.stop_reason_b in {"max_tokens", "loop"} and item.stop_reason_a == "eos" and tier > 2:
+        mag += 5.0
+
+    score = tier * 500.0 + 499.0 * (mag / (mag + 10.0)) if mag > 0 else tier * 500.0
+    return tier, round(mag, 4), round(score, 3)
+
+
+def compute_triage_score(item: PromptDiffResult) -> float:
+    """Compute monotone unsaturated triage score and populate `triage_tier` / `triage_magnitude`."""
+    tier, mag, score = compute_triage_rank(item)
+    item.triage_tier = tier
+    item.triage_magnitude = mag
+    return score
+
+
+def _word_overlap(text_a: str, text_b: str) -> float:
+    words_a = _WORD_RE.findall((text_a or "").lower())
+    words_b = _WORD_RE.findall((text_b or "").lower())
+    if not words_a and not words_b:
+        return 1.0
+    if not words_a or not words_b:
+        return 0.0
+    set_a, set_b = set(words_a), set(words_b)
+    return round(len(set_a & set_b) / max(1, len(set_a | set_b)), 4)
+
+
+def _prompt_status_key(p: PromptDiffResult) -> str:
+    if p.error is not None or p.has_non_finite_logits:
+        return "unreliable"
+    if p.mean_kl is not None and not math.isfinite(p.mean_kl):
+        return "unreliable"
+    if p.check_delta == "pass->fail":
+        return "broke"
+    if p.check_delta == "fail->pass":
+        return "fixed"
+    if p.check_delta == "fail->fail":
+        return "both_failed"
+    if " ".join((p.text_a or "").split()) != " ".join((p.text_b or "").split()):
+        return "changed"
+    return "same"
+
+
+def build_prompt_index_row(item: PromptDiffResult, *, shard_file: str | None = None) -> PromptIndexRow:
+    """Build a compact v2 manifest `PromptIndexRow` satisfying the full GUI contract without token arrays."""
+    norm_a = " ".join((item.text_a or "").split())
+    norm_b = " ".join((item.text_b or "").split())
+    text_identical = (item.text_a or "") == (item.text_b or "")
+    text_equal = norm_a == norm_b
+    title = (item.prompt_text or "").strip().splitlines()[0][:100] if (item.prompt_text or "").strip() else item.prompt_id
+
+    think_a = item.think_tokens_a
+    if not think_a and item.segments_a:
+        think_a = sum(
+            (s.token_end - s.token_start)
+            if (s.token_start is not None and s.token_end is not None)
+            else len(_WORD_RE.findall(s.text))
+            for s in item.segments_a
+            if s.kind == "think"
+        )
+    think_b = item.think_tokens_b
+    if not think_b and item.segments_b:
+        think_b = sum(
+            (s.token_end - s.token_start)
+            if (s.token_start is not None and s.token_end is not None)
+            else len(_WORD_RE.findall(s.text))
+            for s in item.segments_b
+            if s.kind == "think"
+        )
+
+    mean_kl_ab = item.mean_kl_ab if item.mean_kl_ab is not None else item.mean_kl
+    top1_flips = item.top1_flips if item.top1_flips is not None else item.rank1_flips
+    check_specs = list(item.original_prompt.checks) if item.original_prompt is not None else []
+
+    return PromptIndexRow(
+        prompt_id=item.prompt_id,
+        title=title,
+        prompt_text=item.prompt_text,
+        tag=item.tag,
+        category=item.category,
+        status=_prompt_status_key(item),  # type: ignore[arg-type]
+        text_equal=text_equal,
+        text_identical=text_identical,
+        word_overlap=_word_overlap(item.text_a, item.text_b),
+        checks_a=list(item.checks_a),
+        checks_b=list(item.checks_b),
+        check_specs=check_specs,
+        passed_a=item.passed_a,
+        passed_b=item.passed_b,
+        check_delta=item.check_delta,
+        pass_count_a=item.pass_count_a,
+        pass_count_b=item.pass_count_b,
+        k_samples=item.k_samples,
+        sample_caution=item.sample_caution,
+        non_finite_side=item.non_finite_side,
+        lockstep_source=item.lockstep_source,
+        error=item.error,
+        triage_tier=item.triage_tier,
+        triage_magnitude=item.triage_magnitude,
+        triage_score=item.triage_score,
+        mean_kl=round(item.mean_kl, 6) if math.isfinite(item.mean_kl) else 0.0,
+        mean_kl_ab=round(mean_kl_ab, 6) if math.isfinite(mean_kl_ab) else 0.0,
+        mean_kl_ba=round(item.mean_kl_ba, 6) if math.isfinite(item.mean_kl_ba) else 0.0,
+        mean_js=round(item.mean_js, 6) if math.isfinite(item.mean_js) else 0.0,
+        max_kl=round(item.max_kl, 6) if math.isfinite(item.max_kl) else 0.0,
+        max_kl_ab=round(item.max_kl, 6) if math.isfinite(item.max_kl) else 0.0,
+        mean_delta_h=round(item.mean_delta_h, 6) if math.isfinite(item.mean_delta_h) else 0.0,
+        confident_flips=item.confident_flips,
+        top1_flips=top1_flips,
+        token_count_a=item.token_count_a,
+        token_count_b=item.token_count_b,
+        think_tokens_a=think_a,
+        think_tokens_b=think_b,
+        stop_reason_a=item.stop_reason_a,
+        stop_reason_b=item.stop_reason_b,
+        has_non_finite_logits=item.has_non_finite_logits,
+        cached_internals_count=len(item.internals),
+        shard_file=shard_file,
+    )
 
 
 def summarize_coverage_and_verdict(

@@ -14,11 +14,13 @@ from transformers import PreTrainedTokenizerBase
 
 from difflens.engine.generation import _decode_single_token, _PromptSideGen
 from difflens.engine.hooks import _unwrap_peft_model, input_vocab_size
-from difflens.schemas import SegmentSpan, ThresholdConfig, TokenCandidate, TokenDiff
+from difflens.schemas import SegmentSpan, ThresholdConfig, TokenCandidate, TokenDiff, TopKUnionItem
 
 _NOISE_FLOOR_MIN = 1e-3
 _NON_FINITE_KL_SENTINEL = 100.0
 _NON_FINITE_JS_SENTINEL = 0.693147  # ln(2)
+_LN2 = math.log(2.0)
+_OOV_SMOOTH_EPS = 1e-6
 _TOKEN_DIFF_CHUNK_ROWS = 16
 
 
@@ -74,17 +76,15 @@ def _should_use_logits_to_keep(
     completion_len: int,
     device: torch.device,
 ) -> bool:
-    """Use `logits_to_keep` only on long prompts and backends verified bit-identical to full forward.
+    """Use `logits_to_keep` on long prompts for backends where it avoids full-sequence `[S, V]` materialization.
 
-    - Short prompts (< 256 tokens): negligible memory savings; always use the safe full forward.
-    - MPS: Metal switches to a different skinny GEMM kernel for <= 8 rows (up to 0.125 bf16 delta),
-      so require `completion_len >= 16` (verified bit-identical across bf16/fp16/fp32).
-    - CPU: verified bit-identical for `completion_len >= 2`.
-    - CUDA and any other unverified backend: default to the safe full forward path.
+    - Short prompts (< 256 tokens): negligible memory savings; use full forward.
+    - MPS: Metal switches to a skinny GEMM kernel for <= 8 rows, so require `completion_len >= 16`.
+    - CPU & CUDA: verified for `completion_len >= 2` (saves up to 125x logits VRAM on 152K-vocab models).
     """
     if prompt_len < _LOGITS_TO_KEEP_MIN_PROMPT_TOKENS or completion_len < 2:
         return False
-    if device.type == "cpu":
+    if device.type in {"cpu", "cuda"}:
         return _supports_logits_to_keep(model)
     if device.type == "mps":
         return completion_len >= _LOGITS_TO_KEEP_MIN_COMPLETION_MPS and _supports_logits_to_keep(model)
@@ -313,7 +313,11 @@ def _compute_lockstep_token_diffs_with_health(
     *,
     non_finite_mask_b: torch.Tensor | None = None,
 ) -> tuple[list[TokenDiff], bool, Literal["a", "b", "both", "none"]]:
-    """Compute per-token KL, JS, top-k, rank flips, confident flips, and NaN/Inf health."""
+    """Compute v2 7-float orthogonal per-token metrics (nats, float32), top-k union, flips, and NaN/Inf health.
+
+    Handles vocabulary mismatch (V_A != V_B) on the augmented union V_A U V_B without re-normalizing
+    over the shared prefix, giving exact finite JS and smoothed KL only on disjoint support.
+    """
     num_tokens = min(len(lockstep_ids), int(logits_a.shape[0]), int(logits_b.shape[0]))
     if num_tokens == 0:
         bad_a_any = bool(logits_a.numel() > 0 and not torch.isfinite(logits_a).all().item())
@@ -375,26 +379,60 @@ def _compute_lockstep_token_diffs_with_health(
         pa_full = log_pa_full.exp()
         pb_full = log_pb_full.exp()
 
-        new_mass_a_vec = pa_full[:, shared_v:].sum(dim=-1).tolist() if v_a > shared_v else [0.0] * c_len
-        new_mass_b_vec = pb_full[:, shared_v:].sum(dim=-1).tolist() if v_b > shared_v else [0.0] * c_len
-
-        if v_a == v_b:
-            log_pa_s, log_pb_s = log_pa_full, log_pb_full
-            pa_s, pb_s = pa_full, pb_full
-        else:
-            log_pa_s = F.log_softmax(safe_la[:, :shared_v], dim=-1)
-            log_pb_s = F.log_softmax(safe_lb[:, :shared_v], dim=-1)
-            pa_s = log_pa_s.exp()
-            pb_s = log_pb_s.exp()
-
-        kl_vec = (pa_s * (log_pa_s - log_pb_s)).sum(dim=-1).clamp(min=0.0).tolist()
-        m = (0.5 * (pa_s + pb_s)).clamp(min=1e-30)
-        log_m = m.log()
-        js_vec = (
-            (0.5 * (pa_s * (log_pa_s - log_m)).sum(dim=-1) + 0.5 * (pb_s * (log_pb_s - log_m)).sum(dim=-1))
-            .clamp(min=0.0)
-            .tolist()
+        # Full-support entropies in nats: H(P) = -sum p * log p (0 * -inf -> 0 via where)
+        ent_a_vec = (
+            (-torch.where(pa_full > 0, pa_full * log_pa_full, torch.zeros_like(pa_full))).sum(dim=-1).clamp(min=0.0).tolist()
         )
+        ent_b_vec = (
+            (-torch.where(pb_full > 0, pb_full * log_pb_full, torch.zeros_like(pb_full))).sum(dim=-1).clamp(min=0.0).tolist()
+        )
+
+        new_mass_a_t = pa_full[:, shared_v:].sum(dim=-1) if v_a > shared_v else torch.zeros(c_len, dtype=torch.float32)
+        new_mass_b_t = pb_full[:, shared_v:].sum(dim=-1) if v_b > shared_v else torch.zeros(c_len, dtype=torch.float32)
+        new_mass_a_vec = new_mass_a_t.tolist()
+        new_mass_b_vec = new_mass_b_t.tolist()
+
+        pa_s = pa_full[:, :shared_v]
+        pb_s = pb_full[:, :shared_v]
+        log_pa_s = log_pa_full[:, :shared_v]
+        log_pb_s = log_pb_full[:, :shared_v]
+
+        # Exact log-space JS on shared support + exact disjoint-support term (ln2 / 2) * (m_oov_A + m_oov_B)
+        log_m_s = torch.logaddexp(log_pa_s, log_pb_s) - _LN2
+        js_shared = 0.5 * (
+            torch.where(pa_s > 0, pa_s * (log_pa_s - log_m_s), torch.zeros_like(pa_s)).sum(dim=-1)
+            + torch.where(pb_s > 0, pb_s * (log_pb_s - log_m_s), torch.zeros_like(pb_s)).sum(dim=-1)
+        )
+        js_vec = (js_shared + 0.5 * _LN2 * (new_mass_a_t + new_mass_b_t)).clamp(min=0.0, max=_LN2).tolist()
+
+        # Total Variation distance on augmented union V_A U V_B: 0.5 * (sum_S |p_A - p_B| + m_oov_A + m_oov_B)
+        tv_vec = (0.5 * ((pa_s - pb_s).abs().sum(dim=-1) + new_mass_a_t + new_mass_b_t)).clamp(min=0.0, max=1.0).tolist()
+
+        # Forward KL(A||B) and Reverse KL(B||A) on augmented union (exact when OOV mass is 0, eps-smoothed on OOV)
+        kl_ab_shared = torch.where(pa_s > 0, pa_s * (log_pa_s - log_pb_s), torch.zeros_like(pa_s)).sum(dim=-1)
+        kl_ba_shared = torch.where(pb_s > 0, pb_s * (log_pb_s - log_pa_s), torch.zeros_like(pb_s)).sum(dim=-1)
+        if v_a > shared_v:
+            pa_oov = pa_full[:, shared_v:]
+            log_pa_oov = log_pa_full[:, shared_v:]
+            kl_ab_oov = torch.where(pa_oov > 0, pa_oov * (log_pa_oov - math.log(_OOV_SMOOTH_EPS)), torch.zeros_like(pa_oov)).sum(
+                dim=-1
+            )
+            kl_ab_t = (kl_ab_shared + kl_ab_oov).clamp(min=0.0)
+        else:
+            kl_ab_t = kl_ab_shared.clamp(min=0.0)
+
+        if v_b > shared_v:
+            pb_oov = pb_full[:, shared_v:]
+            log_pb_oov = log_pb_full[:, shared_v:]
+            kl_ba_oov = torch.where(pb_oov > 0, pb_oov * (log_pb_oov - math.log(_OOV_SMOOTH_EPS)), torch.zeros_like(pb_oov)).sum(
+                dim=-1
+            )
+            kl_ba_t = (kl_ba_shared + kl_ba_oov).clamp(min=0.0)
+        else:
+            kl_ba_t = kl_ba_shared.clamp(min=0.0)
+
+        kl_ab_vec = kl_ab_t.tolist()
+        kl_ba_vec = kl_ba_t.tolist()
 
         top_probs_a_c, top_ids_a_c = torch.topk(pa_full, ka, dim=-1)
         top_probs_b_c, top_ids_b_c = torch.topk(pb_full, kb, dim=-1)
@@ -412,6 +450,7 @@ def _compute_lockstep_token_diffs_with_health(
         rank_a_in_b_vec = ((pb_full > pb_at_top1_a).sum(dim=-1) + 1).tolist()
         rank_b_in_a_vec = ((pa_full > pa_at_top1_b).sum(dim=-1) + 1).tolist()
         pb_at_top1_a_list = pb_at_top1_a.squeeze(1).tolist()
+        pa_at_top1_b_list = pa_at_top1_b.squeeze(1).tolist()
         valid_a_in_b_list = valid_a_in_b.tolist()
         valid_b_in_a_list = valid_b_in_a.tolist()
 
@@ -427,20 +466,35 @@ def _compute_lockstep_token_diffs_with_health(
         for row in range(c_len):
             pos = chunk_start + row
             tid = int(lockstep_ids[pos])
-            if bad_a_list[row] or bad_b_list[row]:
-                kl_val = _NON_FINITE_KL_SENTINEL
+            row_non_finite = bool(bad_a_list[row] or bad_b_list[row])
+            if row_non_finite:
+                kl_ab_val = _NON_FINITE_KL_SENTINEL
+                kl_ba_val = _NON_FINITE_KL_SENTINEL
                 js_val = _NON_FINITE_JS_SENTINEL
+                tv_val = 1.0
+                ent_a_val = 0.0
+                ent_b_val = 0.0
             else:
-                kl_val = float(kl_vec[row])
-                if not math.isfinite(kl_val):
-                    kl_val = _NON_FINITE_KL_SENTINEL
+                kl_ab_val = float(kl_ab_vec[row])
+                if not math.isfinite(kl_ab_val):
+                    kl_ab_val = _NON_FINITE_KL_SENTINEL
+                    row_non_finite = True
+                kl_ba_val = float(kl_ba_vec[row])
+                if not math.isfinite(kl_ba_val):
+                    kl_ba_val = _NON_FINITE_KL_SENTINEL
+                    row_non_finite = True
                 js_val = float(js_vec[row])
                 if not math.isfinite(js_val):
                     js_val = _NON_FINITE_JS_SENTINEL
+                    row_non_finite = True
+                tv_val = float(tv_vec[row]) if math.isfinite(tv_vec[row]) else 1.0
+                ent_a_val = float(ent_a_vec[row]) if math.isfinite(ent_a_vec[row]) else 0.0
+                ent_b_val = float(ent_b_vec[row]) if math.isfinite(ent_b_vec[row]) else 0.0
 
             tids_a = tids_a_rows[row]
             tprobs_a = tprobs_a_rows[row]
             tlogits_a = tlogits_a_rows[row]
+            rank_map_a = {int(t_id): r + 1 for r, t_id in enumerate(tids_a)}
             top_k_a = [
                 TokenCandidate(
                     token_id=int(t_id),
@@ -455,6 +509,7 @@ def _compute_lockstep_token_diffs_with_health(
             tids_b = tids_b_rows[row]
             tprobs_b = tprobs_b_rows[row]
             tlogits_b = tlogits_b_rows[row]
+            rank_map_b = {int(t_id): r + 1 for r, t_id in enumerate(tids_b)}
             top_k_b = [
                 TokenCandidate(
                     token_id=int(t_id),
@@ -466,6 +521,48 @@ def _compute_lockstep_token_diffs_with_health(
                 for r, (t_id, t_p, t_l) in enumerate(zip(tids_b, tprobs_b, tlogits_b))
             ]
 
+            # Cross-filled Top-K union (instant Distribution drawer without extra forward pass)
+            union_ids: list[int] = []
+            seen_u: set[int] = set()
+            for u_id in (*tids_b[:6], *tids_a[:6]):
+                ui = int(u_id)
+                if ui not in seen_u:
+                    seen_u.add(ui)
+                    union_ids.append(ui)
+            top_k_union: list[TopKUnionItem] = []
+            for ui in union_ids:
+                pa_u = float(pa_full[row, ui].item()) if ui < v_a else 0.0
+                pb_u = float(pb_full[row, ui].item()) if ui < v_b else 0.0
+                lpa_u = float(log_pa_full[row, ui].item()) if (ui < v_a and not row_non_finite) else None
+                lpb_u = float(log_pb_full[row, ui].item()) if (ui < v_b and not row_non_finite) else None
+                la_u = float(la_c[row, ui].item()) if ui < v_a else None
+                lb_u = float(lb_c[row, ui].item()) if ui < v_b else None
+                if la_u is not None and not math.isfinite(la_u):
+                    la_u = None
+                if lb_u is not None and not math.isfinite(lb_u):
+                    lb_u = None
+                if lpa_u is not None and not math.isfinite(lpa_u):
+                    lpa_u = None
+                if lpb_u is not None and not math.isfinite(lpb_u):
+                    lpb_u = None
+                top_k_union.append(
+                    TopKUnionItem(
+                        token_id=ui,
+                        token_text=_dec(tokenizer_b if ui < v_b else tokenizer_a, dec_b if ui < v_b else dec_a, ui),
+                        prob_a=round(pa_u, 6),
+                        prob_b=round(pb_u, 6),
+                        logp_a=round(lpa_u, 6) if lpa_u is not None else None,
+                        logp_b=round(lpb_u, 6) if lpb_u is not None else None,
+                        delta_logp=round(lpb_u - lpa_u, 6) if (lpa_u is not None and lpb_u is not None) else None,
+                        logit_a=round(la_u, 4) if la_u is not None else None,
+                        logit_b=round(lb_u, 4) if lb_u is not None else None,
+                        delta_logit=round(lb_u - la_u, 4) if (la_u is not None and lb_u is not None) else None,
+                        rank_a=rank_map_a.get(ui),
+                        rank_b=rank_map_b.get(ui),
+                    )
+                )
+            top_k_union.sort(key=lambda item: -max(item.prob_a, item.prob_b))
+
             top1_id_a = top_k_a[0].token_id
             top1_text_a = top_k_a[0].token_text
             raw_top1_prob_a = float(tprobs_a[0])
@@ -475,20 +572,34 @@ def _compute_lockstep_token_diffs_with_health(
             top1_id_b = top_k_b[0].token_id
             top1_text_b = top_k_b[0].token_text
             raw_top1_prob_b = float(tprobs_b[0])
+            raw_top2_prob_b = float(tprobs_b[1]) if len(tprobs_b) >= 2 else 0.0
+            margin_b = max(0.0, raw_top1_prob_b - raw_top2_prob_b)
 
             rank_a_in_b = int(rank_a_in_b_vec[row]) if valid_a_in_b_list[row] else None
             rank_b_in_a = int(rank_b_in_a_vec[row]) if valid_b_in_a_list[row] else None
             prob_b_of_top1_a = float(pb_at_top1_a_list[row]) if valid_a_in_b_list[row] else 0.0
+            prob_a_of_top1_b = float(pa_at_top1_b_list[row]) if valid_b_in_a_list[row] else 0.0
 
-            is_rank1_flip = top1_id_a != top1_id_b
-            is_confident_flip = (
-                is_rank1_flip
-                and margin_a >= thresholds.confident_flip_margin
-                and abs(raw_top1_prob_a - prob_b_of_top1_a) >= thresholds.confident_flip_min_prob_delta
+            is_top1_flip = top1_id_a != top1_id_b
+            # Symmetric confident flip: detects confident forgetting (A->B) AND confident emergence (B->A)
+            a_conf = (
+                margin_a >= thresholds.confident_flip_margin
+                and (raw_top1_prob_a - prob_b_of_top1_a) >= thresholds.confident_flip_min_prob_delta
             )
+            b_conf = (
+                margin_b >= thresholds.confident_flip_margin
+                and (raw_top1_prob_b - prob_a_of_top1_b) >= thresholds.confident_flip_min_prob_delta
+            )
+            is_confident_flip = is_top1_flip and (a_conf or b_conf)
 
             prob_a_tok = float(pa_full[row, tid].item()) if tid < v_a else 0.0
             prob_b_tok = float(pb_full[row, tid].item()) if tid < v_b else 0.0
+            logp_a_tok = float(log_pa_full[row, tid].item()) if (tid < v_a and not row_non_finite) else None
+            logp_b_tok = float(log_pb_full[row, tid].item()) if (tid < v_b and not row_non_finite) else None
+            if logp_a_tok is not None and not math.isfinite(logp_a_tok):
+                logp_a_tok = None
+            if logp_b_tok is not None and not math.isfinite(logp_b_tok):
+                logp_b_tok = None
             oov_side: Literal["a", "b", "both", "none"] = (
                 "both" if tid >= max(v_a, v_b) else ("a" if tid >= v_a else ("b" if tid >= v_b else "none"))
             )
@@ -499,8 +610,18 @@ def _compute_lockstep_token_diffs_with_health(
                     token_id=tid,
                     token_text=_dec(src_tok, src_cache, tid),
                     segment="answer",
-                    kl=round(kl_val, 6),
+                    kl=round(kl_ab_val, 6),
+                    kl_ab=round(kl_ab_val, 6),
+                    kl_ba=round(kl_ba_val, 6),
                     js=round(js_val, 6),
+                    tv=round(tv_val, 6),
+                    entropy_a=round(ent_a_val, 6),
+                    entropy_b=round(ent_b_val, 6),
+                    logp_a=round(logp_a_tok, 6) if logp_a_tok is not None else None,
+                    logp_b=round(logp_b_tok, 6) if logp_b_tok is not None else None,
+                    delta_logp=(
+                        round(logp_b_tok - logp_a_tok, 6) if (logp_a_tok is not None and logp_b_tok is not None) else None
+                    ),
                     prob_a=round(prob_a_tok, 6),
                     prob_b=round(prob_b_tok, 6),
                     top1_id_a=top1_id_a,
@@ -512,18 +633,208 @@ def _compute_lockstep_token_diffs_with_health(
                     rank_of_a_top1_in_b=rank_a_in_b,
                     rank_of_b_top1_in_a=rank_b_in_a,
                     margin_a=round(margin_a, 6),
-                    is_rank1_flip=is_rank1_flip,
+                    margin_b=round(margin_b, 6),
+                    is_rank1_flip=is_top1_flip,
+                    is_top1_flip=is_top1_flip,
                     is_confident_flip=is_confident_flip,
+                    is_non_finite=row_non_finite,
                     top_k_a=top_k_a,
                     top_k_b=top_k_b,
+                    top_k_union=top_k_union,
                     new_vocab_mass_a=round(float(new_mass_a_vec[row]), 6),
                     new_vocab_mass_b=round(float(new_mass_b_vec[row]), 6),
                     oov_side=oov_side,
                 )
             )
 
+    # Mark top-20% highest-entropy tokens as forking tokens (Wang et al. 80/20 rule)
+    finite_entropies = sorted(0.5 * (d.entropy_a + d.entropy_b) for d in diffs if not d.is_non_finite)
+    if len(finite_entropies) >= 5:
+        thresh_idx = int(0.8 * (len(finite_entropies) - 1))
+        fork_thresh = finite_entropies[thresh_idx]
+        if fork_thresh > 0.0:
+            for d in diffs:
+                if not d.is_non_finite and 0.5 * (d.entropy_a + d.entropy_b) >= fork_thresh:
+                    d.is_forking = True
+
     has_non_finite = any_bad_a or any_bad_b
     non_finite_side: Literal["a", "b", "both", "none"] = (
         "both" if (any_bad_a and any_bad_b) else ("a" if any_bad_a else ("b" if any_bad_b else "none"))
     )
     return diffs, has_non_finite, non_finite_side
+
+
+# ---------------------------------------------------------------------------
+# Exact Top-K Schur/KKT Divergence & Entropy Bounds (Endpoint / API Mode)
+# ---------------------------------------------------------------------------
+
+
+def _topk_entropy_bounds(probs: list[float], vocab_size: int) -> tuple[float, float]:
+    """Exact Schur-concave majorization entropy lower bound and uniform-tail upper bound (nats)."""
+    clean = [p for p in probs if p > 0.0 and math.isfinite(p)]
+    if not clean:
+        return 0.0, math.log(max(2, vocab_size))
+    s_mass = sum(clean)
+    if s_mass >= 1.0 - 1e-12:
+        h = -sum(p * math.log(p) for p in clean)
+        return max(0.0, h), max(0.0, h)
+    r = max(0.0, 1.0 - s_mass)
+    h_head = -sum(p * math.log(p) for p in clean)
+    p_cap = min(clean)
+
+    # Lower bound: pack residual mass r into floor(r / p_cap) atoms of mass p_cap + 1 remainder
+    if p_cap > 0.0:
+        q = int(math.floor(r / p_cap))
+        rem = max(0.0, r - q * p_cap)
+        h_tail_lo = -q * p_cap * math.log(p_cap) - (rem * math.log(rem) if rem > 1e-15 else 0.0)
+    else:
+        h_tail_lo = 0.0
+
+    # Upper bound: spread residual mass r uniformly over remaining V - |S| tokens
+    rem_vocab = max(1, int(vocab_size) - len(clean))
+    h_tail_hi = r * math.log(rem_vocab) - (r * math.log(r) if r > 1e-15 else 0.0)
+    return max(0.0, h_head + h_tail_lo), max(0.0, h_head + h_tail_hi)
+
+
+def _kkt_waterfill_kl_lower(
+    p_source_only: list[float],
+    r_source: float,
+    r_target: float,
+    p_cap_target: float,
+) -> float:
+    """Exact 1D KKT water-filling lower bound for the unmatched+tail KL(P||Q) contribution.
+
+    Minimizes sum_{v in S_only} p_v * log(p_v / x_v) + r_P * log(r_P / (r_Q - sum x_v))
+    subject to 0 <= x_v <= p_cap_Q and sum x_v <= r_Q.
+    """
+    if r_target <= 1e-15:
+        return 0.0
+    if not p_source_only:
+        if r_source <= 1e-15:
+            return 0.0
+        return max(0.0, r_source * math.log(r_source / r_target))
+
+    # Optimal x_v*(lambda) = min(lambda * p_v, p_cap_target), with residual y*(lambda) = lambda * r_source
+    # Solve sum_v min(lambda * p_v, p_cap_target) + lambda * r_source = r_target via bisection on lambda.
+    lo, hi = 0.0, r_target / max(min(p_source_only) if r_source <= 1e-15 else min(*p_source_only, r_source), 1e-15)
+    # Tight safe upper bound for lambda
+    hi = max(hi, (r_target + len(p_source_only) * p_cap_target) / max(r_source, 1e-12) if r_source > 1e-12 else 1e9)
+    hi = min(hi, 1e12)
+
+    def _mass(lam: float) -> float:
+        return sum(min(lam * p, p_cap_target) for p in p_source_only) + lam * r_source
+
+    if _mass(hi) < r_target:
+        # Even at huge lambda, all unmatched saturate at p_cap_target
+        x_vals = [min(p_cap_target, r_target / max(1, len(p_source_only))) for _ in p_source_only]
+        rem_q = max(1e-15, r_target - sum(x_vals))
+    else:
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            if _mass(mid) < r_target:
+                lo = mid
+            else:
+                hi = mid
+        lam = 0.5 * (lo + hi)
+        x_vals = [max(1e-15, min(lam * p, p_cap_target)) for p in p_source_only]
+        rem_q = max(1e-15, r_target - sum(x_vals))
+
+    val = sum(p * math.log(p / x) for p, x in zip(p_source_only, x_vals) if p > 0.0)
+    if r_source > 1e-15:
+        val += r_source * math.log(r_source / rem_q)
+    return val
+
+
+def compute_topk_bounds(
+    logprobs_a: dict[int, float],
+    logprobs_b: dict[int, float],
+    *,
+    vocab_size: int = 128000,
+    cross_filled: bool = False,
+) -> dict[str, float]:
+    """Compute exact guaranteed lower/upper bounds for KL(A||B), KL(B||A), JS, TV, and H(A)/H(B) from Top-K logprobs.
+
+    When `cross_filled=True` (e.g. SGLang `token_ids_logprob_rows` or Python vLLM `prompt_logprob_token_ids`),
+    both sides have exact logprobs over the full union `U = S_A U S_B`, yielding tight DPI bounds with
+    residual tail bucket `(r_A, r_B)`. When `cross_filled=False`, uses exact 1D KKT water-filling for
+    unmatched head tokens. All quantities are returned in nats.
+    """
+    probs_a = {int(k): min(1.0, max(0.0, math.exp(float(v)))) for k, v in logprobs_a.items() if math.isfinite(float(v))}
+    probs_b = {int(k): min(1.0, max(0.0, math.exp(float(v)))) for k, v in logprobs_b.items() if math.isfinite(float(v))}
+
+    h_a_lo, h_a_hi = _topk_entropy_bounds(list(probs_a.values()), vocab_size)
+    h_b_lo, h_b_hi = _topk_entropy_bounds(list(probs_b.values()), vocab_size)
+
+    r_a = max(0.0, 1.0 - sum(probs_a.values()))
+    r_b = max(0.0, 1.0 - sum(probs_b.values()))
+    cap_a = min(probs_a.values()) if probs_a else 1.0
+    cap_b = min(probs_b.values()) if probs_b else 1.0
+
+    shared = set(probs_a.keys()) & set(probs_b.keys())
+    only_a = set(probs_a.keys()) - shared
+    only_b = set(probs_b.keys()) - shared
+
+    # KL(A||B) lower bound
+    kl_ab_shared = sum(probs_a[k] * math.log(probs_a[k] / max(probs_b[k], 1e-15)) for k in shared if probs_a[k] > 0.0)
+    kl_ba_shared = sum(probs_b[k] * math.log(probs_b[k] / max(probs_a[k], 1e-15)) for k in shared if probs_b[k] > 0.0)
+
+    if cross_filled or (not only_a and not only_b):
+        tail_ab = r_a * math.log(r_a / max(r_b, 1e-15)) if r_a > 1e-15 else 0.0
+        tail_ba = r_b * math.log(r_b / max(r_a, 1e-15)) if r_b > 1e-15 else 0.0
+        kl_ab_lo = max(0.0, kl_ab_shared + tail_ab)
+        kl_ba_lo = max(0.0, kl_ba_shared + tail_ba)
+    else:
+        kl_ab_lo = max(0.0, kl_ab_shared + _kkt_waterfill_kl_lower([probs_a[k] for k in only_a], r_a, r_b, cap_b))
+        kl_ba_lo = max(0.0, kl_ba_shared + _kkt_waterfill_kl_lower([probs_b[k] for k in only_b], r_b, r_a, cap_a))
+
+    # JS lower & upper bounds (guaranteed exact in [0, ln(2)])
+    def _js_pair(pa: float, pb: float) -> float:
+        m = 0.5 * (pa + pb)
+        if m <= 1e-15:
+            return 0.0
+        t = 0.0
+        if pa > 1e-15:
+            t += 0.5 * pa * math.log(pa / m)
+        if pb > 1e-15:
+            t += 0.5 * pb * math.log(pb / m)
+        return t
+
+    js_shared = sum(_js_pair(probs_a[k], probs_b[k]) for k in shared)
+    if cross_filled or (not only_a and not only_b):
+        js_lo = max(0.0, min(_LN2, js_shared + _js_pair(r_a, r_b)))
+        # Worst-case tail disjointness: all residual mass r_a and r_b on disjoint support contributes (ln2/2)*(r_a + r_b)
+        js_hi = max(js_lo, min(_LN2, js_shared + 0.5 * _LN2 * (r_a + r_b)))
+    else:
+        # Unmatched tokens: lower bound uses optimistic overlap up to cap; upper bound assumes disjoint support
+        m_only_a = sum(probs_a[k] for k in only_a)
+        m_only_b = sum(probs_b[k] for k in only_b)
+        # Coarsened DPI lower bound: merge (only_a + r_a) vs (only_b + r_b) into single tail bucket
+        js_lo = max(0.0, min(_LN2, js_shared + _js_pair(m_only_a + r_a, m_only_b + r_b)))
+        # Tighter lower bound when individual only_a > cap_b (cannot fully match)
+        js_unmatched_lo = sum(_js_pair(probs_a[k], min(probs_a[k], cap_b)) for k in only_a if probs_a[k] > cap_b) + sum(
+            _js_pair(min(probs_b[k], cap_a), probs_b[k]) for k in only_b if probs_b[k] > cap_a
+        )
+        js_lo = max(js_lo, min(_LN2, js_shared + js_unmatched_lo))
+        js_hi = max(js_lo, min(_LN2, js_shared + 0.5 * _LN2 * (m_only_a + m_only_b + r_a + r_b)))
+
+    # TV bounds
+    tv_shared = 0.5 * sum(abs(probs_a[k] - probs_b[k]) for k in shared)
+    m_rem_a = sum(probs_a[k] for k in only_a) + r_a
+    m_rem_b = sum(probs_b[k] for k in only_b) + r_b
+    tv_lo = max(0.0, min(1.0, tv_shared + 0.5 * abs(m_rem_a - m_rem_b)))
+    tv_hi = max(tv_lo, min(1.0, tv_shared + 0.5 * (m_rem_a + m_rem_b)))
+
+    return {
+        "kl_ab_lower": round(kl_ab_lo, 6),
+        "kl_ba_lower": round(kl_ba_lo, 6),
+        "js_lower": round(js_lo, 6),
+        "js_upper": round(js_hi, 6),
+        "tv_lower": round(tv_lo, 6),
+        "tv_upper": round(tv_hi, 6),
+        "entropy_a_lower": round(h_a_lo, 6),
+        "entropy_a_upper": round(h_a_hi, 6),
+        "entropy_b_lower": round(h_b_lo, 6),
+        "entropy_b_upper": round(h_b_hi, 6),
+        "tail_mass_a": round(r_a, 6),
+        "tail_mass_b": round(r_b, 6),
+    }

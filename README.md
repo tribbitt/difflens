@@ -31,10 +31,8 @@ Windows does not work yet. [docs/windows.md](docs/windows.md) lists what is miss
 
 1. Pick Model A, the baseline, and Model B, the one you want to test. The list has the models of your last runs, your Hugging Face
    cache, and other checkpoints next to them. You can also type a folder or a Hugging Face name.
-2. Read Setup. It checks the files before any weights load, and says what can make the comparison misleading, such as
-   two different chat formats.
-3. Press Compare. The overview says what changed, and the list has the prompts that got worse first. In an answer, the color shows
-   where the models part. Click a token to see why.
+2. Read Preflight. It checks the files before any weights load, and surfaces blocking errors, confounders (such as two different chat templates), and training warnings.
+3. Press Compare. The overview summarizes what changed, and the prompt list ranks regressions and high-divergence prompts first. In an answer, the highlight shows token-level KL divergence in nats. Click any token to inspect its top-k probabilities, rebranch, or open opt-in internals.
 
 If you have no models yet, the page offers two small ones to try (540 MB together). Any other model from Hugging Face works, too: type
 its name, such as `HuggingFaceTB/SmolLM2-135M`.
@@ -54,11 +52,16 @@ difflens diff HuggingFaceTB/SmolLM2-135M HuggingFaceTB/SmolLM2-135M-Instruct
 
 ```bash
 difflens list
-difflens show RUN_ID                       # the table again
+difflens show RUN_ID                       # run summary & triage table
+difflens show RUN_ID --ledger              # corpus shift ledger & Diff Mining NMF factors
 difflens show RUN_ID g6                    # both answers for one prompt
-difflens show RUN_ID g6.b.t84 --lens       # the layers of one token
-difflens open RUN_ID                       # the run in the app
-difflens export RUN_ID --html report.html  # one file that opens offline
+difflens show RUN_ID g6.b.t84 --lens       # observational logit lens & block DLA for one token
+difflens amplify MODEL_A MODEL_B -p "..." --alpha 0,0.5,1.0,1.5  # Model Diff Amplification (LDA)
+difflens weights CKPT_A CKPT_B             # Tier-0 zero-GPU streaming safetensors / LoRA QR-SVD
+difflens import eval_a.eval eval_b.eval    # import Inspect AI, lm-eval, Lighteval, verl/TRL, EQ-Bench
+difflens probe RUN_ID g6 --op think-curve  # forced-</think> answer-flip curve & causal probes
+difflens open RUN_ID                       # open the run in the app
+difflens export RUN_ID --html report.html  # self-contained offline HTML report
 ```
 
 `g6.b.t84` means prompt `g6`, the answer of Model B, token 84. `difflens show RUN_ID g6 --json` lists the tokens that have layer data.
@@ -84,36 +87,31 @@ difflens diff MODEL_A MODEL_B --suite prompts.jsonl
 that fails an answer that repeats itself or hits the token limit. To keep a prompt from a run for later, use
 `difflens pin RUN_ID g6 --suite prompts.jsonl`.
 
-## Judge what matters to you
+## Custom evaluation metrics
 
-A check is only pass or fail. A **measure** gives each answer a number, a yes or no, or a label, and shows how the two models compare
-on it. You choose what it looks for, and which direction is better, if any. Press **Add measure** in a run, or use the terminal.
-The models do not run again.
+A check is binary pass/fail. A **metric** assigns each answer a number, a yes/no value, or a category label, and compares Model A and Model B with paired BCa bootstrap 95% confidence intervals, exact Wilcoxon / McNemar $p$-values, and Benjamini-Hochberg FDR $q$-values. Press **Add metric** in a run, or use `difflens metric` (`difflens measure` remains supported as an alias). Models do not re-run.
 
-Some measures follow a rule, and get their values at once:
+Rule-based metrics score immediately:
 
 ```bash
-difflens measure add RUN_ID length --rule words
-difflens measure add RUN_ID apologies --rule "count:sorry|apolog" --better lower
+difflens metric add RUN_ID length --rule words
+difflens metric add RUN_ID apologies --rule "count:sorry|apolog" --better lower
 ```
 
-Others are a question, for things that no rule can see:
+Rubric metrics (`--ask`) support blind scoring:
 
 ```bash
-difflens measure add RUN_ID polite --ask "How polite is it? 1 is rude, 5 is very polite." --scale 1-5 --better higher
-difflens measure add RUN_ID tone --ask "What tone does it have?" --choices formal,casual
+difflens metric add RUN_ID polite --ask "How polite is it? 1 is rude, 5 is very polite." --scale 1-5 --better higher
+difflens metric add RUN_ID tone --ask "What tone does it have?" --choices formal,casual
 ```
 
-You can answer it yourself in the app, or let a coding agent do it. DiffLens does not call a judge model, and needs no API key: the
-agent gets the answers with `difflens measure next RUN_ID --json`, without the name of the model that wrote them, and saves its scores with
-`difflens measure score RUN_ID scores.jsonl`. Your own script can save scores in the same way.
+You can score them in the app, or let a coding agent score blind answers with `difflens metric next RUN_ID --json` (which omits model identities) and save results with `difflens metric score RUN_ID scores.jsonl`.
 
-To use the same measures in each run, put them in a `difflens.yaml` file and pass it as `--suite`. `suite` is optional: without it, the
-built-in prompts run.
+To run the same metrics automatically in every run, define `metrics:` (legacy `measures:` is also accepted) in `difflens.yaml`:
 
 ```yaml
 suite: prompts.jsonl
-measures:
+metrics:
   length: words
   polite: {ask: "How polite is it? 1 is rude, 5 is very polite.", scale: [1, 5], better: higher}
 ```
@@ -174,16 +172,13 @@ The second one saves it as `SKILL.md`. Most commands take `--json`, and their ou
 
 ## What the numbers mean
 
-- **Regressed**: Model A passed all checks of a prompt, and Model B failed at least one.
-- **Worse, better, or different**: how Model B compares with Model A on a measure. If no direction is better, it is only different.
-- **Disagreement**: both models read the same tokens, which are normally the answer of Model B, and put a different token first as
-  the next one. The table in the terminal counts fewer of them, as "Flips": only where Model A had a clear favorite.
-- **KL**: how far apart the odds of the two models are for the next token. 0 is the same. A value under the noise floor of the run
-  is called near zero. DiffLens measures that floor, and it is never below 0.001. KL can be high when both still choose the same
-  token, if one of them is much less sure.
-- **Split layer**: for one token, the first layer from which each model favors its own token, up to the last layer. If both favor
-  the same token at the end, there is no split.
-- **Score**: only sets the order of the prompts. It has no meaning of its own.
+- **Regressed**: Model A passed all checks for a prompt, and Model B failed at least one (`pass->fail`).
+- **Metric verdicts (`worse`, `better`, `leaning_worse`, `leaning_better`, `changed`, `unchanged`)**: statistical comparison of Model B vs Model A using paired BCa bootstrap 95% CIs, exact Wilcoxon signed-rank / exact McNemar $p$-values, and BH-FDR $q$-values. `leaning_*` means a directional shift was observed but is not statistically significant ($q \ge 0.05$ or 95% CI crosses 0).
+- **Top-1 flip / top-1 match**: given the same prefix, whether Model A and Model B disagree on the argmax next token. A **confident flip** requires a top-1 flip where at least one side has top-1 margin ($p_1 - p_2$) $\ge 0.15$ and probability shift $\ge 0.10$.
+- **KL(A‖B), KL(B‖A), JS, ΔH (all in `nats`)**: forward KL ($D_{\text{KL}}(P_A\|P_B)$, mode collapse / forgetting), reverse KL ($D_{\text{KL}}(P_B\|P_A)$, mode birth / policy drift), bounded symmetric Jensen-Shannon divergence ($D_{\text{JS}} \in [0, \ln 2]$), and entropy shift ($\Delta H = H(P_B) - H(P_A)$). On Top-$k$ endpoints (SGLang/vLLM/OpenAI), exact Schur-concave and KKT bounds are reported alongside tail mass.
+- **Forking Concentration Index (FCI)**: ratio of mean $D_{\text{JS}}$ on top-20% highest-entropy tokens to bottom-80% tokens. High FCI indicates targeted decision-fork learning; FCI $\approx 1$ indicates uniform distribution shift (e.g. quantization or template drift).
+- **Inflection / Logit lens / Block DLA**: observational (non-causal) layer readouts. `inflection_layer` is the earliest layer from which Model A and Model B continuously favor opposite tokens through the final layer. For causal attribution, use `difflens probe --op causal-lora` or `--op causal-patch`.
+- **Triage score**: unsaturated lexicographic ranking `(triage_tier, triage_magnitude)` that puts NaN/Inf logits, execution errors, guard regressions, stop-reason regressions (`max_tokens` / repetition loop), and high-divergence shifts first.
 
 ## Limits
 

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from difflens.checks import (
+    build_prompt_index_row,
     compute_check_delta,
     compute_triage_score,
     detect_loop,
@@ -20,14 +21,24 @@ from difflens.checks import (
     segment_completion,
     summarize_coverage_and_verdict,
 )
-from difflens.measures import apply_measures_to_bundle, resolve_run_measures
+from difflens.forensics import compute_run_summary
+from difflens.measures import (
+    apply_fdr_to_measures,
+    apply_measures_to_bundle,
+    compare_measure_values,
+    recompute_measure_summary,
+    resolve_run_measures,
+)
 from difflens.schemas import (
     CheckOutcome,
     DiffLensConfig,
+    EstimationMeta,
     Measure,
+    MeasureValue,
     ModelRef,
     PromptDiffResult,
     PromptItem,
+    RolloutSample,
     RunBundle,
     RunProgress,
     SamplingConfig,
@@ -73,22 +84,40 @@ def _normalize_stop_reason(raw: Any) -> StopReason:
 
 
 def _normalize_passed(val: Any) -> bool | None:
+    """Normalize strictly binary pass/fail indicators without binarizing continuous scores.
+
+    Continuous floats (e.g. rubric score `0.73`, reward `3.8`, EQ-Bench `72.4`) return `None`
+    and are instead imported as numeric `Measure` metrics so precision is never destroyed.
+    """
     if val is None:
         return None
     if isinstance(val, bool):
         return val
     if isinstance(val, (int, float)):
-        return float(val) >= 0.5
+        f = float(val)
+        if f == 1.0:
+            return True
+        if f == 0.0:
+            return False
+        return None
     if isinstance(val, str):
         low = val.strip().lower()
-        if low in {"true", "1", "yes", "pass", "passed"}:
+        if low in {"true", "1", "1.0", "yes", "pass", "passed"}:
             return True
-        if low in {"false", "0", "no", "fail", "failed"}:
+        if low in {"false", "0", "0.0", "no", "fail", "failed"}:
             return False
-        try:
-            return float(low) >= 0.5
-        except ValueError:
-            return None
+        return None
+    return None
+
+
+def _extract_numeric_score(row: dict[str, Any]) -> tuple[str, float] | None:
+    """Extract a continuous (or non-boolean) numeric score field from a raw JSONL row."""
+    for key in ("score", "reward", "rubric_score", "rating", "accuracy", "bleu", "rouge"):
+        val = row.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            f = float(val)
+            if f == f and abs(f) < float("inf"):
+                return key, f
     return None
 
 
@@ -239,7 +268,7 @@ def _lexical_calibrated_divergence(text_a: str, text_b: str) -> float:
 def _evaluate_side(
     row: dict[str, Any],
     suite_item: PromptItem | None,
-) -> tuple[str, StopReason, list[CheckOutcome], bool | None, int, int | None]:
+) -> tuple[str, StopReason, list[CheckOutcome], bool | None, int, int | None, list[RolloutSample]]:
     """Evaluate text, stop reason, checks, and optional k-sample pass counts for one side."""
     text: str = row["output"]
     stop_reason: StopReason = row["stop_reason"]
@@ -259,26 +288,41 @@ def _evaluate_side(
     samples: list[dict[str, Any]] = row["samples"]
     k_samples = max(len(samples), row["k_explicit"] or 1)
     pass_count: int | None = None
+    rollouts: list[RolloutSample] = []
 
     if samples and len(samples) >= 2:
         sample_passes: list[bool] = []
         any_sample_eval = False
-        for s in samples:
+        for s_idx, s in enumerate(samples):
             s_text = s["output"]
             s_stop: StopReason = s["stop_reason"]
             if detect_loop(s_text, hit_token_limit=(s_stop == "max_tokens")):
                 s_stop = "loop"
-            _, s_suite_ok = evaluate_checks(suite_checks, s_text, s_stop)
+            s_outcomes, s_suite_ok = evaluate_checks(suite_checks, s_text, s_stop)
             s_explicit_ok: bool | None = s["passed"]
+            s_passed: bool | None = None
             if s_explicit_ok is not None and s_suite_ok is not None:
-                sample_passes.append(s_explicit_ok and s_suite_ok)
+                s_passed = s_explicit_ok and s_suite_ok
+                sample_passes.append(s_passed)
                 any_sample_eval = True
             elif s_explicit_ok is not None:
-                sample_passes.append(s_explicit_ok)
+                s_passed = s_explicit_ok
+                sample_passes.append(s_passed)
                 any_sample_eval = True
             elif s_suite_ok is not None:
-                sample_passes.append(s_suite_ok)
+                s_passed = s_suite_ok
+                sample_passes.append(s_passed)
                 any_sample_eval = True
+            rollouts.append(
+                RolloutSample(
+                    sample_idx=s_idx,
+                    text=s_text,
+                    stop_reason=s_stop,
+                    token_count=_approx_token_count(s_text),
+                    passed=s_passed,
+                    checks=s_outcomes,
+                )
+            )
         if any_sample_eval:
             pass_count = sum(1 for ok in sample_passes if ok)
     elif row["pass_count_explicit"] is not None:
@@ -307,7 +351,7 @@ def _evaluate_side(
                 )
             ]
 
-    return text, stop_reason, check_outcomes, passed, k_samples, pass_count
+    return text, stop_reason, check_outcomes, passed, k_samples, pass_count, rollouts
 
 
 def _build_sample_caution(
@@ -513,6 +557,8 @@ def run_results_diff(
 
     results: list[PromptDiffResult] = []
     prompts_payload: list[dict[str, Any]] = []
+    continuous_scores: dict[str, dict[str, tuple[float | None, float | None]]] = {}
+    has_non_binary_score: dict[str, bool] = {}
     max_k = 1
 
     for pid, row_a, row_b in paired:
@@ -521,8 +567,18 @@ def run_results_diff(
         category = suite_item.category if (suite_item and suite_item.category) else (row_a["category"] or row_b["category"])
         prompt_text = row_a["prompt"] or row_b["prompt"] or (suite_item.display_prompt() if suite_item else "")
 
-        text_a, stop_a, checks_a, passed_a, k_a, pass_count_a = _evaluate_side(row_a, suite_item)
-        text_b, stop_b, checks_b, passed_b, k_b, pass_count_b = _evaluate_side(row_b, suite_item)
+        text_a, stop_a, checks_a, passed_a, k_a, pass_count_a, rollouts_a = _evaluate_side(row_a, suite_item)
+        text_b, stop_b, checks_b, passed_b, k_b, pass_count_b, rollouts_b = _evaluate_side(row_b, suite_item)
+
+        sc_a = _extract_numeric_score(row_a["raw"])
+        sc_b = _extract_numeric_score(row_b["raw"])
+        if sc_a is not None or sc_b is not None:
+            key = sc_a[0] if sc_a is not None else sc_b[0]  # type: ignore[index]
+            va = sc_a[1] if sc_a is not None else None
+            vb = sc_b[1] if sc_b is not None else None
+            continuous_scores.setdefault(key, {})[pid] = (va, vb)
+            if (va is not None and va not in (0.0, 1.0)) or (vb is not None and vb not in (0.0, 1.0)):
+                has_non_binary_score[key] = True
 
         k_samples = max(k_a, k_b)
         if k_samples > max_k:
@@ -589,6 +645,8 @@ def run_results_diff(
             pass_count_a=pass_count_a,
             pass_count_b=pass_count_b,
             sample_caution=sample_caution,
+            rollouts_a=rollouts_a,
+            rollouts_b=rollouts_b,
             checks_a=checks_a,
             checks_b=checks_b,
             passed_a=passed_a,
@@ -656,10 +714,26 @@ def run_results_diff(
         model_b=ModelRef(raw=str(results_b_path), kind="local", path=str(path_b)),
         sampling=sampling_cfg,
         thresholds=resolved_thresholds or ThresholdConfig(),
+        estimation=EstimationMeta(mode="results_only"),
         verdict=verdict,
         coverage=coverage,
         prompts=results,
     )
     if resolved_measures:
         apply_measures_to_bundle(bundle, resolved_measures)
+    # Auto-import continuous numeric scores (e.g. rubric/reward floats not in {0, 1}) as numeric metrics
+    existing_names = {m.name.lower() for m in bundle.measures}
+    for col_name, is_cont in has_non_binary_score.items():
+        if not is_cont or col_name.lower() in existing_names:
+            continue
+        m = Measure(name=col_name, kind="number", better="higher")
+        for pid, (va, vb) in continuous_scores[col_name].items():
+            m.values[pid] = MeasureValue(a=va, b=vb, change=compare_measure_values(m, va, vb))
+        recompute_measure_summary(m, bundle.prompts)
+        bundle.measures.append(m)
+        existing_names.add(col_name.lower())
+    if bundle.measures:
+        apply_fdr_to_measures(bundle.measures)
+    bundle.summary = compute_run_summary(bundle)
+    bundle.prompt_index = [build_prompt_index_row(p) for p in bundle.prompts]
     return bundle

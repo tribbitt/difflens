@@ -51,6 +51,7 @@ class DiffJobRequest(BaseModel):
     sampling: SamplingConfig | None = None
     thresholds: ThresholdConfig | None = None
     measures: list[dict[str, Any]] | None = None
+    metrics: list[dict[str, Any]] | None = None
 
 
 class ResultsDiffRequest(BaseModel):
@@ -59,6 +60,7 @@ class ResultsDiffRequest(BaseModel):
     suite_path: str | None = None
     thresholds: ThresholdConfig | None = None
     measures: list[dict[str, Any]] | None = None
+    metrics: list[dict[str, Any]] | None = None
     run_id: str | None = Field(default=None, max_length=128)
 
 
@@ -123,6 +125,8 @@ def api_start_diff(request: Request, req: DiffJobRequest) -> dict[str, Any]:
         suite_prompts, suite_cfg, suite_source = _load_suite_or_400(req.suite)
 
     params = req.model_dump(exclude_none=True)
+    if req.metrics and not req.measures:
+        params["measures"] = params.pop("metrics")
     if req.from_run:
         prev = load_run_or_404(request.app.state.store, req.from_run)
         sampling, thresholds = prev.sampling, prev.thresholds
@@ -163,7 +167,7 @@ def api_results_diff(request: Request, req: ResultsDiffRequest) -> dict[str, Any
             suite_path=req.suite_path or None,
             thresholds=thresholds,
             run_id=req.run_id,
-            measures=req.measures,
+            measures=req.measures or req.metrics,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=printable(exc)) from exc
@@ -188,7 +192,36 @@ def api_results_diff(request: Request, req: ResultsDiffRequest) -> dict[str, Any
 @router.get("/api/runs/{run_id}")
 def api_get_run(request: Request, run_id: str) -> dict[str, Any]:
     bundle = load_run_or_404(request.app.state.store, run_id)
-    return bundle.model_dump()
+    out = bundle.model_dump()
+    out["metrics"] = out.get("measures", [])
+    return out
+
+
+@router.get("/api/runs/{run_id}/manifest")
+def api_get_run_manifest(request: Request, run_id: str) -> dict[str, Any]:
+    with run_lookup(run_id):
+        return request.app.state.store.load_manifest(run_id)
+
+
+@router.get("/api/runs/{run_id}/search")
+def api_search_prompts(
+    request: Request,
+    run_id: str,
+    q: str = Query(default=""),
+    limit: int = Query(default=100, ge=1, le=2000),
+) -> dict[str, Any]:
+    with run_lookup(run_id):
+        matches = request.app.state.store.search_prompts(run_id, q, limit=limit)
+    return {"run_id": run_id, "query": q, "prompts": matches, "count": len(matches)}
+
+
+@router.get("/api/runs/{run_id}/weights")
+def api_get_weights(request: Request, run_id: str) -> dict[str, Any]:
+    with run_lookup(run_id):
+        data = request.app.state.store.load_weights_diff(run_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail=f"No weight diff stored for run '{run_id}'")
+    return data
 
 
 @router.get("/api/runs/{run_id}/status")
@@ -245,8 +278,11 @@ async def api_run_events(run_id: str, request: Request) -> StreamingResponse:
             for entry in st["prompt_summaries"]:
                 if entry["prompt_id"] not in seen_prompts:
                     seen_prompts.add(entry["prompt_id"])
-                    summary = {key: entry[key] for key in _PROMPT_EVENT_FIELDS}
-                    yield _event("prompt", {**summary, "mean_kl": summary["mean_kl"] or 0.0})
+                    # Emit the complete PromptIndexRow directly so the GUI never reloads the full run
+                    payload = dict(entry)
+                    payload.pop("file", None)
+                    payload["mean_kl"] = payload.get("mean_kl") or 0.0
+                    yield _event("prompt", payload)
 
             if st["status"] in {"completed", "failed", "cancelled"}:
                 try:
@@ -254,9 +290,11 @@ async def api_run_events(run_id: str, request: Request) -> StreamingResponse:
                 except FileNotFoundError:
                     yield _event("error", {"error": "run not found"})
                     break
+                from difflens.checks import build_prompt_index_row
+
                 for p in bundle.prompts:
                     if p.prompt_id not in seen_prompts:
-                        yield _event("prompt", {key: getattr(p, key) for key in _PROMPT_EVENT_FIELDS})
+                        yield _event("prompt", build_prompt_index_row(p).model_dump(mode="json"))
                 yield _event(
                     "done",
                     {
@@ -344,6 +382,16 @@ def api_add_measure(request: Request, run_id: str, spec: dict[str, Any]) -> dict
     return _measures_after(lambda: request.app.state.store.add_measures(run_id, [parse_measure(spec)], replace=replace))
 
 
+@router.post("/api/runs/{run_id}/metrics")
+def api_add_metric(request: Request, run_id: str, spec: dict[str, Any]) -> dict[str, Any]:
+    load_run_or_404(request.app.state.store, run_id)
+    replace = spec.pop("replace", False) is True
+    return _measures_after(
+        lambda: request.app.state.store.add_measures(run_id, [parse_measure(spec)], replace=replace),
+        include_metrics_key=True,
+    )
+
+
 @router.post("/api/runs/{run_id}/scores")
 def api_score_measures(request: Request, run_id: str, req: ScoresRequest) -> dict[str, Any]:
     load_run_or_404(request.app.state.store, run_id)
@@ -361,13 +409,26 @@ def api_remove_measure(request: Request, run_id: str, name: str) -> dict[str, An
     return _measures_after(lambda: store.load_run(run_id))
 
 
-def _measures_after(change: Callable[[], RunBundle]) -> dict[str, Any]:
-    """Make a change to the measures of a run, and answer with all of them."""
+@router.delete("/api/runs/{run_id}/metrics/{name:path}")
+def api_remove_metric(request: Request, run_id: str, name: str) -> dict[str, Any]:
+    store = request.app.state.store
+    with run_lookup(run_id):
+        removed = store.remove_measure(run_id, name)
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"Metric '{printable(name)}' not found")
+    return _measures_after(lambda: store.load_run(run_id), include_metrics_key=True)
+
+
+def _measures_after(change: Callable[[], RunBundle], *, include_metrics_key: bool = False) -> dict[str, Any]:
+    """Make a change to the metrics/measures of a run, and answer with all of them."""
     try:
         bundle = change()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=printable(exc)) from exc
-    return {"measures": [m.model_dump() for m in bundle.measures]}
+    dumped = [m.model_dump() for m in bundle.measures]
+    if include_metrics_key:
+        return {"metrics": dumped, "measures": dumped}
+    return {"measures": dumped}
 
 
 @router.post("/api/runs/{run_id}/pin")

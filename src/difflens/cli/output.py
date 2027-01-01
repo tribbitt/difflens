@@ -163,12 +163,19 @@ def format_run_summary_json(
     store: RunStore,
     *,
     top_n: int = 5,
+    offset: int = 0,
+    status_filter: str = "all",
     include_annotations: bool = False,
 ) -> dict[str, Any]:
     """Produce a compact, bounded agent-friendly JSON summary of a RunBundle."""
+    from difflens.checks import _prompt_status_key
+
     sorted_prompts = sorted(bundle.prompts, key=lambda x: x.triage_score, reverse=True)
+    if status_filter != "all":
+        sorted_prompts = [p for p in sorted_prompts if _prompt_status_key(p) == status_filter]
+    sliced = sorted_prompts[offset : offset + top_n]
     top_items: list[dict[str, Any]] = []
-    for p in sorted_prompts[:top_n]:
+    for p in sliced:
         top_items.append(
             {
                 "prompt_id": p.prompt_id,
@@ -181,23 +188,34 @@ def format_run_summary_json(
                 "stop_reason_b": p.stop_reason_b,
                 "confident_flips": p.confident_flips,
                 "rank1_flips": p.rank1_flips,
+                "top1_flips": p.top1_flips if p.top1_flips is not None else p.rank1_flips,
                 "mean_kl": round(p.mean_kl, 4),
+                "mean_kl_ab": round(p.mean_kl_ab if p.mean_kl_ab is not None else p.mean_kl, 4),
+                "mean_kl_ba": round(p.mean_kl_ba, 4),
+                "mean_js": round(p.mean_js, 4),
+                "mean_delta_h": round(p.mean_delta_h, 4),
                 "max_kl": round(p.max_kl, 4),
                 "calibrated_divergence": round(p.calibrated_divergence, 4),
+                "triage_tier": p.triage_tier,
                 "triage_score": p.triage_score,
                 "top_token_ref": top_token_ref(p),
                 "divergence_window": _build_divergence_window(p, max_tokens=40),
             }
         )
 
+    m_summaries = measure_summaries(bundle.measures)
     out: dict[str, Any] = {
+        "schema_version": bundle.schema_version,
         "run_id": bundle.run_id,
         "mode": bundle.mode,
         "status": bundle.status,
         "model_a": bundle.model_a.raw,
         "model_b": bundle.model_b.raw,
         "verdict": bundle.verdict,
-        "measures": measure_summaries(bundle.measures),
+        "estimation": bundle.estimation.model_dump(),
+        "summary": bundle.summary.model_dump(exclude={"shift_ledger"}) if bundle.summary else None,
+        "metrics": m_summaries,
+        "measures": m_summaries,
         "coverage": bundle.coverage.model_dump(exclude={"unmatched"}),
         "untested_note": bundle.coverage.untested_note,
         "noise_floor_kl": round(bundle.noise_floor_kl, 5),
@@ -209,6 +227,7 @@ def format_run_summary_json(
         "html_report_path": (
             bundle.html_report_path if bundle.html_report_path and Path(bundle.html_report_path).is_file() else None
         ),
+        "has_weights_diff": bundle.has_weights_diff,
         "annotations_count": len(bundle.annotations),
         "next_actions": run_next_actions(
             bundle.run_id,
@@ -224,40 +243,64 @@ def format_run_summary_json(
     return out
 
 
-def print_run_summary(bundle: RunBundle, store: RunStore) -> None:
+def print_run_summary(
+    bundle: RunBundle,
+    store: RunStore,
+    *,
+    limit: int = 10,
+    offset: int = 0,
+    status_filter: str = "all",
+) -> None:
+    from difflens.checks import _prompt_status_key
+
     cov = bundle.coverage
     border = "red" if cov.regressions_total > 0 else "green"
+    div_line = ""
+    if bundle.summary and bundle.summary.divergences.total_tokens_scored > 0:
+        d = bundle.summary.divergences
+        fci_s = f" | FCI={d.forking_concentration_index:.2f}" if d.forking_concentration_index is not None else ""
+        div_line = (
+            f"\nKL(A||B)={d.mean_kl_ab:.3f} | KL(B||A)={d.mean_kl_ba:.3f} | JS={d.mean_js:.3f} | "
+            f"ΔH={d.mean_delta_h:+.3f} nats | top-1 flips={d.top1_flip_rate:.1%}{fci_s}"
+        )
     console.print(
         Panel(
             f"[bold]{rich_escape(bundle.verdict or 'No verdict')}[/bold]\n"
             f"Run: [cyan]{rich_escape(bundle.run_id)}[/cyan] | Mode: {rich_escape(bundle.mode)} | Status: {rich_escape(bundle.status)}\n"
-            f"A: {rich_escape(bundle.model_a.raw)}\nB: {rich_escape(bundle.model_b.raw)}\n"
+            f"A: {rich_escape(bundle.model_a.raw)}\nB: {rich_escape(bundle.model_b.raw)}{div_line}\n"
             f"[dim]{rich_escape(cov.untested_note)}[/dim]",
             title="DiffLens Verdict",
             border_style=border,
         )
     )
     for m in bundle.measures:
-        console.print(measure_line(m), markup=False, soft_wrap=True)
+        verdict_tag = f" [{m.summary.verdict}]" if m.summary.verdict else ""
+        console.print(f"{measure_line(m)}{verdict_tag}", markup=False, soft_wrap=True)
 
     table = Table(title="Top Triaged Prompts")
     table.add_column("ID", style="cyan")
     table.add_column("Tag")
     table.add_column("Checks")
     table.add_column("Stop A/B")
-    table.add_column("Flips", justify="right")
-    table.add_column("Mean/Max KL", justify="right")
+    table.add_column("Conf/Top-1 Flips", justify="right")
+    table.add_column("KL(A||B)/JS", justify="right")
+    table.add_column("ΔH", justify="right")
     table.add_column("Score", justify="right")
 
-    for p in sorted(bundle.prompts, key=lambda x: x.triage_score, reverse=True)[:10]:
+    ordered = sorted(bundle.prompts, key=lambda x: x.triage_score, reverse=True)
+    if status_filter != "all":
+        ordered = [p for p in ordered if _prompt_status_key(p) == status_filter]
+    for p in ordered[offset : offset + limit]:
         delta_style = "red" if p.check_delta == "pass->fail" else ("green" if p.check_delta == "fail->pass" else "white")
+        top1_f = p.top1_flips if p.top1_flips is not None else p.rank1_flips
         table.add_row(
             rich_escape(p.prompt_id),
             rich_escape(p.tag),
             f"[{delta_style}]{rich_escape(p.check_delta)}[/{delta_style}]",
             f"{rich_escape(p.stop_reason_a)}/{rich_escape(p.stop_reason_b)}",
-            str(p.confident_flips),
-            f"{p.mean_kl:.3f}/{p.max_kl:.3f}",
+            f"{p.confident_flips}/{top1_f}",
+            f"{(p.mean_kl_ab if p.mean_kl_ab is not None else p.mean_kl):.3f}/{p.mean_js:.3f}",
+            f"{p.mean_delta_h:+.2f}",
             f"{p.triage_score:.1f}",
         )
     console.print(table)
