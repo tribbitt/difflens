@@ -432,26 +432,25 @@ class RunStore:
         return cleaned
 
     def _read_measures_unlocked(self, run_id: str) -> list[Measure]:
-        # Prefer v2 `metrics.json`, falling back seamlessly to legacy `measures.json` (even if one is corrupt)
-        for path in (self.metrics_file(run_id), self.measures_file(run_id)):
-            if path.is_file():
-                try:
-                    raw_measures = json.loads(path.read_text(encoding="utf-8"))
-                    if isinstance(raw_measures, list):
-                        parsed: list[Measure] = []
-                        for item in raw_measures:
-                            try:
-                                parsed.append(Measure.model_validate(item))
-                            except Exception:
-                                continue
-                        return parsed
-                except Exception:
-                    continue
+        # `measures.json` is the single on-disk source of truth so older DiffLens and v2 stay in sync.
+        path = self.measures_file(run_id)
+        if path.is_file():
+            try:
+                raw_measures = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw_measures, list):
+                    parsed: list[Measure] = []
+                    for item in raw_measures:
+                        try:
+                            parsed.append(Measure.model_validate(item))
+                        except Exception:
+                            continue
+                    return parsed
+            except Exception:
+                return []
         return []
 
     def _write_measures_unlocked(self, run_id: str, measures: Sequence[Measure]) -> None:
         payload = [m.model_dump(mode="json") for m in measures]
-        _atomic_write_json(self.metrics_file(run_id), payload)
         _atomic_write_json(self.measures_file(run_id), payload)
 
     def read_measures(self, run_id: str) -> list[Measure]:
@@ -496,10 +495,9 @@ class RunStore:
         rfile = self.run_file(bundle.run_id)
         afile = self.annotations_file(bundle.run_id)
         mfile = self.measures_file(bundle.run_id)
-        metfile = self.metrics_file(bundle.run_id)
 
         with self._run_lock(bundle.run_id):
-            # annotations.json and metrics.json/measures.json are authoritative once they exist
+            # annotations.json and measures.json are authoritative once they exist
             if afile.is_file():
                 bundle.annotations = self._read_annotations_unlocked(bundle.run_id)
             else:
@@ -511,7 +509,7 @@ class RunStore:
                         seen_ids.add(a.id)
                 bundle.annotations = deduped
 
-            if metfile.is_file() or mfile.is_file():
+            if mfile.is_file():
                 bundle.measures = self._read_measures_unlocked(bundle.run_id)
             else:
                 deduped_m: list[Measure] = []
@@ -580,7 +578,9 @@ class RunStore:
                 manifest["schema_version"] = bundle.schema_version
                 manifest["storage_layout"] = "sharded_v2"
                 manifest["prompt_index"] = [r.model_dump(mode="json") for r in index_rows]
-                manifest["prompts"] = []
+                # Write `null` (not `[]`) when sharded prompts exist so older DiffLens versions
+                # refuse the file rather than silently opening a completed run with 0 prompts.
+                manifest["prompts"] = None if index_rows else []
                 manifest["metrics"] = [m.model_dump(mode="json") for m in bundle.measures]
                 manifest["weights_diff"] = None
                 _atomic_write_json(rfile, manifest, compact=True)
@@ -700,7 +700,7 @@ class RunStore:
             patched_raw["storage_layout"] = "monolithic_v1"
 
         has_afile = self.annotations_file(run_id).is_file()
-        has_mfile = self.metrics_file(run_id).is_file() or self.measures_file(run_id).is_file()
+        has_mfile = self.measures_file(run_id).is_file()
         if has_afile:
             patched_raw["annotations"] = []
         elif isinstance(raw.get("annotations"), list):
@@ -1195,7 +1195,7 @@ class RunStore:
                 bundle.prompt_index = index_rows
                 manifest = dict(full_dump)
                 manifest["prompt_index"] = [r.model_dump(mode="json") for r in index_rows]
-                manifest["prompts"] = []
+                manifest["prompts"] = None if index_rows else []
                 manifest["metrics"] = [m.model_dump(mode="json") for m in bundle.measures]
                 _atomic_write_json(rfile, manifest, compact=True)
                 if p_dir.is_dir():
@@ -1377,7 +1377,7 @@ class RunStore:
     def _load_measures_for_write_unlocked(self, run_id: str) -> list[Measure]:
         if not self.run_file(run_id).is_file():
             raise FileNotFoundError(f"Run '{run_id}' not found in {self.runs_dir}")
-        if self.metrics_file(run_id).is_file() or self.measures_file(run_id).is_file():
+        if self.measures_file(run_id).is_file():
             return self._read_measures_unlocked(run_id)
         raw, _ = self._read_run_json(run_id)
         raw_measures = raw.get("measures") or raw.get("metrics")
@@ -1523,6 +1523,9 @@ class RunStore:
         seen_batch: set[str] = set()
         for raw_m in measures:
             m = coerce_measure_spec(raw_m)
+            # Preserve pre-populated values (e.g. auto-imported continuous score metrics from results_diff)
+            if isinstance(raw_m, Measure) and raw_m.rule is None and raw_m.values:
+                m.values = {pid: v.model_copy(deep=True) for pid, v in raw_m.values.items()}
             key = m.name.lower()
             if key in seen_batch:
                 raise ValueError(f"Duplicate measure name '{m.name}' (names are unique without regard to case).")
@@ -1544,6 +1547,10 @@ class RunStore:
                     cur = existing[idx_by_lower[key]]
                     if not measure_specs_equal(cur, m):
                         conflicts.append(cur.name)
+                    elif cur.rule is None and not cur.values and m.values:
+                        cur.values = {pid: v.model_copy(deep=True) for pid, v in m.values.items()}
+                        recompute_measure_summary(cur, bundle.prompts)
+                        added_any = True
                     continue
                 if m.rule is not None and bundle.status == "completed":
                     scored = score_rule_measure(m, bundle.prompts)
@@ -1610,10 +1617,9 @@ class RunStore:
                     _atomic_write_json(afile, [a.model_dump(mode="json") for a in merged])
                     bundle.annotations = merged
         mfile = self.measures_file(bundle.run_id)
-        metfile = self.metrics_file(bundle.run_id)
-        if bundle.measures and (metfile.is_file() or mfile.is_file()):
+        if bundle.measures and mfile.is_file():
             with self._run_lock(bundle.run_id):
-                if metfile.is_file() or mfile.is_file():
+                if mfile.is_file():
                     local_measures = self._read_measures_unlocked(bundle.run_id)
                     local_names = {m.name.lower() for m in local_measures}
                     merged_m = list(local_measures)

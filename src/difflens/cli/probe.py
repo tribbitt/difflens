@@ -56,6 +56,7 @@ def cmd_probe(
     max_tokens: int = typer.Option(64, "--max-tokens", min=1, help="Max new tokens for continuation probes."),
     dtype: str | None = typer.Option(None, "--dtype", help="Override dtype from run metadata."),
     sequential: bool = typer.Option(False, "--sequential", help="Load models sequentially."),
+    trust_remote_code: bool = typer.Option(False, "--trust-remote-code", help="Allow custom HuggingFace modeling code."),
     json_output: bool = typer.Option(False, "--json", help="Emit structured JSON output."),
 ) -> None:
     """Run on-demand counterfactual probing or Tier-2 causal white-box attribution on a saved run."""
@@ -113,7 +114,7 @@ def cmd_probe(
             bundle.model_b,
             dtype=eff_dtype,
             sequential=sequential,
-            trust_remote_code=bool((bundle.metadata or {}).get("trust_remote_code", False)),
+            trust_remote_code=trust_remote_code,
             eager=True,
         )
         try:

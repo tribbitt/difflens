@@ -181,6 +181,35 @@ def _parse_inspect_sample(sample: dict[str, Any], idx: int) -> ImportedRecord:
     )
 
 
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    name: str,
+    *,
+    max_entry_bytes: int,
+    remaining_total_bytes: int,
+) -> bytes:
+    """Stream-read a ZIP entry counting REAL decompressed bytes so spoofed headers cannot bypass limits."""
+    info = zf.getinfo(name)
+    if info.file_size > max_entry_bytes:
+        raise ValueError(f"Refusing to unpack '{name}' ({info.file_size} bytes exceeds {max_entry_bytes}-byte limit).")
+    chunks: list[bytes] = []
+    entry_read = 0
+    limit = min(max_entry_bytes, remaining_total_bytes)
+    with zf.open(name, "r") as stream:
+        while True:
+            to_read = min(65536, max(1, limit - entry_read + 1))
+            chunk = stream.read(to_read)
+            if not chunk:
+                break
+            entry_read += len(chunk)
+            if entry_read > max_entry_bytes:
+                raise ValueError(f"Refusing to unpack '{name}': actual decompressed size exceeds {max_entry_bytes}-byte limit.")
+            if entry_read > limit:
+                raise ValueError(f"Refusing to unpack '{name}': total uncompressed size exceeds {_MAX_ZIP_TOTAL_BYTES} bytes.")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _load_inspect_ai(path: Path) -> list[ImportedRecord]:
     records: list[ImportedRecord] = []
     if zipfile.is_zipfile(path):
@@ -188,17 +217,14 @@ def _load_inspect_ai(path: Path) -> list[ImportedRecord]:
             sample_names = sorted(n for n in zf.namelist() if n.startswith("samples/") and n.endswith(".json"))
             total_bytes = 0
             for idx, name in enumerate(sample_names, start=1):
-                info = zf.getinfo(name)
-                if info.file_size > _MAX_ZIP_ENTRY_BYTES:
-                    raise ValueError(
-                        f"Refusing to unpack '{name}' ({info.file_size} bytes exceeds {_MAX_ZIP_ENTRY_BYTES}-byte limit)."
-                    )
-                total_bytes += info.file_size
-                if total_bytes > _MAX_ZIP_TOTAL_BYTES:
-                    raise ValueError(
-                        f"Refusing to unpack '{path.name}': total uncompressed size exceeds {_MAX_ZIP_TOTAL_BYTES} bytes."
-                    )
-                data = json.loads(zf.read(name).decode("utf-8"))
+                raw_bytes = _read_zip_member_bounded(
+                    zf,
+                    name,
+                    max_entry_bytes=_MAX_ZIP_ENTRY_BYTES,
+                    remaining_total_bytes=_MAX_ZIP_TOTAL_BYTES - total_bytes,
+                )
+                total_bytes += len(raw_bytes)
+                data = json.loads(raw_bytes.decode("utf-8"))
                 if isinstance(data, dict):
                     records.append(_parse_inspect_sample(data, idx))
         return records

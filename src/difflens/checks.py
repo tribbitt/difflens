@@ -664,6 +664,11 @@ def build_prompt_index_row(item: PromptDiffResult, *, shard_file: str | None = N
     mean_kl_ab = item.mean_kl_ab if item.mean_kl_ab is not None else item.mean_kl
     top1_flips = item.top1_flips if item.top1_flips is not None else item.rank1_flips
     check_specs = list(item.original_prompt.checks) if item.original_prompt is not None else []
+    primary_toks = item.tokens_for_side(item.lockstep_source) if item.lockstep_source in {"a", "b"} else item.lockstep_tokens
+    scored_tokens = sum(1 for t in primary_toks if not t.is_non_finite and math.isfinite(t.kl))
+    rendered_match: bool | None = (
+        None if (item.rendered_prompt_a is None or item.rendered_prompt_b is None) else bool(item.rendered_prompt_match)
+    )
 
     return PromptIndexRow(
         prompt_id=item.prompt_id,
@@ -687,6 +692,8 @@ def build_prompt_index_row(item: PromptDiffResult, *, shard_file: str | None = N
         sample_caution=item.sample_caution,
         non_finite_side=item.non_finite_side,
         lockstep_source=item.lockstep_source,
+        rendered_prompt_match=rendered_match,
+        scored_tokens=scored_tokens,
         error=item.error,
         triage_tier=item.triage_tier,
         triage_magnitude=item.triage_magnitude,

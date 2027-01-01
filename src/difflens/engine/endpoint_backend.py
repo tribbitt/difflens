@@ -14,6 +14,7 @@ import json
 import math
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
@@ -67,6 +68,42 @@ class EndpointStepLogprobs:
     kth_prob_cap: float | None = None
 
 
+def _url_origin(url: str) -> tuple[str, str, int]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects that change scheme, hostname, or port so Bearer tokens cannot leak."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        orig_url = req.full_url
+        resolved = urllib.parse.urljoin(orig_url, newurl)
+        if _url_origin(orig_url) != _url_origin(resolved):
+            raise urllib.error.HTTPError(
+                orig_url,
+                code,
+                f"Refused cross-origin HTTP redirect to '{resolved}'",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+_HTTP_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler())
+
+
 def _http_post_json(
     url: str,
     payload: dict[str, Any],
@@ -78,7 +115,7 @@ def _http_post_json(
     req_headers = {"Content-Type": "application/json", **(headers or {})}
     req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with _HTTP_OPENER.open(req, timeout=timeout_sec) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw)
     except urllib.error.HTTPError as exc:
@@ -87,7 +124,8 @@ def _http_post_json(
             err_body = exc.read().decode("utf-8", errors="replace")[:500]
         except Exception:
             pass
-        raise RuntimeError(f"Endpoint HTTP {exc.code} from {url}: {err_body}") from exc
+        detail = err_body or str(exc.reason)
+        raise RuntimeError(f"Endpoint HTTP {exc.code} from {url}: {detail}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Endpoint connection failed for {url}: {exc.reason}") from exc
 
@@ -118,6 +156,12 @@ def _parse_token_id_str(key: str) -> int | None:
 
 
 def _normalize_endpoint_base_url(raw_url: str) -> str:
+    parsed = urllib.parse.urlsplit(raw_url)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            "Endpoint URL must not contain embedded credentials (user:pass@host). "
+            "Pass API keys via DIFFLENS_API_KEY / DIFFLENS_API_KEY_A / DIFFLENS_API_KEY_B."
+        )
     url = raw_url.rstrip("/")
     if url.endswith("/v1"):
         url = url[:-3]
@@ -152,7 +196,7 @@ class EndpointClient:
         # Query /v1/models once if no `#model_name` fragment was given
         req = urllib.request.Request(f"{self.base_url}/v1/models", headers=self.headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=min(self.timeout_sec, 15.0)) as resp:
+            with _HTTP_OPENER.open(req, timeout=min(self.timeout_sec, 15.0)) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 models = data.get("data") or []
                 if models and isinstance(models[0], dict) and models[0].get("id"):

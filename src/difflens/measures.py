@@ -26,7 +26,9 @@ _LINE_BREAK_CHARS = ("\n", "\r", "\u2028", "\u2029", "\u0085")
 _VALID_KINDS = frozenset({"number", "yes_no", "choice"})
 _NUMBER_BETTER = frozenset({"higher", "lower"})
 _YES_NO_BETTER = frozenset({"yes", "no"})
-_LEANING_VERDICT_NOTE = "Directional shift observed, but not statistically significant (p >= 0.05 or 95% CI crosses 0)."
+_LEANING_VERDICT_NOTE = (
+    "Moved in that direction on average, but the sample is too small or noisy to clear p < 0.05 (FDR-adjusted)."
+)
 
 MeasureScalar = bool | int | float | str | None
 

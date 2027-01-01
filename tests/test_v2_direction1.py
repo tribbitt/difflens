@@ -324,14 +324,15 @@ def test_sharded_v2_storage_and_api_routes(tmp_path: Path) -> None:
     )
     store.save_run(bundle)
 
-    # Disk layout: compact manifest run.json + gzipped shards + rollout jsonl + metrics.json
+    # Disk layout: compact manifest run.json + gzipped shards + rollout jsonl + measures.json
     raw_manifest = json.loads(store.run_file("run_v2_shard").read_text(encoding="utf-8"))
     assert raw_manifest["storage_layout"] == "sharded_v2"
-    assert raw_manifest["prompts"] == []
+    assert raw_manifest["prompts"] is None  # null on disk so older DiffLens refuses instead of opening 0 prompts
     assert len(raw_manifest["prompt_index"]) == 4
     assert list(store.prompt_shards_dir("run_v2_shard").glob("0000.*.json.gz"))
     assert list(store.rollouts_shards_dir("run_v2_shard").glob("0000.*.jsonl"))
-    assert store.metrics_file("run_v2_shard").is_file()
+    assert store.measures_file("run_v2_shard").is_file()
+    assert not store.metrics_file("run_v2_shard").exists()
 
     # Diversity summary computed cleanly
     assert bundle.summary is not None and bundle.summary.diversity is not None
@@ -1054,3 +1055,340 @@ def test_cli_v2_guards_side_a_show_and_wrap_bundle(tmp_path: Path, monkeypatch: 
     )
     assert res_amp.exit_code != 0
     assert json.loads(res_amp.output)["error_code"] == "USAGE_ERROR"
+
+
+# ---------------------------------------------------------------------------
+# 8. Data Safety, Security & Partner Review Regression Tests (Items 1-10 + Manifest Fields)
+# ---------------------------------------------------------------------------
+
+
+def test_results_diff_continuous_score_versioned_fp_and_reuse_preserves_values(tmp_path: Path) -> None:
+    """Item 1: continuous scores get a distinct fingerprint from legacy v1 and keep values on reuse (CLI + API)."""
+    fa = tmp_path / "a.jsonl"
+    fb = tmp_path / "b.jsonl"
+    fa.write_text(
+        "\n".join(json.dumps({"id": f"p{i}", "prompt": f"q{i}", "output": f"a{i}", "score": 0.9}) for i in range(6)) + "\n",
+        encoding="utf-8",
+    )
+    fb.write_text(
+        "\n".join(json.dumps({"id": f"p{i}", "prompt": f"q{i}", "output": f"b{i}", "score": 0.2}) for i in range(6)) + "\n",
+        encoding="utf-8",
+    )
+
+    # Legacy v1 fingerprint lacked `score_semantics: continuous_v2`
+    from difflens.results_diff import _file_sha256_short
+
+    legacy_fp = compute_run_fingerprint(
+        _file_sha256_short(fa),
+        _file_sha256_short(fb),
+        [{"id": f"p{i}", "tag": "guard", "prompt": f"q{i}"} for i in range(6)],
+        SamplingConfig(mode="greedy", k=1).model_dump(),
+        dtype="none",
+        extra={"mode": "results_diff", "suite_source": f"results_diff ({fa.name} vs {fb.name})"},
+    )
+
+    store = RunStore(home=tmp_path / "home")
+    b1 = run_results_diff(fa, fb)
+    assert b1.fingerprint != legacy_fp
+    assert b1.run_id != f"rdiff_{legacy_fp[:12]}"
+
+    # Simulate pre-existing empty measures.json + reuse via POST /api/runs/results-diff
+    app = create_app(store=store, auth_token="secret")
+    client = TestClient(app)
+    hdrs = {"X-DiffLens-Token": "secret"}
+
+    r1 = client.post(
+        "/api/runs/results-diff",
+        json={"results_a_path": str(fa), "results_b_path": str(fb)},
+        headers=hdrs,
+    )
+    assert r1.status_code == 200, r1.text
+    d1 = r1.json()
+    m1 = next(m for m in d1["measures"] if m["name"] == "score")
+    assert abs(m1["summary"]["a"] - 0.9) < 1e-6 and abs(m1["summary"]["b"] - 0.2) < 1e-6
+    assert len(m1["values"]) == 6
+
+    # Second call against the same existing run MUST preserve score values
+    r2 = client.post(
+        "/api/runs/results-diff",
+        json={"results_a_path": str(fa), "results_b_path": str(fb)},
+        headers=hdrs,
+    )
+    assert r2.status_code == 200, r2.text
+    m2 = next(m for m in r2.json()["measures"] if m["name"] == "score")
+    assert abs(m2["summary"]["a"] - 0.9) < 1e-6 and abs(m2["summary"]["b"] - 0.2) < 1e-6
+    assert len(m2["values"]) == 6
+
+    # Even if an existing run already had `measures.json = []` (no `score` yet), attach_measures_on_reuse preserves values!
+    store._write_measures_unlocked(b1.run_id, [])
+    reused, _ = store.attach_measures_on_reuse(b1.run_id, b1.measures)
+    ms = next(m for m in reused.measures if m.name == "score")
+    assert abs((ms.summary.a or 0.0) - 0.9) < 1e-6 and len(ms.values) == 6
+
+
+def test_measures_json_single_source_of_truth_no_split_brain(tmp_path: Path) -> None:
+    """Item 2: measures.json is the sole on-disk file so older DiffLens edits are never lost."""
+    store = RunStore(home=tmp_path / "home")
+    bundle = RunBundle(
+        run_id="run_m_compat",
+        fingerprint="fp_m_compat",
+        status="completed",
+        model_a=ModelRef(raw="/a", kind="local", path="/a"),
+        model_b=ModelRef(raw="/b", kind="local", path="/b"),
+        prompts=[PromptDiffResult(prompt_id=f"p{i}", prompt_text=f"q{i}", text_a="a", text_b="b") for i in range(12)],
+    )
+    store.save_run(bundle)
+    store.add_measures(
+        "run_m_compat",
+        [
+            {"name": "hand_score", "ask": "Rate quality", "kind": "number", "better": "higher"},
+            {"name": "to_remove", "rule": "words"},
+        ],
+    )
+    assert store.measures_file("run_m_compat").is_file()
+    assert not store.metrics_file("run_m_compat").exists()
+
+    # Simulate an older DiffLens writing 12 hand scores AND deleting `to_remove` directly in `measures.json`
+    raw_m = json.loads(store.measures_file("run_m_compat").read_text(encoding="utf-8"))
+    raw_m = [m for m in raw_m if m["name"] != "to_remove"]
+    for i in range(12):
+        raw_m[0]["values"][f"p{i}"] = {"a": 1.0, "b": 4.0, "change": "better"}
+    store.measures_file("run_m_compat").write_text(json.dumps(raw_m), encoding="utf-8")
+
+    # Now v2 adds another measure: all 12 hand scores must survive and `to_remove` must NOT resurrect!
+    updated = store.add_measures("run_m_compat", [{"name": "chars", "rule": "characters"}])
+    names = [m.name for m in updated.measures]
+    assert "to_remove" not in names
+    assert "chars" in names
+    hand = next(m for m in updated.measures if m.name == "hand_score")
+    assert len(hand.values) == 12
+    assert not store.metrics_file("run_m_compat").exists()
+
+
+def test_endpoint_api_key_host_isolation_userinfo_and_redirect_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Items 3 & 6: OPENAI_API_KEY restricted to https://api.openai.com, userinfo refused, cross-origin redirects blocked."""
+    import http.server
+    import threading
+
+    from difflens.cli.diff import _resolve_endpoint_api_key
+    from difflens.engine.endpoint_backend import EndpointClient, _http_post_json
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-only")
+    monkeypatch.delenv("DIFFLENS_API_KEY", raising=False)
+    monkeypatch.delenv("DIFFLENS_API_KEY_A", raising=False)
+
+    assert _resolve_endpoint_api_key(parse_model_ref("http://localhost:8000#m"), side_env_var="DIFFLENS_API_KEY_A") is None
+    assert _resolve_endpoint_api_key(parse_model_ref("http://api.openai.com#m"), side_env_var="DIFFLENS_API_KEY_A") is None
+    assert _resolve_endpoint_api_key(parse_model_ref("https://evil.example.com#m"), side_env_var="DIFFLENS_API_KEY_A") is None
+    assert (
+        _resolve_endpoint_api_key(parse_model_ref("https://api.openai.com#gpt-4o"), side_env_var="DIFFLENS_API_KEY_A")
+        == "sk-openai-only"
+    )
+
+    monkeypatch.setenv("DIFFLENS_API_KEY", "dl-custom")
+    assert _resolve_endpoint_api_key(parse_model_ref("http://localhost:8000#m"), side_env_var="DIFFLENS_API_KEY_A") == "dl-custom"
+
+    # Item 6: refuse embedded credentials (user:pass@host) in endpoint URLs
+    with pytest.raises(ValueError, match="credentials"):
+        parse_model_ref("http://user:secret@localhost:8000#m")
+    with pytest.raises(ValueError, match="credentials"):
+        parse_model_ref("vllm://user:secret@localhost:8000#m")
+    with pytest.raises(ValueError, match="credentials"):
+        EndpointClient(ModelRef(raw="x", kind="endpoint", path="m", endpoint_url="http://u:secret@localhost:8000"))
+
+    # Item 3: refuse cross-origin 302 redirect so Authorization header is never forwarded to another host
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:9/steal")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with pytest.raises(RuntimeError, match="Refused cross-origin HTTP redirect"):
+            _http_post_json(f"http://127.0.0.1:{port}/v1/completions", {}, headers={"Authorization": "Bearer secret"})
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_shift_ledger_sign_consistency_and_evidence_threshold() -> None:
+    """Item 5: promoted/suppressed tokens require consistent sign AND must clear evidence_threshold."""
+    from difflens.forensics import compute_shift_ledger
+    from difflens.schemas import TokenDiff, TopKUnionItem
+
+    prompts: list[PromptDiffResult] = []
+    for i in range(6):
+        # Token 1: strongly & consistently promoted across all 6 prompts (+delta_logp, +delta_mass)
+        # Token 2: strongly & consistently suppressed across all 6 prompts (-delta_logp, -delta_mass)
+        # Token 3: contradictory sign (positive delta_mass overall, negative mean delta_logp) -> MUST be excluded!
+        # Token 4: weak noise (+0.01 on half, -0.005 on half -> |evidence_score| < 2.0) -> MUST be excluded!
+        dl_noise = 0.01 if i % 2 == 0 else -0.005
+        toks = [
+            TokenDiff(
+                pos=0,
+                token_id=1,
+                token_text="good",
+                kl=0.5,
+                prob_a=0.1,
+                prob_b=0.7,
+                top1_id_a=2,
+                top1_text_a="bad",
+                top1_prob_a=0.7,
+                top1_id_b=1,
+                top1_text_b="good",
+                top1_prob_b=0.7,
+                top_k_union=[
+                    TopKUnionItem(token_id=1, token_text="good", prob_a=0.1, prob_b=0.7, delta_logp=1.9 + 0.05 * i),
+                    TopKUnionItem(token_id=2, token_text="bad", prob_a=0.7, prob_b=0.1, delta_logp=-1.9 - 0.05 * i),
+                    TopKUnionItem(token_id=3, token_text="mixed", prob_a=0.05, prob_b=0.15, delta_logp=-0.8),
+                    TopKUnionItem(token_id=4, token_text="noise", prob_a=0.10, prob_b=0.11, delta_logp=dl_noise),
+                ],
+            )
+        ]
+        prompts.append(PromptDiffResult(prompt_id=f"p{i}", prompt_text="q", lockstep_tokens=toks))
+
+    ledger = compute_shift_ledger(prompts)
+    assert ledger.evidence_threshold == 2.0
+    promo_ids = [e.token_id for e in ledger.promoted_tokens]
+    supp_ids = [e.token_id for e in ledger.suppressed_tokens]
+    assert promo_ids == [1]
+    assert supp_ids == [2]
+    assert all(e.eb_delta_logp > 0 and e.delta_mass_per_1k > 0 and e.evidence_score >= 2.0 for e in ledger.promoted_tokens)
+    assert all(e.eb_delta_logp < 0 and e.delta_mass_per_1k < 0 and e.evidence_score <= -2.0 for e in ledger.suppressed_tokens)
+
+
+def test_probe_trust_remote_code_zip_stream_limit_verdict_note_and_manifest_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Items 7, 8, 9, 10 + manifest row `scored_tokens` and `rendered_prompt_match`."""
+    from difflens.checks import build_prompt_index_row
+    from difflens.importers import _read_zip_member_bounded
+    from difflens.measures import _LEANING_VERDICT_NOTE
+    from difflens.schemas import DivergenceSummary, TokenDiff
+
+    # Item 7: `difflens probe` must NOT inherit trust_remote_code=True from run metadata
+    monkeypatch.setenv("DIFFLENS_HOME", str(tmp_path / "h"))
+    store = RunStore(home=tmp_path / "h")
+    bundle = RunBundle(
+        run_id="run_trc",
+        fingerprint="fp_trc",
+        status="completed",
+        model_a=ModelRef(raw="/a", kind="local", path="/a"),
+        model_b=ModelRef(raw="/b", kind="local", path="/b"),
+        metadata={"trust_remote_code": True},
+        prompts=[
+            PromptDiffResult(
+                prompt_id="p1",
+                prompt_text="hi",
+                text_a="a",
+                text_b="b",
+                completion_token_ids_b=[1, 2],
+            )
+        ],
+    )
+    store.save_run(bundle)
+
+    captured: list[bool] = []
+
+    def _fake_load_model_pair(*args: Any, **kwargs: Any) -> Any:
+        captured.append(bool(kwargs.get("trust_remote_code", False)))
+        raise RuntimeError("stop_after_capture")
+
+    import difflens.engine.loader as loader_mod
+
+    monkeypatch.setattr(loader_mod, "load_model_pair", _fake_load_model_pair)
+    runner = CliRunner()
+    runner.invoke(cli_mod.app, ["probe", "run_trc", "p1", "--op", "think-curve", "--json"])
+    assert captured == [False]
+    runner.invoke(cli_mod.app, ["probe", "run_trc", "p1", "--op", "think-curve", "--trust-remote-code", "--json"])
+    assert captured == [False, True]
+
+    # Item 8: ZIP member reader counts REAL decompressed bytes even if ZipInfo.file_size is spoofed
+    import io
+    from types import SimpleNamespace
+
+    class _SpoofZip:
+        def getinfo(self, name: str) -> Any:
+            return SimpleNamespace(file_size=10)  # Spoof tiny header size!
+
+        def open(self, name: str, mode: str = "r") -> Any:
+            return io.BytesIO(b"x" * 5000)
+
+    with pytest.raises(ValueError, match="actual decompressed size"):
+        _read_zip_member_bounded(_SpoofZip(), "samples/a.json", max_entry_bytes=1024, remaining_total_bytes=4096)  # type: ignore[arg-type]
+
+    # Also verify cumulative total limit across real ZIP entries
+    zpath = tmp_path / "total_limit.eval"
+    with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("samples/a.json", "x" * 700)
+        zf.writestr("samples/b.json", "y" * 700)
+    with zipfile.ZipFile(zpath, "r") as zf:
+        first = _read_zip_member_bounded(zf, "samples/a.json", max_entry_bytes=1024, remaining_total_bytes=1000)
+        assert len(first) == 700
+        with pytest.raises(ValueError, match="total uncompressed size"):
+            _read_zip_member_bounded(zf, "samples/b.json", max_entry_bytes=1024, remaining_total_bytes=1000 - len(first))
+
+    # Item 9: consistent verdict_note
+    assert _LEANING_VERDICT_NOTE == (
+        "Moved in that direction on average, but the sample is too small or noisy to clear p < 0.05 (FDR-adjusted)."
+    )
+
+    # Item 10: DivergenceSummary drops outlier-dominated mean_implicit_reward & chi2_divergence_mean
+    assert "mean_implicit_reward" not in DivergenceSummary.model_fields
+    assert "chi2_divergence_mean" not in DivergenceSummary.model_fields
+
+    # Manifest row additions: `scored_tokens` and `rendered_prompt_match`
+    pr_rendered = PromptDiffResult(
+        prompt_id="p_row",
+        prompt_text="hi",
+        rendered_prompt_a="A template",
+        rendered_prompt_b="B template",
+        rendered_prompt_match=False,
+        lockstep_source="b",
+        lockstep_tokens=[
+            TokenDiff(
+                pos=0,
+                token_id=1,
+                token_text="x",
+                kl=0.2,
+                prob_a=0.5,
+                prob_b=0.5,
+                top1_id_a=1,
+                top1_text_a="x",
+                top1_prob_a=0.5,
+                top1_id_b=1,
+                top1_text_b="x",
+                top1_prob_b=0.5,
+            ),
+            TokenDiff(
+                pos=1,
+                token_id=2,
+                token_text="y",
+                kl=0.0,
+                is_non_finite=True,
+                prob_a=0.0,
+                prob_b=0.0,
+                top1_id_a=2,
+                top1_text_a="y",
+                top1_prob_a=0.0,
+                top1_id_b=2,
+                top1_text_b="y",
+                top1_prob_b=0.0,
+            ),
+        ],
+    )
+    row_rendered = build_prompt_index_row(pr_rendered)
+    assert row_rendered.scored_tokens == 1
+    assert row_rendered.rendered_prompt_match is False
+
+    pr_unrendered = PromptDiffResult(prompt_id="p_res", prompt_text="hi")
+    row_unrendered = build_prompt_index_row(pr_unrendered)
+    assert row_unrendered.scored_tokens == 0
+    assert row_unrendered.rendered_prompt_match is None

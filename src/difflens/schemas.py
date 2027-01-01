@@ -594,8 +594,6 @@ class DivergenceSummary(BaseModel):
     post_div_mean_js: float | None = None
     mean_delta_nll_a_on_b: float | None = None
     mean_delta_nll_b_on_a: float | None = None
-    mean_implicit_reward: float | None = None
-    chi2_divergence_mean: float | None = None
     js_interval: IntervalBound | None = None
 
 
@@ -655,6 +653,7 @@ class TokenShiftEntry(BaseModel):
     delta_mass_per_1k: float
     monroe_z: float
     prompt_t: float
+    evidence_score: float = 0.0
     n_prompts: int
     prompt_ids: list[str] = Field(default_factory=list)
 
@@ -663,6 +662,7 @@ class PhraseShiftEntry(BaseModel):
     ngram: str
     n: int
     monroe_z: float
+    evidence_score: float = 0.0
     count_a: int
     count_b: int
     rate_per_1k_a: float
@@ -676,6 +676,9 @@ class ShiftLedgerSummary(BaseModel):
     suppressed_tokens: list[TokenShiftEntry] = Field(default_factory=list)
     promoted_ngrams: list[PhraseShiftEntry] = Field(default_factory=list)
     suppressed_ngrams: list[PhraseShiftEntry] = Field(default_factory=list)
+    evidence_metric: str = "prompt_t"
+    evidence_threshold: float = 2.0
+    phrase_evidence_threshold: float = 1.96
     total_prompts: int = 0
     total_tokens_scored: int = 0
 
@@ -734,6 +737,8 @@ class PromptIndexRow(BaseModel):
     sample_caution: str | None = None
     non_finite_side: Literal["a", "b", "both", "none"] = "none"
     lockstep_source: Literal["a", "b", "none"] = "none"
+    rendered_prompt_match: bool | None = None
+    scored_tokens: int = 0
     error: str | None = None
     triage_tier: int = 0
     triage_magnitude: float = 0.0
@@ -968,9 +973,12 @@ class RunBundle(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _accept_metrics_field(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "metrics" in data and not data.get("measures"):
+        if isinstance(data, dict):
             out = dict(data)
-            out["measures"] = out.pop("metrics")
+            if "metrics" in out and not out.get("measures"):
+                out["measures"] = out.pop("metrics")
+            if out.get("prompts") is None:
+                out["prompts"] = []
             return out
         return data
 
