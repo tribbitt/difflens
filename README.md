@@ -177,7 +177,7 @@ The second one saves it as `SKILL.md`. Most commands take `--json`, and their ou
 ## What the numbers mean
 
 - **Regressed**: Model A passed all checks for a prompt, and Model B failed at least one (`pass->fail`).
-- **Metric verdicts (`worse`, `better`, `leaning_worse`, `leaning_better`, `changed`, `unchanged`)**: statistical comparison of Model B vs Model A using paired BCa bootstrap 95% CIs, exact Wilcoxon signed-rank / exact McNemar $p$-values, and BH-FDR $q$-values. `leaning_*` means a directional shift was observed but is not statistically significant ($q \ge 0.05$ or 95% CI crosses 0).
+- **Metric verdicts (`worse`, `better`, `leaning_worse`, `leaning_better`, `changed`, `unchanged`)**: statistical comparison of Model B vs Model A using paired BCa bootstrap 95% CIs, exact Wilcoxon signed-rank / exact McNemar $p$-values, and BH-FDR $q$-values. `leaning_*` means: *Moved in that direction on average, but the sample is too small or noisy to clear p < 0.05 (FDR-adjusted).*
 - **Top-1 flip / top-1 match**: given the same prefix, whether Model A and Model B disagree on the argmax next token. A **confident flip** requires a top-1 flip where at least one side has top-1 margin ($p_1 - p_2$) $\ge 0.15$ and probability shift $\ge 0.10$.
 - **KL(A‖B), KL(B‖A), JS, ΔH (all in `nats`)**: forward KL ($D_{\text{KL}}(P_A\|P_B)$, mode collapse / forgetting), reverse KL ($D_{\text{KL}}(P_B\|P_A)$, mode birth / policy drift), bounded symmetric Jensen-Shannon divergence ($D_{\text{JS}} \in [0, \ln 2]$), and entropy shift ($\Delta H = H(P_B) - H(P_A)$). On Top-$k$ endpoints (SGLang/vLLM/OpenAI), exact Schur-concave and KKT bounds are reported alongside tail mass.
 - **Forking Concentration Index (FCI)**: ratio of mean $D_{\text{JS}}$ on top-20% highest-entropy tokens to bottom-80% tokens. High FCI indicates targeted decision-fork learning; FCI $\approx 1$ indicates uniform distribution shift (e.g. quantization or template drift).
@@ -196,6 +196,7 @@ The second one saves it as `SKILL.md`. Most commands take `--json`, and their ou
 - For a run on another machine, only the tokens saved during the run have layer data. Set how many, for the whole
   run, with `--top-n-internals`. The same is true for an exported report.
 - `--trust-remote-code` runs Python code that comes with a model. Use it only for models you trust.
+- Remote endpoint API keys: set `DIFFLENS_API_KEY` (or per-side `DIFFLENS_API_KEY_A` / `DIFFLENS_API_KEY_B`). `OPENAI_API_KEY` is sent only to `https://api.openai.com`. Embedded credentials in URLs (`user:pass@host`) and cross-origin HTTP redirects are refused.
 
 ## Development
 

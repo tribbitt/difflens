@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import urllib.parse
 from pathlib import Path
 from typing import Any, Literal
 
@@ -174,6 +175,12 @@ def parse_model_ref(raw: str, base_model: str | None = None) -> ModelRef:
         endpoint_url = url
         if "#" in url:
             endpoint_url, model_path = url.split("#", 1)
+        parsed = urllib.parse.urlsplit(endpoint_url)
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError(
+                "Endpoint URL must not contain embedded credentials (user:pass@host). "
+                "Pass API keys via DIFFLENS_API_KEY / DIFFLENS_API_KEY_A / DIFFLENS_API_KEY_B."
+            )
         return ModelRef(
             raw=raw,
             kind="endpoint",

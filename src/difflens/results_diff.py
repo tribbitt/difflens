@@ -806,6 +806,17 @@ def run_results_diff(
             unmatched_parts.append(f"{unmatched_b} prompt ID(s) only in B")
         coverage.untested_note = (f"{coverage.untested_note} Unmatched prompts excluded: {', '.join(unmatched_parts)}.").strip()
 
+    auto_score_cols = [
+        col_name
+        for col_name in sorted(importable_score_col)
+        if importable_score_col[col_name] and not (col_name == "score" and score_is_binary)
+    ]
+    fp_extra: dict[str, Any] = {"mode": "results_diff", "suite_source": suite_source}
+    # When any score column is non-binary (or explicit numeric scores are imported), version the
+    # fingerprint so v2 never collides with or overwrites a legacy v1 run that binarized `score`.
+    if auto_score_cols:
+        fp_extra["score_semantics"] = "continuous_v2"
+
     sampling_cfg = SamplingConfig(mode="sampled" if max_k > 1 else "greedy", k=max_k)
     fp = compute_run_fingerprint(
         _file_sha256_short(path_a),
@@ -813,7 +824,7 @@ def run_results_diff(
         prompts_payload,
         sampling_cfg.model_dump(),
         dtype="none",
-        extra={"mode": "results_diff", "suite_source": suite_source},
+        extra=fp_extra,
     )
     resolved_run_id = run_id or f"rdiff_{fp[:12]}"
 
@@ -843,10 +854,8 @@ def run_results_diff(
         apply_measures_to_bundle(bundle, resolved_measures)
     # Auto-import numeric score columns (continuous scores, graded `score`, and `scores: {}` dicts)
     existing_names = {m.name.lower() for m in bundle.measures}
-    for col_name in sorted(importable_score_col):
-        if not importable_score_col[col_name] or col_name.lower() in existing_names:
-            continue
-        if col_name == "score" and score_is_binary:
+    for col_name in auto_score_cols:
+        if col_name.lower() in existing_names:
             continue
         m = Measure(name=col_name, kind="number", better="higher")
         for pid, (va, vb) in continuous_scores[col_name].items():

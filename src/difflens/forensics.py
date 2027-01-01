@@ -34,6 +34,8 @@ _WORD_RE = re.compile(r"[\w']+", re.UNICODE)
 _EB_PRIOR_K = 5.0
 _NGRAM_LOOP_CAP = 3
 _FCI_FLOOR = 1e-4
+_TOKEN_EVIDENCE_THRESHOLD = 2.0
+_PHRASE_EVIDENCE_THRESHOLD = 1.96
 
 
 def _percentile(values: list[float], q: float) -> float:
@@ -133,12 +135,13 @@ def compute_shift_ledger(
                 raw_mean = sum(prompt_means) / len(prompt_means)
                 n_obs = sum(len(vs) for vs in dl_by_prompt.values())
                 eb_dl = (n_obs / (n_obs + _EB_PRIOR_K)) * raw_mean
-                if len(prompt_means) >= 2:
+                if len(prompt_means) >= 3:
                     var_p = sum((x - raw_mean) ** 2 for x in prompt_means) / (len(prompt_means) - 1)
-                    se_p = math.sqrt(max(var_p, 1e-12) / len(prompt_means))
+                    # Add tiny variance floor so identical values don't blow up to infinity on small n
+                    se_p = math.sqrt((var_p + 1e-4) / len(prompt_means))
                     prompt_t = raw_mean / se_p
                 else:
-                    prompt_t = raw_mean / 0.5
+                    prompt_t = 0.0
             else:
                 eb_dl = 0.0
                 prompt_t = 0.0
@@ -146,8 +149,12 @@ def compute_shift_ledger(
             alpha_w = max(0.01, alpha_0 * (ma + mb) / pooled_total)
             z = _monroe_z(mb, ma, total_mass_b, total_mass_a, alpha_w, alpha_0)
             dm_per_1k = (mb - ma) * 1000.0 / max(1, total_tokens_scored)
+            clamped_t = round(max(-99.0, min(99.0, prompt_t)), 3)
+            # One unified signed evidence score: paired prompt-level t-stat when >= 3 prompts observe this token
+            # (with sign consistency against eb_delta_logp & delta_mass_per_1k), else 0.0 if < 3 prompts.
+            evidence_score = clamped_t
             # Order prompt_ids by strongest shift in the token's overall direction
-            sign = 1.0 if (mb - ma) >= 0 else -1.0
+            sign = 1.0 if eb_dl >= 0 else -1.0
             ranked_pids = [pid for pid, dm_val in sorted(pm_map.items(), key=lambda kv: -sign * kv[1]) if sign * dm_val > 1e-6][
                 :10
             ]
@@ -158,19 +165,29 @@ def compute_shift_ledger(
                     eb_delta_logp=round(eb_dl, 4),
                     delta_mass_per_1k=round(dm_per_1k, 4),
                     monroe_z=round(z, 3),
-                    prompt_t=round(max(-99.0, min(99.0, prompt_t)), 3),
+                    prompt_t=clamped_t,
+                    evidence_score=evidence_score,
                     n_prompts=breadth,
                     prompt_ids=ranked_pids,
                 )
             )
 
+    # Strict sign agreement (eb_delta_logp, delta_mass_per_1k, and evidence_score must agree) AND clear threshold.
     promoted_tokens = sorted(
-        [e for e in token_entries if e.monroe_z > 0.1 and e.delta_mass_per_1k > 0.0],
-        key=lambda e: (-e.monroe_z, -e.delta_mass_per_1k),
+        [
+            e
+            for e in token_entries
+            if e.eb_delta_logp > 0.0 and e.delta_mass_per_1k > 0.0 and e.evidence_score >= _TOKEN_EVIDENCE_THRESHOLD
+        ],
+        key=lambda e: (-e.evidence_score, -e.eb_delta_logp),
     )[:top_n]
     suppressed_tokens = sorted(
-        [e for e in token_entries if e.monroe_z < -0.1 and e.delta_mass_per_1k < 0.0],
-        key=lambda e: (e.monroe_z, e.delta_mass_per_1k),
+        [
+            e
+            for e in token_entries
+            if e.eb_delta_logp < 0.0 and e.delta_mass_per_1k < 0.0 and e.evidence_score <= -_TOKEN_EVIDENCE_THRESHOLD
+        ],
+        key=lambda e: (e.evidence_score, e.eb_delta_logp),
     )[:top_n]
 
     # 2. Loop-capped N-gram Phrase Ledger (Monroe "Fightin' Words" on 1-4 grams)
@@ -222,31 +239,44 @@ def compute_shift_ledger(
         alpha_0_ng = max(20.0, 0.05 * pooled_n)
         alpha_w = max(0.05, alpha_0_ng * (ca_v + cb_v) / pooled_n)
         z = _monroe_z(float(cb_v), float(ca_v), float(tot_b), float(tot_a), alpha_w, alpha_0_ng)
-        if abs(z) < 1.5:
+        if abs(z) < _PHRASE_EVIDENCE_THRESHOLD:
+            continue
+        rate_a = ca_v * 1000.0 / max(1, tot_a)
+        rate_b = cb_v * 1000.0 / max(1, tot_b)
+        if (z > 0 and rate_b <= rate_a) or (z < 0 and rate_b >= rate_a):
             continue
         target_pids = sorted(pids_b - pids_a if z > 0 else pids_a - pids_b) or sorted(all_pids)
+        z_r = round(z, 3)
         phrase_entries.append(
             PhraseShiftEntry(
                 ngram=ng_str,
                 n=n_len,
-                monroe_z=round(z, 3),
+                monroe_z=z_r,
+                evidence_score=z_r,
                 count_a=int(ca_v),
                 count_b=int(cb_v),
-                rate_per_1k_a=round(ca_v * 1000.0 / max(1, tot_a), 3),
-                rate_per_1k_b=round(cb_v * 1000.0 / max(1, tot_b), 3),
+                rate_per_1k_a=round(rate_a, 3),
+                rate_per_1k_b=round(rate_b, 3),
                 n_prompts=len(all_pids),
                 prompt_ids=target_pids[:10],
             )
         )
 
-    promoted_ngrams = sorted([e for e in phrase_entries if e.monroe_z > 0], key=lambda e: -e.monroe_z)[:top_n]
-    suppressed_ngrams = sorted([e for e in phrase_entries if e.monroe_z < 0], key=lambda e: e.monroe_z)[:top_n]
+    promoted_ngrams = sorted(
+        [e for e in phrase_entries if e.evidence_score >= _PHRASE_EVIDENCE_THRESHOLD], key=lambda e: -e.evidence_score
+    )[:top_n]
+    suppressed_ngrams = sorted(
+        [e for e in phrase_entries if e.evidence_score <= -_PHRASE_EVIDENCE_THRESHOLD], key=lambda e: e.evidence_score
+    )[:top_n]
 
     return ShiftLedgerSummary(
         promoted_tokens=promoted_tokens,
         suppressed_tokens=suppressed_tokens,
         promoted_ngrams=promoted_ngrams,
         suppressed_ngrams=suppressed_ngrams,
+        evidence_metric="prompt_t",
+        evidence_threshold=_TOKEN_EVIDENCE_THRESHOLD,
+        phrase_evidence_threshold=_PHRASE_EVIDENCE_THRESHOLD,
         total_prompts=n_prompts,
         total_tokens_scored=total_tokens_scored,
     )
@@ -486,8 +516,6 @@ def compute_run_summary(
     post_div_js_list: list[float] = []
     nll_a_on_b: list[float] = []
     nll_b_on_a: list[float] = []
-    imp_rewards: list[float] = []
-    chi2_vals: list[float] = []
 
     for p in valid:
         toks = [t for t in _primary_tokens(p) if not t.is_non_finite]
@@ -531,10 +559,6 @@ def compute_run_summary(
             nll_a_on_b.append(float(p.delta_nll_a_on_b))
         if p.delta_nll_b_on_a is not None and math.isfinite(p.delta_nll_b_on_a):
             nll_b_on_a.append(float(p.delta_nll_b_on_a))
-        if p.implicit_reward_total is not None and math.isfinite(p.implicit_reward_total):
-            imp_rewards.append(float(p.implicit_reward_total))
-        if p.chi2_mean is not None and math.isfinite(p.chi2_mean):
-            chi2_vals.append(float(p.chi2_mean))
 
     n_toks = len(kl_ab_all)
     fci: float | None = None
@@ -587,8 +611,6 @@ def compute_run_summary(
         post_div_mean_js=round(sum(post_div_js_list) / len(post_div_js_list), 6) if post_div_js_list else None,
         mean_delta_nll_a_on_b=round(sum(nll_a_on_b) / len(nll_a_on_b), 6) if nll_a_on_b else None,
         mean_delta_nll_b_on_a=round(sum(nll_b_on_a) / len(nll_b_on_a), 6) if nll_b_on_a else None,
-        mean_implicit_reward=round(sum(imp_rewards) / len(imp_rewards), 4) if imp_rewards else None,
-        chi2_divergence_mean=round(sum(chi2_vals) / len(chi2_vals), 4) if chi2_vals else None,
         js_interval=js_interval,
     )
 

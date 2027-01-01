@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,17 @@ from difflens.schemas import (
 )
 from difflens.specs import parse_model_ref, validate_same_host
 from difflens.storage import RunStore, get_store
+
+
+def _resolve_endpoint_api_key(ref: ModelRef, *, side_env_var: str) -> str | None:
+    """Resolve endpoint Bearer token safely: send `OPENAI_API_KEY` ONLY to `https://api.openai.com`."""
+    explicit = os.environ.get(side_env_var) or os.environ.get("DIFFLENS_API_KEY")
+    if explicit:
+        return explicit
+    parsed = urllib.parse.urlsplit(ref.endpoint_url or ref.path)
+    if parsed.scheme.lower() == "https" and (parsed.hostname or "").lower() == "api.openai.com":
+        return os.environ.get("OPENAI_API_KEY")
+    return None
 
 
 def _normalize_dtype(value: str) -> str:
@@ -612,9 +624,8 @@ def cmd_diff(
             from difflens.engine.loader import load_tokenizer
 
             ep_tokenizer = load_tokenizer(parse_model_ref(tok_source), trust_remote_code=trust_remote_code)
-            default_key = os.environ.get("DIFFLENS_API_KEY") or os.environ.get("OPENAI_API_KEY")
-            api_key_a = os.environ.get("DIFFLENS_API_KEY_A") or default_key
-            api_key_b = os.environ.get("DIFFLENS_API_KEY_B") or default_key
+            api_key_a = _resolve_endpoint_api_key(ref_a, side_env_var="DIFFLENS_API_KEY_A")
+            api_key_b = _resolve_endpoint_api_key(ref_b, side_env_var="DIFFLENS_API_KEY_B")
 
             ep_engine = EndpointDiffEngine(
                 ref_a,
