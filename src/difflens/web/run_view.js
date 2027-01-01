@@ -267,7 +267,7 @@ FL.RunView = class RunView {
     const ended = (title, a, b) => (a || b) > 0 && row(title, null, td(share(a), share(b)), points(a, b), "muted", null);
     /** Tokens that one model puts more probability on. Each one shows its prompts. */
     const shifted = (title, hint, list) => list?.length > 0 && h("tr", null, h("th", { scope: "row" }, title, h("p", { class: "hint" }, hint)),
-      h("td", { class: "shifted", colspan: this.isLiveHost ? 4 : 3 }, list.slice(0, 10).map((t) => h("button", { type: "button", class: "shifted-token", title: `Δ log p ${signed(t.eb_delta_logp)}, on ${plural(t.n_prompts, "prompt")}`, onclick: () => this.showSubset(`${title.split(" ")[0]} ${FL.tokenText(t.token_text)}`, t.prompt_ids) }, FL.tokenChip(t.token_text)))));
+      h("td", { class: "shifted", colspan: this.isLiveHost ? 4 : 3 }, list.slice(0, 10).map((t) => h("button", { type: "button", class: "shifted-token", title: `Δ log p ${signed(t.eb_delta_logp)} on ${plural(t.n_prompts, "prompt")}${isNum(t.q_value) ? `, FDR-adjusted p = ${Number(t.q_value.toPrecision(2))}` : ""}`, onclick: () => this.showSubset(`${title.split(" ")[0]} ${FL.tokenText(t.token_text)}`, t.prompt_ids) }, FL.tokenChip(t.token_text)))));
     return [
       // With one tag for all, one row says it.
       checked.length > 0 && (tags.length > 1 || tags[0]?.[1].length === checked.length ? tags.map(([title, list]) => checks(title, list)) : checks("Passed", checked)),

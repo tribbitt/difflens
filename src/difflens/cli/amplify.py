@@ -194,13 +194,13 @@ def cmd_amplify(
                 return
 
             for r in runs:
-                flags_str = f" [yellow]flags={r['incoherence_flags']}[/yellow]" if r["incoherence_flags"] else ""
+                flags_str = f" flags={r['incoherence_flags']}" if r["incoherence_flags"] else ""
                 console.print(
                     f"[bold cyan]alpha={r['alpha']:+g}[/bold cyan] (stop={r['stop_reason']}, "
                     f"mean_dlogp={r['mean_delta_logp']:+.3f}, H={r['mean_entropy_amp']:.2f}){flags_str}"
                 )
                 console.print(f"  {r['text']}", markup=False, soft_wrap=True)
             if lpe_report is not None:
-                console.print(f"\n[bold]Logit Path Extrapolation:[/bold] {lpe_report}", markup=False)
+                console.print(f"\nLogit Path Extrapolation: {lpe_report}", markup=False)
         finally:
             handle.unload()

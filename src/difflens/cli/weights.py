@@ -63,7 +63,7 @@ def cmd_weights(
             grp_str = ", ".join(f"{k}={v:.4f}" for k, v in result["group_frob_totals"].items())
             console.print(f"  Groups (Frob): {grp_str}", markup=False)
         for flag in result["flags"]:
-            console.print(f"  [yellow][{flag['code']}][/yellow] {flag['message']}", markup=False)
+            console.print(f"  {flag['code']}: {flag['message']}", style="yellow", markup=False)
 
         table = Table(title=f"Top {min(top_k, len(result['top_modules']))} Shifted Modules")
         table.add_column("Module", style="cyan")

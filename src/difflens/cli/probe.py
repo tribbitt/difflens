@@ -226,7 +226,8 @@ def cmd_probe(
                 auto_tag = " (auto-selected highest KL)" if auto_selected_token else ""
                 tok_part = f" token={resolved_token_text!r}" if resolved_token_text is not None else ""
                 console.print(
-                    f"[bold]Probe `{op}` on {run_id}/{resolved_token_ref}{tok_part}{auto_tag}:[/bold]",
+                    f"Probe `{op}` on {run_id}/{resolved_token_ref}{tok_part}{auto_tag}:",
+                    style="bold",
                     markup=False,
                 )
             else:
