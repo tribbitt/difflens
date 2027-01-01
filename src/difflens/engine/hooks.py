@@ -723,9 +723,12 @@ def _apply_lm_head_fp32(lm_head: nn.Module, x_f32: torch.Tensor, *, include_bias
             chunks.append(F.linear(x_dev, w_chunk, b_chunk))
         return torch.cat(chunks, dim=-1)
 
-    # Non-standard or PEFT-wrapped lm_head fallback
+    # Non-standard, quantized, or PEFT-wrapped lm_head fallback.
+    # Only cast activations to the weight's dtype when it is a real float (fp16/bf16/fp32);
+    # casting activations to int8/uint8 on a quantized lm_head zeroes them out!
     dev, dt = _module_device_dtype(lm_head)
-    x_in = x_f32.to(device=dev, dtype=dt)
+    act_dt = dt if dt in {torch.float16, torch.bfloat16, torch.float32} else torch.float32
+    x_in = x_f32.to(device=dev, dtype=act_dt)
     out = lm_head(x_in).to(dtype=torch.float32)
     if not include_bias and getattr(lm_head, "bias", None) is not None:
         zero_out = lm_head(torch.zeros_like(x_in)).to(dtype=torch.float32)

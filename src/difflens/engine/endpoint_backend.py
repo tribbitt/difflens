@@ -64,6 +64,7 @@ class EndpointStepLogprobs:
     logprob: float
     top_logprobs: dict[int, float]
     token_texts: dict[int, str]
+    kth_prob_cap: float | None = None
 
 
 def _http_post_json(
@@ -106,15 +107,21 @@ def _normalize_finish_reason(
 
 
 def _parse_token_id_str(key: str) -> int | None:
+    """Parse strictly `token_id:<int>` (vLLM `return_tokens_as_token_ids=True`); never treat plain text as a token ID."""
     s = key.strip()
     if s.startswith("token_id:"):
         try:
             return int(s.split(":", 1)[1])
         except ValueError:
             return None
-    if s.isdigit():
-        return int(s)
     return None
+
+
+def _normalize_endpoint_base_url(raw_url: str) -> str:
+    url = raw_url.rstrip("/")
+    if url.endswith("/v1"):
+        url = url[:-3]
+    return url.rstrip("/")
 
 
 class EndpointClient:
@@ -129,7 +136,7 @@ class EndpointClient:
         vocab_size: int = 128000,
     ) -> None:
         self.ref = ref
-        self.base_url = (ref.endpoint_url or ref.path).rstrip("/")
+        self.base_url = _normalize_endpoint_base_url(ref.endpoint_url or ref.path)
         self.model_name = ref.path
         self.flavor: BackendFlavor = ref.backend_kind if ref.backend_kind in {"sglang", "vllm", "openai"} else "openai"  # type: ignore[assignment]
         self.timeout_sec = timeout_sec
@@ -137,6 +144,26 @@ class EndpointClient:
         self.headers: dict[str, str] = {}
         if api_key:
             self.headers["Authorization"] = f"Bearer {api_key}"
+
+    def _resolve_model_name(self) -> str:
+        """Resolve explicit model name, failing cleanly if a URL was passed without `#model_name` for vLLM/OpenAI."""
+        if self.model_name and not self.model_name.startswith(("http://", "https://")):
+            return self.model_name
+        # Query /v1/models once if no `#model_name` fragment was given
+        req = urllib.request.Request(f"{self.base_url}/v1/models", headers=self.headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=min(self.timeout_sec, 15.0)) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                models = data.get("data") or []
+                if models and isinstance(models[0], dict) and models[0].get("id"):
+                    self.model_name = str(models[0]["id"])
+                    return self.model_name
+        except Exception:
+            pass
+        raise ValueError(
+            f"Endpoint '{self.ref.raw}' did not specify a model name (append '#<model_name>' to the URL, "
+            "or ensure GET /v1/models returns a model ID)."
+        )
 
     @property
     def supports_cross_lookup(self) -> bool:
@@ -184,8 +211,9 @@ class EndpointClient:
             return EndpointGenResult(text=text, token_ids=tok_ids, stop_reason=stop_reason)
 
         # vLLM / OpenAI `/v1/completions`
+        model_id = self._resolve_model_name()
         payload = {
-            "model": self.model_name,
+            "model": model_id,
             "prompt": prompt_ids if (prompt_ids is not None and self.flavor == "vllm") else (prompt_text or ""),
             "max_tokens": int(sampling.max_new_tokens),
             "temperature": float(sampling.temperature) if sampling.mode == "sampled" else 0.0,
@@ -206,12 +234,15 @@ class EndpointClient:
         text = str(choice.get("text") or "")
         lp_block = choice.get("logprobs") or {}
         raw_toks = lp_block.get("tokens") or []
-        tok_ids = []
-        for idx, tk in enumerate(raw_toks):
+        tok_ids: list[int] = []
+        for tk in raw_toks:
             parsed = _parse_token_id_str(str(tk))
-            tok_ids.append(parsed if parsed is not None else idx)
+            if parsed is None:
+                tok_ids = []
+                break
+            tok_ids.append(parsed)
         finish = choice.get("finish_reason")
-        stop_reason = _normalize_finish_reason(finish, text, len(tok_ids), sampling.max_new_tokens)
+        stop_reason = _normalize_finish_reason(finish, text, len(tok_ids) or len(raw_toks), sampling.max_new_tokens)
         return EndpointGenResult(text=text, token_ids=tok_ids, stop_reason=stop_reason)
 
     def score_completion_logprobs(
@@ -230,46 +261,64 @@ class EndpointClient:
         start_pos = max(0, len(prompt_ids))
 
         if self.flavor == "sglang":
+            logprob_start = max(0, start_pos - 1)
             payload: dict[str, Any] = {
                 "input_ids": full_ids,
                 "sampling_params": {"max_new_tokens": 0, "temperature": 0.0},
                 "return_logprob": True,
-                "logprob_start_len": max(0, start_pos - 1),
+                "logprob_start_len": logprob_start,
                 "top_logprobs_num": int(top_k),
             }
             if extra_token_ids_per_pos is not None:
-                # Pad prefix with empty rows up to len(full_ids)
-                rows = [[] for _ in range(len(prompt_ids))] + [list(r) for r in extra_token_ids_per_pos]
-                payload["token_ids_logprob_rows"] = rows
+                # SGLang requires exactly `len(input_ids) - logprob_start_len - 1 == len(completion_ids)` rows
+                payload["token_ids_logprob_rows"] = [list(r) for r in extra_token_ids_per_pos]
             if self.ref.is_lora and self.model_name and not self.model_name.startswith("http"):
                 payload["lora_path"] = self.model_name
             data = _http_post_json(f"{self.base_url}/generate", payload, headers=self.headers, timeout_sec=self.timeout_sec)
             meta = data.get("meta_info") or {}
-            in_lps = meta.get("input_token_logprobs") or []
+            in_lps = meta.get("input_token_logprobs")
             in_tops = meta.get("input_top_logprobs") or []
             extra_lps = meta.get("input_token_ids_logprobs") or []
 
-            # Align to completion_ids (skipping the first anchor token if logprob_start_len = start_pos - 1)
-            offset = max(0, len(in_lps) - len(completion_ids))
+            if not isinstance(in_lps, list) or len(in_lps) < len(completion_ids):
+                raise RuntimeError(
+                    f"SGLang server returned {len(in_lps) if isinstance(in_lps, list) else 0} input_token_logprobs "
+                    f"for {len(completion_ids)} completion token(s); cannot compute valid divergences."
+                )
+
+            offset = len(in_lps) - len(completion_ids)
             steps: list[EndpointStepLogprobs] = []
             for pos, tid in enumerate(completion_ids):
                 idx = offset + pos
-                row_lp = in_lps[idx] if idx < len(in_lps) else [0.0, tid, ""]
-                lp_val = float(row_lp[0]) if row_lp[0] is not None else -100.0
+                row_lp = in_lps[idx]
+                if not isinstance(row_lp, (list, tuple)) or len(row_lp) < 2 or row_lp[0] is None:
+                    raise RuntimeError(f"SGLang returned missing logprob at completion position {pos}.")
+                if int(row_lp[1]) != tid:
+                    raise RuntimeError(f"SGLang token alignment mismatch at pos {pos}: expected token_id={tid}, got {row_lp[1]}.")
+                lp_val = float(row_lp[0])
                 tok_txt = (
                     str(row_lp[2])
                     if len(row_lp) >= 3 and row_lp[2] is not None
                     else (token_decoder or {}).get(tid, f"<id:{tid}>")
                 )
+                pure_topk_probs: list[float] = []
                 top_dict: dict[int, float] = {}
                 txt_dict: dict[int, str] = {}
                 if idx < len(in_tops) and isinstance(in_tops[idx], list):
                     for item in in_tops[idx]:
                         if isinstance(item, (list, tuple)) and len(item) >= 2 and item[0] is not None:
                             cid = int(item[1])
-                            top_dict[cid] = float(item[0])
+                            lv = float(item[0])
+                            top_dict[cid] = lv
+                            pure_topk_probs.append(min(1.0, math.exp(lv)))
                             if len(item) >= 3 and item[2] is not None:
                                 txt_dict[cid] = str(item[2])
+                # Exact unseen-token cap comes strictly from the server's pure top-K (BEFORE appending extra lookups!)
+                kth_cap = (
+                    sorted(pure_topk_probs, reverse=True)[min(len(pure_topk_probs), int(top_k)) - 1]
+                    if len(pure_topk_probs) >= int(top_k)
+                    else 1.0
+                )
                 if idx < len(extra_lps) and isinstance(extra_lps[idx], list):
                     for item in extra_lps[idx]:
                         if isinstance(item, (list, tuple)) and len(item) >= 2 and item[0] is not None:
@@ -279,12 +328,13 @@ class EndpointClient:
                                 txt_dict[cid] = str(item[2])
                 top_dict.setdefault(tid, lp_val)
                 txt_dict.setdefault(tid, tok_txt)
-                steps.append(EndpointStepLogprobs(tid, tok_txt, lp_val, top_dict, txt_dict))
+                steps.append(EndpointStepLogprobs(tid, tok_txt, lp_val, top_dict, txt_dict, kth_prob_cap=kth_cap))
             return steps
 
         # vLLM / OpenAI `/v1/completions` with `echo=True, max_tokens=0`
+        model_id = self._resolve_model_name()
         payload = {
-            "model": self.model_name,
+            "model": model_id,
             "prompt": full_ids,
             "max_tokens": 0,
             "echo": True,
@@ -296,17 +346,25 @@ class EndpointClient:
         data = _http_post_json(f"{self.base_url}/v1/completions", payload, headers=self.headers, timeout_sec=self.timeout_sec)
         choice = (data.get("choices") or [{}])[0]
         lp_block = choice.get("logprobs") or {}
-        tok_lps = lp_block.get("token_logprobs") or []
+        tok_lps = lp_block.get("token_logprobs")
         top_lps = lp_block.get("top_logprobs") or []
         raw_toks = lp_block.get("tokens") or []
+        if not isinstance(tok_lps, list) or len(tok_lps) < start_pos + len(completion_ids):
+            raise RuntimeError(
+                f"Endpoint returned insufficient token_logprobs ({len(tok_lps) if isinstance(tok_lps, list) else 0}) "
+                f"for {start_pos + len(completion_ids)} total tokens."
+            )
 
         steps = []
         for pos, tid in enumerate(completion_ids):
             idx = start_pos + pos
-            lp_val = float(tok_lps[idx]) if idx < len(tok_lps) and tok_lps[idx] is not None else -100.0
+            if tok_lps[idx] is None:
+                raise RuntimeError(f"Endpoint returned null token_logprob at completion position {pos}.")
+            lp_val = float(tok_lps[idx])
             tok_txt = (token_decoder or {}).get(tid, str(raw_toks[idx]) if idx < len(raw_toks) else f"<id:{tid}>")
             top_dict = {}
             txt_dict = {}
+            pure_topk_probs = []
             if idx < len(top_lps) and isinstance(top_lps[idx], dict):
                 for raw_k, raw_v in top_lps[idx].items():
                     if raw_v is None:
@@ -314,11 +372,18 @@ class EndpointClient:
                     cid = _parse_token_id_str(str(raw_k))
                     if cid is None:
                         continue
-                    top_dict[cid] = float(raw_v)
+                    lv = float(raw_v)
+                    top_dict[cid] = lv
+                    pure_topk_probs.append(min(1.0, math.exp(lv)))
                     txt_dict[cid] = (token_decoder or {}).get(cid, str(raw_k))
+            kth_cap = (
+                sorted(pure_topk_probs, reverse=True)[min(len(pure_topk_probs), int(top_k)) - 1]
+                if len(pure_topk_probs) >= int(top_k)
+                else 1.0
+            )
             top_dict.setdefault(tid, lp_val)
             txt_dict.setdefault(tid, tok_txt)
-            steps.append(EndpointStepLogprobs(tid, tok_txt, lp_val, top_dict, txt_dict))
+            steps.append(EndpointStepLogprobs(tid, tok_txt, lp_val, top_dict, txt_dict, kth_prob_cap=kth_cap))
         return steps
 
 
@@ -329,6 +394,7 @@ def token_diffs_from_topk_steps(
     *,
     vocab_size: int = 128000,
     cross_filled: bool = False,
+    top_k: int | None = None,
 ) -> tuple[list[TokenDiff], float, float, float]:
     """Build v2 `TokenDiff` list with exact Schur/KKT bounds from paired endpoint Top-K logprob steps.
 
@@ -348,6 +414,9 @@ def token_diffs_from_topk_steps(
             sb.top_logprobs,
             vocab_size=vocab_size,
             cross_filled=cross_filled,
+            top_k=top_k,
+            cap_a=sa.kth_prob_cap,
+            cap_b=sb.kth_prob_cap,
         )
         tail_a_list.append(bounds["tail_mass_a"])
         tail_b_list.append(bounds["tail_mass_b"])
@@ -487,7 +556,10 @@ class EndpointDiffEngine:
         self.ref_a = ref_a
         self.ref_b = ref_b
         self.top_k = max(5, int(top_k))
-        self.vocab_size = int(vocab_size)
+        tok_vocab = getattr(tokenizer, "vocab_size", None) if tokenizer is not None else None
+        self.vocab_size = (
+            max(int(vocab_size), int(tok_vocab)) if isinstance(tok_vocab, int) and tok_vocab > 0 else int(vocab_size)
+        )
         self.tokenizer = tokenizer
         self.client_a = EndpointClient(ref_a, api_key=api_key_a, timeout_sec=timeout_sec, vocab_size=vocab_size)
         self.client_b = EndpointClient(ref_b, api_key=api_key_b, timeout_sec=timeout_sec, vocab_size=vocab_size)
@@ -521,11 +593,12 @@ class EndpointDiffEngine:
                 steps_b = self.client_b.score_completion_logprobs(
                     prompt_ids, completion_ids, top_k=self.top_k, extra_token_ids_per_pos=extra_for_b
                 )
-            cross_filled = True
+            # Only mark cross_filled=True if every position actually returned matching union keys
+            cross_filled = all(set(sa.top_logprobs.keys()) == set(sb.top_logprobs.keys()) for sa, sb in zip(steps_a, steps_b))
         else:
             steps_a = self.client_a.score_completion_logprobs(prompt_ids, completion_ids, top_k=self.top_k)
         diffs, ta, tb, width = token_diffs_from_topk_steps(
-            steps_a, steps_b, thresholds, vocab_size=self.vocab_size, cross_filled=cross_filled
+            steps_a, steps_b, thresholds, vocab_size=self.vocab_size, cross_filled=cross_filled, top_k=self.top_k
         )
         return diffs, ta, tb, width, cross_filled
 
@@ -685,7 +758,9 @@ class EndpointDiffEngine:
             extra={"mode": "endpoint_diff", "top_k": self.top_k},
         )
         now = utcnow_iso()
-        est_mode: Literal["topk_cross_lookup", "topk_plain"] = "topk_cross_lookup" if any_cross else "topk_plain"
+        est_mode: Literal["topk_cross_lookup", "topk_plain", "results_only"] = (
+            "results_only" if not all_ta else ("topk_cross_lookup" if any_cross else "topk_plain")
+        )
         bundle = RunBundle(
             run_id=rid,
             mode="endpoint_diff",

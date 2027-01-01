@@ -405,13 +405,10 @@ class DiffEngine:
             tok_target = h.tokenizer_b if lockstep_source == "b" else h.tokenizer_a
             _map_tokens_to_segments(lockstep_ids, lockstep_tokens, seg_target, tok_target)
 
-        lockstep_b = lockstep_tokens if lockstep_source == "b" else []
-        lockstep_a = (
-            lockstep_tokens
-            if lockstep_source == "a"
-            else (list(secondary_lockstep_a) if secondary_lockstep_a is not None else [])
-        )
-        if lockstep_a and lockstep_source == "b" and segments_a:
+        # Store side A separately when primary lockstep is side B (never duplicate lockstep_tokens into lockstep_b!)
+        lockstep_b: list[TokenDiff] = []
+        lockstep_a = list(secondary_lockstep_a) if (lockstep_source == "b" and secondary_lockstep_a is not None) else []
+        if lockstep_a and segments_a:
             _map_tokens_to_segments(prim_a.token_ids, lockstep_a, segments_a, h.tokenizer_a)
 
         # Exclude non-finite sentinel tokens from v2 finite averages (never contaminate means with 100.0!)
@@ -1161,7 +1158,7 @@ class DiffEngine:
             secondary_lockstep_a=secondary_lockstep_a,
         )
         if bidirectional and plan.source == "b" and not res.lockstep_a and gen_a.primary.token_ids == gen_b.primary.token_ids:
-            res.lockstep_a = list(res.lockstep_b)
+            res.lockstep_a = list(res.lockstep_tokens)
             res.delta_nll_b_on_a = res.delta_nll_a_on_b
         return res
 
@@ -1473,13 +1470,39 @@ class DiffEngine:
                 "gpu_index": self.gpu_index,
                 "sequential": h.strategy == "sequential",
                 "trust_remote_code": self.trust_remote_code,
-                "bidirectional": bidirectional,
+                "bidirectional": bidirectional and h.strategy != "sequential",
                 "parity_mode": parity_mode,
             },
         )
         bundle.summary = compute_run_summary(bundle, is_parity_mode=parity_mode)
         bundle.prompt_index = [build_prompt_index_row(p) for p in bundle.prompts]
         return bundle
+
+    def _prefill_score_single_side(
+        self,
+        side: Literal["a", "b"],
+        prompt_ids: list[int],
+        completion_ids: list[int],
+    ) -> tuple[torch.Tensor, int]:
+        """Score one side in an isolated scope so sequential mode never keeps both models alive."""
+        with self.handle.use_model(side) as model:
+            return self._score_completion(model, side, prompt_ids, completion_ids)
+
+    def _prefill_seq_phase_b(
+        self,
+        prepared: list[tuple[PromptItem, str, list[int], str, list[int], _PromptSideGen, _PromptSideGen, _LockstepPlan]],
+        store_b: _SequentialLogitsStore,
+    ) -> list[int]:
+        oovs_b: list[int] = []
+        with self.handle.use_model("b") as model_b:
+            for _, _, _, _, _, _, _, plan in prepared:
+                if plan.completion_ids:
+                    lb, oov = self._score_completion(model_b, "b", plan.prompt_ids, plan.completion_ids)
+                else:
+                    lb, oov = torch.empty((0, 0), dtype=torch.float32), 0
+                store_b.append(lb)
+                oovs_b.append(oov)
+        return oovs_b
 
     def run_prefill_diff(
         self,
@@ -1496,6 +1519,7 @@ class DiffEngine:
 
         Each tuple is `(PromptItem, completion_b_or_ref, optional_completion_a)`. Both models score
         each reference completion in a single teacher-forced prefill pass (no autoregressive decode).
+        Honors sequential mode cleanly without keeping both models co-resident.
         """
         with self._unload_on_failure():
             thresholds = thresholds or ThresholdConfig()
@@ -1507,12 +1531,8 @@ class DiffEngine:
             prompt_results: list[PromptDiffResult] = []
             prompt_durations: list[float] = []
 
-            with h.use_model("a") as model_a:
-                first_ids = render_prompt(h.tokenizer_a, corpus[0][0])[1] if corpus else []
-                noise_floor_kl = _estimate_noise_floor(model_a, first_ids, h.device)
-
-            for idx, (item, text_b, text_a_opt) in enumerate(corpus):
-                t0 = time.monotonic()
+            prepared: list[tuple[PromptItem, str, list[int], str, list[int], _PromptSideGen, _PromptSideGen, _LockstepPlan]] = []
+            for item, text_b, text_a_opt in corpus:
                 text_a = text_a_opt if text_a_opt is not None else text_b
                 ra, ids_a = render_prompt(h.tokenizer_a, item)
                 rb, ids_b = render_prompt(h.tokenizer_b, item)
@@ -1520,7 +1540,6 @@ class DiffEngine:
                 ids_b = _ensure_nonempty_prompt_ids(ids_b, h.tokenizer_b)
                 comp_ids_b = [int(t) for t in h.tokenizer_b.encode(text_b, add_special_tokens=False)]
                 comp_ids_a = [int(t) for t in h.tokenizer_a.encode(text_a, add_special_tokens=False)]
-
                 gen_a = _PromptSideGen(
                     primary=_GenOutput(text=text_a, token_ids=comp_ids_a, stop_reason="eos"),
                     all_outputs=[_GenOutput(text=text_a, token_ids=comp_ids_a, stop_reason="eos")],
@@ -1530,52 +1549,92 @@ class DiffEngine:
                     all_outputs=[_GenOutput(text=text_b, token_ids=comp_ids_b, stop_reason="eos")],
                 )
                 plan = _plan_lockstep(ids_a, ids_b, gen_a, gen_b)
-                with h.use_model("a") as model_a:
-                    logits_a, oov_a = self._score_completion(model_a, "a", plan.prompt_ids, plan.completion_ids)
-                with h.use_model("b") as model_b:
-                    logits_b, oov_b = self._score_completion(model_b, "b", plan.prompt_ids, plan.completion_ids)
+                prepared.append((item, ra, ids_a, rb, ids_b, gen_a, gen_b, plan))
 
-                secondary_a: list[TokenDiff] | None = None
-                if plan.source == "b" and comp_ids_a and (comp_ids_a != comp_ids_b or ids_a != ids_b):
+            first_ids = prepared[0][2] if prepared else []
+            if h.strategy == "sequential":
+                # Strict 2-pass sequential execution: B pass first (logits to disk), then A pass (zero co-residency!)
+                store_b = _SequentialLogitsStore()
+                try:
+                    oovs_b = self._prefill_seq_phase_b(prepared, store_b)
                     with h.use_model("a") as model_a:
-                        la_on_a, _ = self._score_completion(model_a, "a", ids_a, comp_ids_a)
-                    with h.use_model("b") as model_b:
-                        lb_on_a, _ = self._score_completion(model_b, "b", ids_a, comp_ids_a)
-                    secondary_a, _, _ = _compute_lockstep_token_diffs_with_health(
-                        lockstep_ids=comp_ids_a,
-                        logits_a=la_on_a,
-                        logits_b=lb_on_a,
-                        tokenizer_a=h.tokenizer_a,
-                        tokenizer_b=h.tokenizer_b,
-                        lockstep_source="a",
+                        noise_floor_kl = _estimate_noise_floor(model_a, first_ids, h.device)
+                        for idx, (item, ra, ids_a, rb, ids_b, gen_a, gen_b, plan) in enumerate(prepared):
+                            t0 = time.monotonic()
+                            logits_b, nf_mask_b = store_b.pop(idx)
+                            logits_a, oov_a = self._score_completion(model_a, "a", plan.prompt_ids, plan.completion_ids)
+                            pr = self._build_prompt_result(
+                                item=item,
+                                rendered_a=ra,
+                                rendered_b=rb,
+                                prompt_ids_a=ids_a,
+                                prompt_ids_b=ids_b,
+                                gen_a=gen_a,
+                                gen_b=gen_b,
+                                logits_a=logits_a,
+                                logits_b=logits_b,
+                                lockstep_source=plan.source,
+                                lockstep_ids=plan.completion_ids,
+                                sampling=SamplingConfig(mode="greedy", k=1, max_new_tokens=max(1, len(gen_b.primary.token_ids))),
+                                thresholds=thresholds,
+                                noise_floor_kl=noise_floor_kl,
+                                non_finite_mask_b=nf_mask_b,
+                                oov_input_tokens_a=oov_a,
+                                oov_input_tokens_b=oovs_b[idx],
+                            )
+                            del logits_a, logits_b, nf_mask_b
+                            prompt_results.append(pr)
+                            prompt_durations.append(time.monotonic() - t0)
+                            self._emit_prompt_done(on_progress, pr, idx + 1, total, prompt_durations)
+                finally:
+                    store_b.close()
+            else:
+                with h.use_model("a") as model_a:
+                    noise_floor_kl = _estimate_noise_floor(model_a, first_ids, h.device)
+                for idx, (item, ra, ids_a, rb, ids_b, gen_a, gen_b, plan) in enumerate(prepared):
+                    t0 = time.monotonic()
+                    logits_a, oov_a = self._prefill_score_single_side("a", plan.prompt_ids, plan.completion_ids)
+                    logits_b, oov_b = self._prefill_score_single_side("b", plan.prompt_ids, plan.completion_ids)
+                    secondary_a: list[TokenDiff] | None = None
+                    comp_ids_a = gen_a.primary.token_ids
+                    comp_ids_b = gen_b.primary.token_ids
+                    if plan.source == "b" and comp_ids_a and (comp_ids_a != comp_ids_b or ids_a != ids_b):
+                        la_on_a, _ = self._prefill_score_single_side("a", ids_a, comp_ids_a)
+                        lb_on_a, _ = self._prefill_score_single_side("b", ids_a, comp_ids_a)
+                        secondary_a, _, _ = _compute_lockstep_token_diffs_with_health(
+                            lockstep_ids=comp_ids_a,
+                            logits_a=la_on_a,
+                            logits_b=lb_on_a,
+                            tokenizer_a=h.tokenizer_a,
+                            tokenizer_b=h.tokenizer_b,
+                            lockstep_source="a",
+                            thresholds=thresholds,
+                        )
+                    pr = self._build_prompt_result(
+                        item=item,
+                        rendered_a=ra,
+                        rendered_b=rb,
+                        prompt_ids_a=ids_a,
+                        prompt_ids_b=ids_b,
+                        gen_a=gen_a,
+                        gen_b=gen_b,
+                        logits_a=logits_a,
+                        logits_b=logits_b,
+                        lockstep_source=plan.source,
+                        lockstep_ids=plan.completion_ids,
+                        sampling=SamplingConfig(mode="greedy", k=1, max_new_tokens=max(1, len(comp_ids_b))),
                         thresholds=thresholds,
+                        noise_floor_kl=noise_floor_kl,
+                        oov_input_tokens_a=oov_a,
+                        oov_input_tokens_b=oov_b,
+                        secondary_lockstep_a=secondary_a,
                     )
-
-                pr = self._build_prompt_result(
-                    item=item,
-                    rendered_a=ra,
-                    rendered_b=rb,
-                    prompt_ids_a=ids_a,
-                    prompt_ids_b=ids_b,
-                    gen_a=gen_a,
-                    gen_b=gen_b,
-                    logits_a=logits_a,
-                    logits_b=logits_b,
-                    lockstep_source=plan.source,
-                    lockstep_ids=plan.completion_ids,
-                    sampling=SamplingConfig(mode="greedy", k=1, max_new_tokens=max(1, len(comp_ids_b))),
-                    thresholds=thresholds,
-                    noise_floor_kl=noise_floor_kl,
-                    oov_input_tokens_a=oov_a,
-                    oov_input_tokens_b=oov_b,
-                    secondary_lockstep_a=secondary_a,
-                )
-                if plan.source == "b" and not pr.lockstep_a and comp_ids_a == comp_ids_b:
-                    pr.lockstep_a = list(pr.lockstep_b)
-                    pr.delta_nll_b_on_a = pr.delta_nll_a_on_b
-                prompt_results.append(pr)
-                prompt_durations.append(time.monotonic() - t0)
-                self._emit_prompt_done(on_progress, pr, idx + 1, total, prompt_durations)
+                    if plan.source == "b" and not pr.lockstep_a and comp_ids_a == comp_ids_b:
+                        pr.lockstep_a = list(pr.lockstep_tokens)
+                        pr.delta_nll_b_on_a = pr.delta_nll_a_on_b
+                    prompt_results.append(pr)
+                    prompt_durations.append(time.monotonic() - t0)
+                    self._emit_prompt_done(on_progress, pr, idx + 1, total, prompt_durations)
 
             prompt_results.sort(key=lambda r: r.triage_score, reverse=True)
             coverage, verdict = summarize_coverage_and_verdict(prompt_results, suite_source=suite_source)

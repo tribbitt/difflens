@@ -81,11 +81,12 @@ def generate_repro_snippet(
 
     token_ref = f"{prompt_result.prompt_id}.{side}.t{pos}"
     internals = prompt_result.internals.get(token_ref)
+    side_tokens = prompt_result.tokens_for_side(side)
     if internals is not None:
         tok_a_id: int | None = int(internals.token_a_id)
         tok_b_id: int | None = int(internals.token_b_id)
-    elif 0 <= pos < len(prompt_result.lockstep_tokens):
-        td = prompt_result.lockstep_tokens[pos]
+    elif 0 <= pos < len(side_tokens):
+        td = side_tokens[pos]
         tok_a_id = int(td.top1_id_a)
         if td.top1_id_a != td.top1_id_b:
             tok_b_id = int(td.top1_id_b)
@@ -176,7 +177,8 @@ print(f"pos={pos}: KL(A||B)={{kl_ab:.4f}} KL(B||A)={{kl_ba:.4f}} JS={{js:.4f}} H
 
 tok_a = TOK_A_ID if TOK_A_ID is not None else int(logits_a.argmax())
 tok_b = TOK_B_ID if (TOK_B_ID is not None and TOK_B_ID != tok_a) else int(logits_b.argmax())
-print(f"A={{tokenizer.decode([tok_a])!r}} (pA={{pa[tok_a]:.4f}}, pB={{pb[tok_a]:.4f}}) vs B={{tokenizer.decode([tok_b])!r}} (pA={{pa[tok_b]:.4f}}, pB={{pb[tok_b]:.4f}})")
+p_at = lambda probs, idx: float(probs[idx]) if 0 <= idx < len(probs) else 0.0
+print(f"A={{tokenizer.decode([tok_a])!r}} (pA={{p_at(pa, tok_a):.4f}}, pB={{p_at(pb, tok_a):.4f}}) vs B={{tokenizer.decode([tok_b])!r}} (pA={{p_at(pa, tok_b):.4f}}, pB={{p_at(pb, tok_b):.4f}})")
 
 # Counterfactual rebranch: force tok_b (or tok_a) and compare greedy continuations
 # for name, m in (("A", model_a), ("B", model_b)):

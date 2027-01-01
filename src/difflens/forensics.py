@@ -30,7 +30,7 @@ from difflens.schemas import (
     TokenShiftEntry,
 )
 
-_WORD_RE = re.compile(r"[A-Za-z0-9']+", re.UNICODE)
+_WORD_RE = re.compile(r"[\w']+", re.UNICODE)
 _EB_PRIOR_K = 5.0
 _NGRAM_LOOP_CAP = 3
 _FCI_FLOOR = 1e-4
@@ -174,18 +174,17 @@ def compute_shift_ledger(
     )[:top_n]
 
     # 2. Loop-capped N-gram Phrase Ledger (Monroe "Fightin' Words" on 1-4 grams)
+    # Use capped count totals PER n-gram length as denominators so one looping answer cannot suppress all other phrases!
     ngram_a: Counter[tuple[str, int]] = Counter()
     ngram_b: Counter[tuple[str, int]] = Counter()
+    capped_totals_a: dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0}
+    capped_totals_b: dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0}
     ngram_prompts_a: dict[tuple[str, int], set[str]] = {}
     ngram_prompts_b: dict[tuple[str, int], set[str]] = {}
-    total_words_a = 0
-    total_words_b = 0
 
     for p in valid_prompts:
         words_a = _WORD_RE.findall(extract_answer_text(p.text_a).lower())
         words_b = _WORD_RE.findall(extract_answer_text(p.text_b).lower())
-        total_words_a += len(words_a)
-        total_words_b += len(words_b)
 
         for n_len in (1, 2, 3, 4):
             ca: Counter[str] = Counter(" ".join(words_a[i : i + n_len]) for i in range(max(0, len(words_a) - n_len + 1)))
@@ -194,46 +193,51 @@ def compute_shift_ledger(
                 capped = min(cnt, _NGRAM_LOOP_CAP)
                 key = (ng, n_len)
                 ngram_a[key] += capped
+                capped_totals_a[n_len] += capped
                 ngram_prompts_a.setdefault(key, set()).add(p.prompt_id)
             for ng, cnt in cb.items():
                 capped = min(cnt, _NGRAM_LOOP_CAP)
                 key = (ng, n_len)
                 ngram_b[key] += capped
+                capped_totals_b[n_len] += capped
                 ngram_prompts_b.setdefault(key, set()).add(p.prompt_id)
 
     phrase_entries: list[PhraseShiftEntry] = []
-    if total_words_a > 0 and total_words_b > 0:
-        pooled_words = float(total_words_a + total_words_b)
-        alpha_0_ng = max(20.0, 0.05 * pooled_words)
-        for key in set(ngram_a.keys()) | set(ngram_b.keys()):
-            ca_v = ngram_a.get(key, 0)
-            cb_v = ngram_b.get(key, 0)
-            if ca_v + cb_v < min_ngram_count:
-                continue
-            ng_str, n_len = key
-            pids_a = ngram_prompts_a.get(key, set())
-            pids_b = ngram_prompts_b.get(key, set())
-            all_pids = pids_a | pids_b
-            if n_prompts >= 4 and len(all_pids) < 2:
-                continue
-            alpha_w = max(0.05, alpha_0_ng * (ca_v + cb_v) / pooled_words)
-            z = _monroe_z(float(cb_v), float(ca_v), float(total_words_b), float(total_words_a), alpha_w, alpha_0_ng)
-            if abs(z) < 0.5:
-                continue
-            target_pids = sorted(pids_b - pids_a if z > 0 else pids_a - pids_b) or sorted(all_pids)
-            phrase_entries.append(
-                PhraseShiftEntry(
-                    ngram=ng_str,
-                    n=n_len,
-                    monroe_z=round(z, 3),
-                    count_a=int(ca_v),
-                    count_b=int(cb_v),
-                    rate_per_1k_a=round(ca_v * 1000.0 / max(1, total_words_a), 3),
-                    rate_per_1k_b=round(cb_v * 1000.0 / max(1, total_words_b), 3),
-                    n_prompts=len(all_pids),
-                    prompt_ids=target_pids[:10],
-                )
+    for key in set(ngram_a.keys()) | set(ngram_b.keys()):
+        ng_str, n_len = key
+        tot_a = capped_totals_a[n_len]
+        tot_b = capped_totals_b[n_len]
+        if tot_a <= 0 or tot_b <= 0:
+            continue
+        ca_v = ngram_a.get(key, 0)
+        cb_v = ngram_b.get(key, 0)
+        if ca_v + cb_v < min_ngram_count:
+            continue
+        pids_a = ngram_prompts_a.get(key, set())
+        pids_b = ngram_prompts_b.get(key, set())
+        all_pids = pids_a | pids_b
+        if n_prompts >= 4 and len(all_pids) < 2:
+            continue
+        pooled_n = float(tot_a + tot_b)
+        alpha_0_ng = max(20.0, 0.05 * pooled_n)
+        alpha_w = max(0.05, alpha_0_ng * (ca_v + cb_v) / pooled_n)
+        z = _monroe_z(float(cb_v), float(ca_v), float(tot_b), float(tot_a), alpha_w, alpha_0_ng)
+        if abs(z) < 1.5:
+            continue
+        target_pids = sorted(pids_b - pids_a if z > 0 else pids_a - pids_b) or sorted(all_pids)
+        phrase_entries.append(
+            PhraseShiftEntry(
+                ngram=ng_str,
+                n=n_len,
+                monroe_z=round(z, 3),
+                count_a=int(ca_v),
+                count_b=int(cb_v),
+                rate_per_1k_a=round(ca_v * 1000.0 / max(1, tot_a), 3),
+                rate_per_1k_b=round(cb_v * 1000.0 / max(1, tot_b), 3),
+                n_prompts=len(all_pids),
+                prompt_ids=target_pids[:10],
             )
+        )
 
     promoted_ngrams = sorted([e for e in phrase_entries if e.monroe_z > 0], key=lambda e: -e.monroe_z)[:top_n]
     suppressed_ngrams = sorted([e for e in phrase_entries if e.monroe_z < 0], key=lambda e: e.monroe_z)[:top_n]
@@ -318,6 +322,12 @@ def compute_diff_mining_nmf(
     total_energy = float(np.sum(X**2))
     if total_energy <= 1e-12:
         return []
+
+    # Scale-normalize X by RMS row norm so L1 sparsity penalty is invariant to completion length
+    rms_row = math.sqrt(float(np.mean(np.sum(X**2, axis=1))))
+    if rms_row > 1e-12:
+        X = X / rms_row
+        total_energy = float(np.sum(X**2))
 
     k = k_factors if k_factors is not None else min(6, max(2, n_rows // 3))
     k = min(k, n_rows, n_cols)

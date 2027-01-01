@@ -36,7 +36,11 @@ def cmd_amplify(
     gpu: int | None = typer.Option(None, "--gpu", help="Preferred GPU index."),
     sequential: bool = typer.Option(False, "--sequential", help="Load models sequentially."),
     max_tokens: int = typer.Option(128, "--max-tokens", min=1, help="Max new tokens to generate."),
-    temp: float = typer.Option(0.0, "--temp", min=0.0, help="Sampling temperature (0 = greedy)."),
+    temp: float | None = typer.Option(
+        None,
+        "--temp",
+        help="Sampling temperature (default: 0 for k=1, 1.0 for k>1 or --estimate-rate).",
+    ),
     top_p: float = typer.Option(1.0, "--top-p", help="Nucleus sampling top-p."),
     k: int = typer.Option(1, "--k", min=1, help="Number of samples per alpha level."),
     seed: int = typer.Option(42, "--seed", help="Random seed."),
@@ -56,12 +60,52 @@ def cmd_amplify(
         except ValueError as exc:
             fail(StructuredError(error_code="USAGE_ERROR", message=str(exc)), EXIT_USAGE_ERROR, json_output=json_output)
 
-        if estimate_rate and event_regex is None:
+        if temp is not None and temp < 0.0:
             fail(
-                StructuredError(error_code="USAGE_ERROR", message="--estimate-rate requires --event-regex <pattern>."),
+                StructuredError(error_code="USAGE_ERROR", message="--temp must be >= 0.0."),
                 EXIT_USAGE_ERROR,
                 json_output=json_output,
             )
+
+        eff_temp = (1.0 if (k > 1 or estimate_rate) else 0.0) if temp is None else float(temp)
+        eff_protect_eos = bool(protect_eos) if protect_eos is not None else (guardrail != "none")
+
+        pat: re.Pattern[str] | None = None
+        if event_regex is not None:
+            try:
+                pat = re.compile(event_regex, re.IGNORECASE)
+            except re.error as exc:
+                fail(
+                    StructuredError(error_code="USAGE_ERROR", message=f"Invalid --event-regex: {exc}"),
+                    EXIT_USAGE_ERROR,
+                    json_output=json_output,
+                )
+
+        if estimate_rate:
+            if event_regex is None:
+                fail(
+                    StructuredError(error_code="USAGE_ERROR", message="--estimate-rate requires --event-regex <pattern>."),
+                    EXIT_USAGE_ERROR,
+                    json_output=json_output,
+                )
+            if guardrail != "none":
+                fail(
+                    StructuredError(
+                        error_code="USAGE_ERROR",
+                        message="--estimate-rate requires --guardrail none (exponential-family path must be unclipped).",
+                    ),
+                    EXIT_USAGE_ERROR,
+                    json_output=json_output,
+                )
+            if abs(eff_temp - 1.0) > 1e-9 or abs(top_p - 1.0) > 1e-9 or eff_protect_eos or match_entropy:
+                fail(
+                    StructuredError(
+                        error_code="USAGE_ERROR",
+                        message="--estimate-rate requires exact exponential-family sampling (--temp 1.0, --top-p 1.0, --no-protect-eos, no --match-entropy).",
+                    ),
+                    EXIT_USAGE_ERROR,
+                    json_output=json_output,
+                )
 
         from difflens.engine.amplify import estimate_rare_event_rate, run_amplified_decode
         from difflens.engine.loader import load_model_pair, render_prompt
@@ -82,7 +126,6 @@ def cmd_amplify(
             _, prompt_ids = render_prompt(handle.tokenizer_b, item)
             runs: list[dict[str, Any]] = []
             lpe_obs: list[dict[str, Any]] = []
-            pat = re.compile(event_regex, re.IGNORECASE) if event_regex else None
 
             for a_val in alphas:
                 for sample_i in range(int(k)):
@@ -92,7 +135,7 @@ def cmd_amplify(
                         alpha=a_val,
                         guardrail=guardrail,
                         max_new_tokens=max_tokens,
-                        temperature=temp if (k > 1 and temp == 0.0) else temp,
+                        temperature=eff_temp,
                         top_p=top_p,
                         seed=seed + sample_i,
                         protect_eos=protect_eos,
@@ -108,13 +151,26 @@ def cmd_amplify(
                             {
                                 "alpha": a_val,
                                 "event": ev,
+                                "sum_score": res.sum_score,
                                 "sum_delta_logp": res.sum_delta_logp,
                                 "prompt_id": "amp",
                             }
                         )
                     runs.append(row)
 
-            lpe_report = estimate_rare_event_rate(lpe_obs, guardrail=guardrail, seed=seed) if estimate_rate else None
+            lpe_report = (
+                estimate_rare_event_rate(
+                    lpe_obs,
+                    guardrail=guardrail,
+                    protect_eos=eff_protect_eos,
+                    match_entropy=match_entropy,
+                    top_p=top_p,
+                    temperature=eff_temp,
+                    seed=seed,
+                )
+                if estimate_rate
+                else None
+            )
 
             if json_output:
                 emit_json(
@@ -124,7 +180,14 @@ def cmd_amplify(
                         "model_b": model_b,
                         "guardrail": guardrail,
                         "prompt": wrap_untrusted(prompt),
-                        "samples": [{**r, "text": wrap_untrusted(r["text"])} for r in runs],
+                        "samples": [
+                            {
+                                **r,
+                                "text": wrap_untrusted(r["text"]),
+                                "prompt_text": wrap_untrusted(r.get("prompt_text", "")),
+                            }
+                            for r in runs
+                        ],
                         "rate_estimate": lpe_report,
                     }
                 )

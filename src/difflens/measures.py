@@ -522,8 +522,9 @@ def paired_bca_bootstrap_ci(
     boot_means = arr[idx].mean(axis=1)
     boot_means.sort()
 
-    # Bias-correction factor z0
-    prop_less = float(np.mean(boot_means < obs))
+    # Tie-symmetric bias-correction factor z0 (so swapping A and B produces mirrored CIs)
+    tol = 1e-12 * max(1.0, abs(obs))
+    prop_less = float(np.mean(boot_means < obs - tol) + 0.5 * np.mean(np.abs(boot_means - obs) <= tol))
     prop_less = min(max(prop_less, 1.0 / (2 * n_resamples)), 1.0 - 1.0 / (2 * n_resamples))
     z0 = _norm_ppf(prop_less)
 
@@ -533,7 +534,7 @@ def paired_bca_bootstrap_ci(
     jack_mean = float(jack.mean())
     diff = jack_mean - jack
     denom = float(np.sum(diff**2)) ** 1.5
-    acc = float(np.sum(diff**3)) / (6.0 * denom) if denom > 1e-15 else 0.0
+    acc = float(np.sum(diff**3)) / (6.0 * denom) if denom > 0.0 else 0.0
 
     z_lo = _norm_ppf(alpha / 2.0)
     z_hi = _norm_ppf(1.0 - alpha / 2.0)
@@ -594,15 +595,16 @@ def wilcoxon_signed_rank_pvalue(deltas: Sequence[float]) -> float:
     w_minus = sum(ranks[idx] for idx in range(n) if nz[idx] < 0)
     w_obs = min(w_plus, w_minus)
 
-    # Exact DP when no ties and n <= 20
-    if not tie_groups and n <= 20:
-        max_sum = n * (n + 1) // 2
+    # Exact DP on doubled mid-ranks (always integers, handles ties exactly!) for n <= 20
+    if n <= 20:
+        doubled_ranks = [int(round(2.0 * r)) for r in ranks]
+        max_sum = sum(doubled_ranks)
         dp = [0] * (max_sum + 1)
         dp[0] = 1
-        for r in range(1, n + 1):
-            for s in range(max_sum, r - 1, -1):
-                dp[s] += dp[s - r]
-        obs_int = int(round(w_obs))
+        for dr in doubled_ranks:
+            for s in range(max_sum, dr - 1, -1):
+                dp[s] += dp[s - dr]
+        obs_int = int(round(2.0 * w_obs))
         total_ways = 1 << n
         p = 2.0 * sum(dp[: obs_int + 1]) / total_ways
         return min(1.0, p)
@@ -634,7 +636,7 @@ def _compute_metric_verdict(
         return "unchanged", None
 
     if delta_mean is None:
-        if worse == 0 and improved == 0:
+        if worse == improved:
             return "unchanged", None
         direction_is_better = improved > worse
         sig = p_or_q is not None and p_or_q < 0.05
@@ -643,7 +645,7 @@ def _compute_metric_verdict(
         return ("worse", None) if sig else ("leaning_worse", _LEANING_VERDICT_NOTE)
 
     margin = float(measure.margin)
-    if abs(delta_mean) <= margin + 1e-9 and worse == 0 and improved == 0:
+    if abs(delta_mean) <= margin + 1e-9 and worse == improved:
         return "unchanged", None
 
     if measure.kind == "number":
@@ -655,9 +657,9 @@ def _compute_metric_verdict(
 
     signed_effect = delta_mean if want_positive else -delta_mean
     if abs(signed_effect) <= margin + 1e-9:
-        if worse == 0 and improved == 0:
+        if improved == worse:
             return "unchanged", None
-        return ("leaning_better", _LEANING_VERDICT_NOTE) if improved >= worse else ("leaning_worse", _LEANING_VERDICT_NOTE)
+        return ("leaning_better", _LEANING_VERDICT_NOTE) if improved > worse else ("leaning_worse", _LEANING_VERDICT_NOTE)
 
     ci_excludes_zero = (
         ci_low is not None and ci_high is not None and ((ci_low > 0.0 and ci_high > 0.0) or (ci_low < 0.0 and ci_high < 0.0))

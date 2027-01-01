@@ -22,7 +22,7 @@ from transformers import PreTrainedTokenizerBase
 
 from difflens.checks import detect_loop, evaluate_checks, extract_answer_text, segment_completion
 from difflens.engine.generation import _collect_eos_ids
-from difflens.engine.hooks import clamp_token_ids
+from difflens.engine.hooks import ModelAccessor, clamp_token_ids
 from difflens.schemas import CheckSpec, PromptDiffResult
 
 
@@ -40,7 +40,13 @@ class PrefixContinuationBackend:
     def __init__(self, model: nn.Module, tokenizer: PreTrainedTokenizerBase, device: torch.device) -> None:
         self.model = model
         self.tokenizer = tokenizer
-        self.device = device
+        if getattr(model, "hf_device_map", None):
+            try:
+                self.device = ModelAccessor(model).input_device
+            except Exception:
+                self.device = device
+        else:
+            self.device = device
         self.eos_ids = _collect_eos_ids(model, tokenizer)
 
     def _clone_and_crop_cache(self, cache: Any, target_len: int) -> Any | None:
@@ -86,10 +92,13 @@ class PrefixContinuationBackend:
         gen_ids: list[int] = list(suffix_force_ids or [])
         with torch.no_grad():
             past_kv = None
-            if base_cache is not None and base_cache_len > 0 and base_cache_len < len(safe_full):
-                past_kv = self._clone_and_crop_cache(base_cache, base_cache_len)
+            if base_cache is not None and base_cache_len > 0 and len(safe_full) >= 2:
+                # Crop to at most len(safe_full) - 1 so at least the final token runs forward to yield next logits
+                crop_len = min(int(base_cache_len), len(safe_full) - 1)
+                if crop_len > 0:
+                    past_kv = self._clone_and_crop_cache(base_cache, crop_len)
                 if past_kv is not None:
-                    inp = torch.tensor([safe_full[base_cache_len:]], dtype=torch.long, device=self.device)
+                    inp = torch.tensor([safe_full[crop_len:]], dtype=torch.long, device=self.device)
                 else:
                     inp = torch.tensor([safe_full], dtype=torch.long, device=self.device)
             else:
@@ -150,12 +159,42 @@ def tokenize_phrase_boundary_aware(
     ctx_text = str(tokenizer.decode(tail_ctx, skip_special_tokens=False))
     base_enc = [int(t) for t in tokenizer.encode(ctx_text, add_special_tokens=False)]
     joined_enc = [int(t) for t in tokenizer.encode(ctx_text + phrase, add_special_tokens=False)]
-    # Find longest common prefix
+    # Find longest common prefix; if BPE merged across the boundary (`common < len(base_enc)`),
+    # encode `phrase` standalone so we never duplicate prefix characters (e.g. "un"+"happy" -> "ununhappy").
     common = 0
     while common < len(base_enc) and common < len(joined_enc) and base_enc[common] == joined_enc[common]:
         common += 1
+    if common < len(base_enc):
+        return [int(t) for t in tokenizer.encode(phrase, add_special_tokens=False)]
     suffix = joined_enc[common:]
     return suffix if suffix else [int(t) for t in tokenizer.encode(phrase, add_special_tokens=False)]
+
+
+def _continue_one_side(
+    handle: Any,
+    side: Literal["a", "b"],
+    prefix_ids: list[int],
+    *,
+    force_ids: list[int],
+    ban_id: int | None,
+    max_new_tokens: int,
+    temperature: float,
+    seed: int,
+    checks: list[CheckSpec],
+) -> ContinuationOutput:
+    """Isolated per-side helper so sequential mode drops model A before loading model B."""
+    tok = handle.get_tokenizer(side)
+    with handle.use_model(side) as model:
+        be = PrefixContinuationBackend(model, tok, handle.device)
+        return be.continue_from_prefix(
+            prefix_ids,
+            suffix_force_ids=force_ids,
+            ban_first_token_id=ban_id,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            seed=seed,
+            checks=checks,
+        )
 
 
 def phrase_rebranch(
@@ -190,33 +229,34 @@ def phrase_rebranch(
 
     ban_a = None
     ban_b = None
-    if ban_top1 and 0 <= token_pos < len(prompt_result.lockstep_tokens):
-        td = prompt_result.lockstep_tokens[token_pos]
+    side_tokens = prompt_result.tokens_for_side(side)
+    if ban_top1 and 0 <= token_pos < len(side_tokens):
+        td = side_tokens[token_pos]
         ban_a = td.top1_id_a
         ban_b = td.top1_id_b
 
-    with handle.use_model("a") as ma:
-        be_a = PrefixContinuationBackend(ma, handle.tokenizer_a, handle.device)
-        out_a = be_a.continue_from_prefix(
-            prefix_ids,
-            suffix_force_ids=force_ids_a,
-            ban_first_token_id=ban_a,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            seed=seed,
-            checks=checks,
-        )
-    with handle.use_model("b") as mb:
-        be_b = PrefixContinuationBackend(mb, handle.tokenizer_b, handle.device)
-        out_b = be_b.continue_from_prefix(
-            prefix_ids,
-            suffix_force_ids=force_ids_b,
-            ban_first_token_id=ban_b,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            seed=seed,
-            checks=checks,
-        )
+    out_a = _continue_one_side(
+        handle,
+        "a",
+        prefix_ids,
+        force_ids=force_ids_a,
+        ban_id=ban_a,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        seed=seed,
+        checks=checks,
+    )
+    out_b = _continue_one_side(
+        handle,
+        "b",
+        prefix_ids,
+        force_ids=force_ids_b,
+        ban_id=ban_b,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        seed=seed,
+        checks=checks,
+    )
 
     # Detect re-convergence between Model A and Model B continuations after forced suffix
     start_cmp = max(len(force_ids_a), len(force_ids_b))
@@ -379,25 +419,47 @@ def thought_anchors_lite(
     checks = list(prompt_result.original_prompt.checks) if prompt_result.original_prompt is not None else []
     lockstep = prompt_result.lockstep_b if side == "b" else (prompt_result.lockstep_a or prompt_result.lockstep_tokens)
 
-    # Split completion into sentence/line chunks
-    raw_chunks = [c for c in re.split(r"(?<=[.!?\n])\s+", text.strip()) if c.strip()]
-    if not raw_chunks:
+    # Map sentence/line character spans directly onto the original `comp_ids` token offsets (zero whitespace drift!)
+    comp_ids = prompt_result.completion_token_ids_b if side == "b" else prompt_result.completion_token_ids_a
+    lockstep = prompt_result.tokens_for_side(side)
+    decoded_full = str(tok.decode(comp_ids, skip_special_tokens=True)) if comp_ids else text
+    chunk_spans: list[tuple[int, int, str]] = []
+    pos_c = 0
+    for m in re.finditer(r"[^\n.!?]+(?:[.!?]+|\n+|$)", decoded_full):
+        seg = m.group(0)
+        if seg.strip():
+            chunk_spans.append((m.start(), m.end(), seg.strip()))
+        pos_c = m.end()
+    if pos_c < len(decoded_full) and decoded_full[pos_c:].strip():
+        chunk_spans.append((pos_c, len(decoded_full), decoded_full[pos_c:].strip()))
+    if not chunk_spans:
         return {"op": "thought_anchors_lite", "prompt_id": prompt_result.prompt_id, "side": side, "chunks": []}
 
-    # Map chunks to token offsets and score each chunk by peak (entropy + JS) from lockstep
+    # Build prefix character-length table for original `comp_ids`
+    char_ends: list[int] = [0]
+    for t_i in range(len(comp_ids)):
+        char_ends.append(len(str(tok.decode(comp_ids[: t_i + 1], skip_special_tokens=True))))
+
+    def _char_to_tok(c_off: int) -> int:
+        lo, hi = 0, len(comp_ids)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if char_ends[mid] < c_off:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
     chunk_records: list[dict[str, Any]] = []
-    tok_cursor = 0
-    for idx, ch in enumerate(raw_chunks):
-        ch_ids = [int(t) for t in tok.encode(ch, add_special_tokens=False)]
-        start_tok = tok_cursor
-        end_tok = tok_cursor + len(ch_ids)
-        tok_cursor = end_tok
+    for idx, (c_start, c_end, ch_txt) in enumerate(chunk_spans):
+        start_tok = _char_to_tok(c_start)
+        end_tok = max(start_tok, _char_to_tok(c_end))
         slice_td = [t for t in lockstep if start_tok <= t.pos < end_tok and not t.is_non_finite]
         score = max((0.5 * (t.entropy_a + t.entropy_b) + 2.0 * t.js for t in slice_td), default=0.0)
         chunk_records.append(
             {
                 "chunk_idx": idx,
-                "text": ch,
+                "text": ch_txt,
                 "token_start": start_tok,
                 "token_end": end_tok,
                 "gate_score": round(score, 4),
@@ -407,7 +469,6 @@ def thought_anchors_lite(
     selected = sorted(chunk_records, key=lambda r: -r["gate_score"])[: max(1, int(top_m_chunks))]
     selected.sort(key=lambda r: r["chunk_idx"])
 
-    comp_ids = prompt_result.completion_token_ids_b if side == "b" else prompt_result.completion_token_ids_a
     full_ids = list(prompt_ids) + list(comp_ids)
     orig_ans = extract_answer_text(text).strip().lower()
 
@@ -490,7 +551,12 @@ def sparse_cross_sampling_swaps(
     (Sufficiency test: does swapping sparse pivot tokens make A behave like B?), and compares against
     a matched random-p% control swap set.
     """
-    lockstep = prompt_result.lockstep_b or prompt_result.lockstep_tokens
+    if getattr(handle, "strategy", None) == "sequential":
+        raise ValueError(
+            "sparse_cross_sampling_swaps requires co-resident models (dual or lora_hot_swap); "
+            "it is disabled in sequential mode to prevent repeated model reloads."
+        )
+    lockstep = prompt_result.tokens_for_side("b") or prompt_result.lockstep_tokens
     prompt_ids = prompt_result.prompt_token_ids_b or prompt_result.prompt_token_ids
     checks = list(prompt_result.original_prompt.checks) if prompt_result.original_prompt is not None else []
     n_len = min(int(max_new_tokens), max(len(lockstep), 1))

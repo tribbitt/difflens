@@ -204,6 +204,11 @@ def format_run_summary_json(
         )
 
     m_summaries = measure_summaries(bundle.measures)
+    summary_dump: dict[str, Any] | None = None
+    if bundle.summary is not None:
+        summary_dump = bundle.summary.model_dump(exclude={"shift_ledger"})
+        if summary_dump.get("nmf_factors"):
+            summary_dump["nmf_factors"] = wrap_nmf_factors(summary_dump["nmf_factors"])
     out: dict[str, Any] = {
         "schema_version": bundle.schema_version,
         "run_id": bundle.run_id,
@@ -213,13 +218,14 @@ def format_run_summary_json(
         "model_b": bundle.model_b.raw,
         "verdict": bundle.verdict,
         "estimation": bundle.estimation.model_dump(),
-        "summary": bundle.summary.model_dump(exclude={"shift_ledger"}) if bundle.summary else None,
+        "summary": summary_dump,
         "metrics": m_summaries,
         "measures": m_summaries,
         "coverage": bundle.coverage.model_dump(exclude={"unmatched"}),
         "untested_note": bundle.coverage.untested_note,
         "noise_floor_kl": round(bundle.noise_floor_kl, 5),
         "top_prompts": top_items,
+        "total_matching_prompts": len(sorted_prompts),
         "failed_prompts": dict([(p.prompt_id, p.error) for p in sorted_prompts if p.error][:10]),
         "total_prompts_omitted": max(0, len(sorted_prompts) - len(top_items)),
         "run_file": str(store.run_file(bundle.run_id)),
@@ -330,9 +336,74 @@ def wrap_internals(int_dict: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _wrap_token_diff_list(tokens: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    wrapped: list[dict[str, Any]] = []
+    for tok in tokens or []:
+        t_out = dict(tok)
+        t_out["token_text"] = wrap_untrusted(str(t_out.get("token_text", "")))
+        t_out["top1_text_a"] = wrap_untrusted(str(t_out.get("top1_text_a", "")))
+        t_out["top1_text_b"] = wrap_untrusted(str(t_out.get("top1_text_b", "")))
+        t_out["top_k_a"] = [
+            {**c, "token_text": wrap_untrusted(str(c.get("token_text", "")))} for c in (t_out.get("top_k_a") or [])
+        ]
+        t_out["top_k_b"] = [
+            {**c, "token_text": wrap_untrusted(str(c.get("token_text", "")))} for c in (t_out.get("top_k_b") or [])
+        ]
+        if t_out.get("top_k_union"):
+            t_out["top_k_union"] = [
+                {**c, "token_text": wrap_untrusted(str(c.get("token_text", "")))} for c in (t_out.get("top_k_union") or [])
+            ]
+        wrapped.append(t_out)
+    return wrapped
+
+
+def wrap_shift_ledger(ledger: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(ledger, dict):
+        return ledger
+    out = dict(ledger)
+    for key in ("promoted_tokens", "suppressed_tokens"):
+        out[key] = [{**e, "token_text": wrap_untrusted(str(e.get("token_text", "")))} for e in (out.get(key) or [])]
+    for key in ("promoted_ngrams", "suppressed_ngrams"):
+        out[key] = [{**e, "ngram": wrap_untrusted(str(e.get("ngram", "")))} for e in (out.get(key) or [])]
+    return out
+
+
+def wrap_nmf_factors(factors: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    wrapped: list[dict[str, Any]] = []
+    for f in factors or []:
+        f_out = dict(f)
+        if "label" in f_out and f_out["label"] is not None:
+            f_out["label"] = wrap_untrusted(str(f_out["label"]))
+        if f_out.get("top_tokens"):
+            f_out["top_tokens"] = [
+                {**t, "token_text": wrap_untrusted(str(t.get("token_text", "")))}
+                if isinstance(t, dict)
+                else wrap_untrusted(str(t))
+                for t in f_out["top_tokens"]
+            ]
+        wrapped.append(f_out)
+    return wrapped
+
+
 def wrap_bundle(bundle: RunBundle) -> dict[str, Any]:
     """Return full RunBundle dict with all untrusted prompt/model/token strings wrapped."""
     data = bundle.model_dump()
+    if isinstance(data.get("summary"), dict):
+        s_out = dict(data["summary"])
+        if s_out.get("shift_ledger") is not None:
+            s_out["shift_ledger"] = wrap_shift_ledger(s_out["shift_ledger"])
+        if s_out.get("nmf_factors"):
+            s_out["nmf_factors"] = wrap_nmf_factors(s_out["nmf_factors"])
+        data["summary"] = s_out
+    if data.get("prompt_index"):
+        data["prompt_index"] = [
+            {
+                **row,
+                "title": wrap_untrusted(str(row.get("title", ""))),
+                "prompt_text": wrap_untrusted(str(row.get("prompt_text", ""))),
+            }
+            for row in data["prompt_index"]
+        ]
     wrapped_prompts: list[dict[str, Any]] = []
     for pd in data.get("prompts") or []:
         p_out = dict(pd)
@@ -356,20 +427,11 @@ def wrap_bundle(bundle: RunBundle) -> dict[str, Any]:
         p_out["segments_b"] = [
             {**seg, "text": wrap_untrusted(str(seg.get("text", "")))} for seg in (p_out.get("segments_b") or [])
         ]
-        wrapped_tokens: list[dict[str, Any]] = []
-        for tok in p_out.get("lockstep_tokens") or []:
-            t_out = dict(tok)
-            t_out["token_text"] = wrap_untrusted(str(t_out.get("token_text", "")))
-            t_out["top1_text_a"] = wrap_untrusted(str(t_out.get("top1_text_a", "")))
-            t_out["top1_text_b"] = wrap_untrusted(str(t_out.get("top1_text_b", "")))
-            t_out["top_k_a"] = [
-                {**c, "token_text": wrap_untrusted(str(c.get("token_text", "")))} for c in (t_out.get("top_k_a") or [])
-            ]
-            t_out["top_k_b"] = [
-                {**c, "token_text": wrap_untrusted(str(c.get("token_text", "")))} for c in (t_out.get("top_k_b") or [])
-            ]
-            wrapped_tokens.append(t_out)
-        p_out["lockstep_tokens"] = wrapped_tokens
+        p_out["lockstep_tokens"] = _wrap_token_diff_list(p_out.get("lockstep_tokens"))
+        p_out["lockstep_a"] = _wrap_token_diff_list(p_out.get("lockstep_a"))
+        p_out["lockstep_b"] = _wrap_token_diff_list(p_out.get("lockstep_b"))
+        p_out["rollouts_a"] = [{**r, "text": wrap_untrusted(str(r.get("text", "")))} for r in (p_out.get("rollouts_a") or [])]
+        p_out["rollouts_b"] = [{**r, "text": wrap_untrusted(str(r.get("text", "")))} for r in (p_out.get("rollouts_b") or [])]
         p_out["internals"] = {k: wrap_internals(v) for k, v in (p_out.get("internals") or {}).items()}
         wrapped_prompts.append(p_out)
     data["prompts"] = wrapped_prompts

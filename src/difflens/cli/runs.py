@@ -314,6 +314,18 @@ def cmd_rm(
                     suggested_command=command_line("cancel", run_id),
                 )
             cancel_job(run_id, store=store)
+            # Wait briefly for the cancelled worker to terminate so it cannot recreate run files.
+            import time
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    cur = get_job_status(run_id, store=store)
+                    if cur.get("status") not in {"queued", "running"}:
+                        break
+                except FileNotFoundError:
+                    break
+                time.sleep(0.1)
         deleted = store.delete_run(run_id)
         if json_output:
             emit_json({"ok": True, "run_id": run_id, "deleted": deleted})

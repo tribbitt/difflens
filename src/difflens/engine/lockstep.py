@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from transformers import PreTrainedTokenizerBase
 
 from difflens.engine.generation import _decode_single_token, _PromptSideGen
-from difflens.engine.hooks import _unwrap_peft_model, input_vocab_size
+from difflens.engine.hooks import ModelAccessor, _unwrap_peft_model, input_vocab_size
 from difflens.schemas import SegmentSpan, ThresholdConfig, TokenCandidate, TokenDiff, TopKUnionItem
 
 _NOISE_FLOOR_MIN = 1e-3
@@ -106,7 +106,13 @@ def _forward_completion_logits(
         return torch.empty((0, 0), dtype=torch.float32)
 
     full_ids = prompt_ids + completion_ids
-    input_ids = torch.tensor([full_ids], dtype=torch.long, device=device)
+    input_dev = device
+    if getattr(model, "hf_device_map", None):
+        try:
+            input_dev = ModelAccessor(model).input_device
+        except Exception:
+            input_dev = device
+    input_ids = torch.tensor([full_ids], dtype=torch.long, device=input_dev)
     start = len(prompt_ids) - 1
     end = start + len(completion_ids)
     keep = len(completion_ids) + 1
@@ -144,7 +150,13 @@ def _estimate_noise_floor(
     vocab_limit = input_vocab_size(model)
     if vocab_limit is not None and max(short_ids) >= vocab_limit:
         return floor
-    inp = torch.tensor([short_ids], dtype=torch.long, device=device)
+    input_dev = device
+    if getattr(model, "hf_device_map", None):
+        try:
+            input_dev = ModelAccessor(model).input_device
+        except Exception:
+            input_dev = device
+    inp = torch.tensor([short_ids], dtype=torch.long, device=input_dev)
     try:
         with torch.no_grad():
             try:
@@ -650,7 +662,8 @@ def _compute_lockstep_token_diffs_with_health(
     # Mark top-20% highest-entropy tokens as forking tokens (Wang et al. 80/20 rule)
     finite_entropies = sorted(0.5 * (d.entropy_a + d.entropy_b) for d in diffs if not d.is_non_finite)
     if len(finite_entropies) >= 5:
-        thresh_idx = int(0.8 * (len(finite_entropies) - 1))
+        n_fin = len(finite_entropies)
+        thresh_idx = n_fin - max(1, int(0.2 * n_fin))
         fork_thresh = finite_entropies[thresh_idx]
         if fork_thresh > 0.0:
             for d in diffs:
@@ -669,7 +682,30 @@ def _compute_lockstep_token_diffs_with_health(
 # ---------------------------------------------------------------------------
 
 
-def _topk_entropy_bounds(probs: list[float], vocab_size: int) -> tuple[float, float]:
+def _valid_unseen_cap(probs: list[float], top_k: int | None) -> float:
+    """Return a guaranteed upper bound on any unobserved token's probability.
+
+    When `top_k` is known, the K-th largest observed probability is a valid upper bound even if
+    extra low-probability tokens (scored token or cross-filled lookups) were appended to the dict.
+    If fewer than `top_k` tokens are present, we cannot bound unseen tokens below 1.0 unless r == 0.
+    """
+    clean = sorted((p for p in probs if p > 0.0 and math.isfinite(p)), reverse=True)
+    if not clean:
+        return 1.0
+    if top_k is None:
+        return clean[-1]
+    if len(clean) >= int(top_k) and int(top_k) >= 1:
+        return clean[int(top_k) - 1]
+    return 1.0
+
+
+def _topk_entropy_bounds(
+    probs: list[float],
+    vocab_size: int,
+    *,
+    p_cap: float | None = None,
+    top_k: int | None = None,
+) -> tuple[float, float]:
     """Exact Schur-concave majorization entropy lower bound and uniform-tail upper bound (nats)."""
     clean = [p for p in probs if p > 0.0 and math.isfinite(p)]
     if not clean:
@@ -680,66 +716,93 @@ def _topk_entropy_bounds(probs: list[float], vocab_size: int) -> tuple[float, fl
         return max(0.0, h), max(0.0, h)
     r = max(0.0, 1.0 - s_mass)
     h_head = -sum(p * math.log(p) for p in clean)
-    p_cap = min(clean)
+    cap = float(p_cap) if p_cap is not None else _valid_unseen_cap(clean, top_k)
+    cap = min(1.0, max(cap, 0.0))
 
-    # Lower bound: pack residual mass r into floor(r / p_cap) atoms of mass p_cap + 1 remainder
-    if p_cap > 0.0:
-        q = int(math.floor(r / p_cap))
-        rem = max(0.0, r - q * p_cap)
-        h_tail_lo = -q * p_cap * math.log(p_cap) - (rem * math.log(rem) if rem > 1e-15 else 0.0)
+    # Lower bound: pack residual mass r into floor(r / cap) atoms of mass cap + 1 remainder
+    if cap > 1e-15 and cap < r:
+        q = int(math.floor(r / cap))
+        rem = max(0.0, r - q * cap)
+        h_tail_lo = -q * cap * math.log(cap) - (rem * math.log(rem) if rem > 1e-15 else 0.0)
+    elif r > 1e-15:
+        # All residual mass fits in a single unseen token of probability r <= cap
+        h_tail_lo = -r * math.log(r)
     else:
         h_tail_lo = 0.0
 
     # Upper bound: spread residual mass r uniformly over remaining V - |S| tokens
     rem_vocab = max(1, int(vocab_size) - len(clean))
     h_tail_hi = r * math.log(rem_vocab) - (r * math.log(r) if r > 1e-15 else 0.0)
-    return max(0.0, h_head + h_tail_lo), max(0.0, h_head + h_tail_hi)
+    lo = max(0.0, h_head + h_tail_lo)
+    hi = max(lo, h_head + h_tail_hi)
+    return lo, hi
 
 
 def _kkt_waterfill_kl_lower(
     p_source_only: list[float],
     r_source: float,
     r_target: float,
+    m_only_target: float,
     p_cap_target: float,
 ) -> float:
-    """Exact 1D KKT water-filling lower bound for the unmatched+tail KL(P||Q) contribution.
+    """Exact 1D KKT water-filling lower bound for the unmatched + tail KL(P||Q) contribution.
 
-    Minimizes sum_{v in S_only} p_v * log(p_v / x_v) + r_P * log(r_P / (r_Q - sum x_v))
-    subject to 0 <= x_v <= p_cap_Q and sum x_v <= r_Q.
+    Minimizes:
+        sum_{v in S_only} p_v * log(p_v / x_v) + r_P * log(r_P / (M - sum x_v))
+    where `M = m_only_Q + r_Q` is the total Q-mass outside `shared` (including Q's known mass on
+    `only_Q` tokens, which P's tail `r_P` can overlap!), subject to `0 <= x_v <= cap_Q` and
+    `sum x_v <= r_Q` (because `S_only` tokens lie in Q's unobserved tail).
     """
-    if r_target <= 1e-15:
+    m_total = max(0.0, float(m_only_target) + float(r_target))
+    p_pos = [p for p in p_source_only if p > 1e-15]
+    if not p_pos and r_source <= 1e-15:
         return 0.0
-    if not p_source_only:
-        if r_source <= 1e-15:
-            return 0.0
-        return max(0.0, r_source * math.log(r_source / r_target))
+    if m_total <= 1e-15:
+        return 0.0 if (not p_pos and r_source <= 1e-15) else 100.0
+    if not p_pos:
+        return max(0.0, r_source * math.log(r_source / m_total))
 
-    # Optimal x_v*(lambda) = min(lambda * p_v, p_cap_target), with residual y*(lambda) = lambda * r_source
-    # Solve sum_v min(lambda * p_v, p_cap_target) + lambda * r_source = r_target via bisection on lambda.
-    lo, hi = 0.0, r_target / max(min(p_source_only) if r_source <= 1e-15 else min(*p_source_only, r_source), 1e-15)
-    # Tight safe upper bound for lambda
-    hi = max(hi, (r_target + len(p_source_only) * p_cap_target) / max(r_source, 1e-12) if r_source > 1e-12 else 1e9)
-    hi = min(hi, 1e12)
+    cap = max(1e-15, min(1.0, float(p_cap_target)))
+    r_t = max(0.0, float(r_target))
+    if r_t <= 1e-15:
+        # Unmatched source-only tokens have zero Q mass available in Q's tail
+        return 100.0
 
-    def _mass(lam: float) -> float:
-        return sum(min(lam * p, p_cap_target) for p in p_source_only) + lam * r_source
-
-    if _mass(hi) < r_target:
-        # Even at huge lambda, all unmatched saturate at p_cap_target
-        x_vals = [min(p_cap_target, r_target / max(1, len(p_source_only))) for _ in p_source_only]
-        rem_q = max(1e-15, r_target - sum(x_vals))
-    else:
-        for _ in range(60):
+    def _solve_x_for_budget(budget: float, include_tail: bool) -> list[float]:
+        # Solve sum min(lam * p, cap) + (lam * r_source if include_tail else 0) = budget
+        min_p = min(p_pos)
+        denom_min = min(min_p, r_source) if (include_tail and r_source > 1e-15) else min_p
+        hi = max(budget / max(denom_min, 1e-15), cap / max(min_p, 1e-15)) * 2.0 + 1.0
+        hi = min(hi, 1e15)
+        lo = 0.0
+        for _ in range(72):
             mid = 0.5 * (lo + hi)
-            if _mass(mid) < r_target:
+            used = sum(min(mid * p, cap) for p in p_pos) + (mid * r_source if include_tail else 0.0)
+            if used < budget:
                 lo = mid
             else:
                 hi = mid
         lam = 0.5 * (lo + hi)
-        x_vals = [max(1e-15, min(lam * p, p_cap_target)) for p in p_source_only]
-        rem_q = max(1e-15, r_target - sum(x_vals))
+        return [min(lam * p, cap) for p in p_pos]
 
-    val = sum(p * math.log(p / x) for p, x in zip(p_source_only, x_vals) if p > 0.0)
+    # Step 1: unconstrained sum(x) <= r_target check with total budget M = m_only_target + r_target
+    if r_source > 1e-15:
+        x_vals = _solve_x_for_budget(m_total, include_tail=True)
+        if sum(x_vals) > r_t:
+            # Cap constraint sum(x) <= r_target is active
+            x_vals = _solve_x_for_budget(r_t, include_tail=False)
+    else:
+        x_vals = _solve_x_for_budget(r_t, include_tail=False)
+
+    # Ensure sum(x) never exceeds r_t due to numerical rounding
+    s_x = sum(x_vals)
+    if s_x > r_t and s_x > 1e-15:
+        scale = r_t / s_x
+        x_vals = [x * scale for x in x_vals]
+        s_x = r_t
+
+    rem_q = max(1e-15, m_total - s_x)
+    val = sum(p * math.log(p / max(x, 1e-15)) for p, x in zip(p_pos, x_vals))
     if r_source > 1e-15:
         val += r_source * math.log(r_source / rem_q)
     return val
@@ -751,43 +814,56 @@ def compute_topk_bounds(
     *,
     vocab_size: int = 128000,
     cross_filled: bool = False,
+    top_k: int | None = None,
+    cap_a: float | None = None,
+    cap_b: float | None = None,
 ) -> dict[str, float]:
     """Compute exact guaranteed lower/upper bounds for KL(A||B), KL(B||A), JS, TV, and H(A)/H(B) from Top-K logprobs.
 
-    When `cross_filled=True` (e.g. SGLang `token_ids_logprob_rows` or Python vLLM `prompt_logprob_token_ids`),
-    both sides have exact logprobs over the full union `U = S_A U S_B`, yielding tight DPI bounds with
-    residual tail bucket `(r_A, r_B)`. When `cross_filled=False`, uses exact 1D KKT water-filling for
-    unmatched head tokens. All quantities are returned in nats.
+    `top_k` (or explicit `cap_a`/`cap_b`) MUST be passed whenever the dicts contain extra non-Top-K
+    entries (such as the scored token or cross-filled lookups) so the unseen-token cap stays valid.
+    Never trusts `cross_filled=True` when unmatched tokens remain (`only_a` or `only_b` non-empty).
+    All quantities are returned in nats.
     """
     probs_a = {int(k): min(1.0, max(0.0, math.exp(float(v)))) for k, v in logprobs_a.items() if math.isfinite(float(v))}
     probs_b = {int(k): min(1.0, max(0.0, math.exp(float(v)))) for k, v in logprobs_b.items() if math.isfinite(float(v))}
 
-    h_a_lo, h_a_hi = _topk_entropy_bounds(list(probs_a.values()), vocab_size)
-    h_b_lo, h_b_hi = _topk_entropy_bounds(list(probs_b.values()), vocab_size)
+    eff_cap_a = float(cap_a) if cap_a is not None else _valid_unseen_cap(list(probs_a.values()), top_k)
+    eff_cap_b = float(cap_b) if cap_b is not None else _valid_unseen_cap(list(probs_b.values()), top_k)
+
+    h_a_lo, h_a_hi = _topk_entropy_bounds(list(probs_a.values()), vocab_size, p_cap=eff_cap_a)
+    h_b_lo, h_b_hi = _topk_entropy_bounds(list(probs_b.values()), vocab_size, p_cap=eff_cap_b)
 
     r_a = max(0.0, 1.0 - sum(probs_a.values()))
     r_b = max(0.0, 1.0 - sum(probs_b.values()))
-    cap_a = min(probs_a.values()) if probs_a else 1.0
-    cap_b = min(probs_b.values()) if probs_b else 1.0
 
     shared = set(probs_a.keys()) & set(probs_b.keys())
     only_a = set(probs_a.keys()) - shared
     only_b = set(probs_b.keys()) - shared
+    m_only_a = sum(probs_a[k] for k in only_a)
+    m_only_b = sum(probs_b[k] for k in only_b)
 
-    # KL(A||B) lower bound
+    # Only use the exact union DPI formula when both dicts genuinely cover the exact same support
+    true_union = (not only_a) and (not only_b)
+
     kl_ab_shared = sum(probs_a[k] * math.log(probs_a[k] / max(probs_b[k], 1e-15)) for k in shared if probs_a[k] > 0.0)
     kl_ba_shared = sum(probs_b[k] * math.log(probs_b[k] / max(probs_a[k], 1e-15)) for k in shared if probs_b[k] > 0.0)
 
-    if cross_filled or (not only_a and not only_b):
+    if true_union:
         tail_ab = r_a * math.log(r_a / max(r_b, 1e-15)) if r_a > 1e-15 else 0.0
         tail_ba = r_b * math.log(r_b / max(r_a, 1e-15)) if r_b > 1e-15 else 0.0
         kl_ab_lo = max(0.0, kl_ab_shared + tail_ab)
         kl_ba_lo = max(0.0, kl_ba_shared + tail_ba)
     else:
-        kl_ab_lo = max(0.0, kl_ab_shared + _kkt_waterfill_kl_lower([probs_a[k] for k in only_a], r_a, r_b, cap_b))
-        kl_ba_lo = max(0.0, kl_ba_shared + _kkt_waterfill_kl_lower([probs_b[k] for k in only_b], r_b, r_a, cap_a))
+        kl_ab_lo = max(
+            0.0,
+            kl_ab_shared + _kkt_waterfill_kl_lower([probs_a[k] for k in only_a], r_a, r_b, m_only_b, eff_cap_b),
+        )
+        kl_ba_lo = max(
+            0.0,
+            kl_ba_shared + _kkt_waterfill_kl_lower([probs_b[k] for k in only_b], r_b, r_a, m_only_a, eff_cap_a),
+        )
 
-    # JS lower & upper bounds (guaranteed exact in [0, ln(2)])
     def _js_pair(pa: float, pb: float) -> float:
         m = 0.5 * (pa + pb)
         if m <= 1e-15:
@@ -800,27 +876,22 @@ def compute_topk_bounds(
         return t
 
     js_shared = sum(_js_pair(probs_a[k], probs_b[k]) for k in shared)
-    if cross_filled or (not only_a and not only_b):
+    if true_union:
         js_lo = max(0.0, min(_LN2, js_shared + _js_pair(r_a, r_b)))
-        # Worst-case tail disjointness: all residual mass r_a and r_b on disjoint support contributes (ln2/2)*(r_a + r_b)
         js_hi = max(js_lo, min(_LN2, js_shared + 0.5 * _LN2 * (r_a + r_b)))
     else:
-        # Unmatched tokens: lower bound uses optimistic overlap up to cap; upper bound assumes disjoint support
-        m_only_a = sum(probs_a[k] for k in only_a)
-        m_only_b = sum(probs_b[k] for k in only_b)
-        # Coarsened DPI lower bound: merge (only_a + r_a) vs (only_b + r_b) into single tail bucket
+        # Coarsened DPI lower bound: merge (only_a + r_a) vs (only_b + r_b) into single residual bucket
         js_lo = max(0.0, min(_LN2, js_shared + _js_pair(m_only_a + r_a, m_only_b + r_b)))
-        # Tighter lower bound when individual only_a > cap_b (cannot fully match)
-        js_unmatched_lo = sum(_js_pair(probs_a[k], min(probs_a[k], cap_b)) for k in only_a if probs_a[k] > cap_b) + sum(
-            _js_pair(min(probs_b[k], cap_a), probs_b[k]) for k in only_b if probs_b[k] > cap_a
+        # Tighter guaranteed lower bound: any single unmatched token with p > cap_other has strictly positive JS
+        js_unmatched_lo = sum(_js_pair(probs_a[k], min(probs_a[k], eff_cap_b)) for k in only_a if probs_a[k] > eff_cap_b) + sum(
+            _js_pair(min(probs_b[k], eff_cap_a), probs_b[k]) for k in only_b if probs_b[k] > eff_cap_a
         )
         js_lo = max(js_lo, min(_LN2, js_shared + js_unmatched_lo))
         js_hi = max(js_lo, min(_LN2, js_shared + 0.5 * _LN2 * (m_only_a + m_only_b + r_a + r_b)))
 
-    # TV bounds
     tv_shared = 0.5 * sum(abs(probs_a[k] - probs_b[k]) for k in shared)
-    m_rem_a = sum(probs_a[k] for k in only_a) + r_a
-    m_rem_b = sum(probs_b[k] for k in only_b) + r_b
+    m_rem_a = m_only_a + r_a
+    m_rem_b = m_only_b + r_b
     tv_lo = max(0.0, min(1.0, tv_shared + 0.5 * abs(m_rem_a - m_rem_b)))
     tv_hi = max(tv_lo, min(1.0, tv_shared + 0.5 * (m_rem_a + m_rem_b)))
 

@@ -250,11 +250,13 @@ def causal_residual_patching(
     any_basis_warning = False
     peak_layer: int | None = None
     peak_jump = -1e9
+    refined_set = set(range(lo_ref, hi_ref + 1))
     for l_idx in sorted(tested.keys()):
         kl_rem, rec, b_warn = tested[l_idx]
         any_basis_warning = any_basis_warning or b_warn
         jump = rec - prev_rec
-        if jump > peak_jump:
+        # Select single-layer causal peak strictly inside the refined 1-layer interval (never unrefined multi-layer blocks!)
+        if l_idx in refined_set and jump > peak_jump:
             peak_jump = jump
             peak_layer = l_idx
         points.append(
@@ -263,6 +265,7 @@ def causal_residual_patching(
                 "kl_remaining": round(kl_rem, 6),
                 "cumulative_recovery": round(rec, 4),
                 "incremental_jump": round(jump, 4),
+                "refined": l_idx in refined_set,
                 "basis_warning": b_warn,
             }
         )
@@ -330,9 +333,31 @@ def moe_routing_diff(
 
         def _make_hook(l_i: int):
             def _hook(_m: nn.Module, _inp: Any, out: Any) -> None:
-                t = out[0] if isinstance(out, tuple) else out
+                # Llama-4 router returns `(sparse_scores, dense_logits)` where out[1] holds dense router logits;
+                # DeepSeek-V3 / Mixtral / Qwen3-MoE return dense logits directly or as out[0].
+                t: torch.Tensor | None = None
+                if (
+                    isinstance(out, tuple)
+                    and len(out) >= 2
+                    and isinstance(out[0], torch.Tensor)
+                    and isinstance(out[1], torch.Tensor)
+                ):
+                    # Detect Llama-4 style: out[0] is non-negative sparse scores (zeros/probs) while out[1] is dense logits
+                    t0, t1 = out[0].detach().float(), out[1].detach().float()
+                    if (
+                        t1.ndim >= 2
+                        and t1.shape[-1] == t0.shape[-1]
+                        and float(t0.min().item()) >= 0.0
+                        and float(t1.min().item()) < 0.0
+                    ):
+                        t = t1
+                    else:
+                        t = t0
+                elif isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor):
+                    t = out[0]
+                elif isinstance(out, torch.Tensor):
+                    t = out
                 if isinstance(t, torch.Tensor):
-                    # Expect `[..., E]` router logits
                     logits = t.detach().float().cpu().reshape(-1, t.shape[-1])
                     captured[l_i] = F.softmax(logits, dim=-1)
 

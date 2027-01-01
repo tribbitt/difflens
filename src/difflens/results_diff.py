@@ -58,8 +58,26 @@ _ID_KEYS = ("id", "prompt_id", "task_id", "doc_id", "index")
 _PROMPT_KEYS = ("prompt", "input", "question")
 _OUTPUT_KEYS = ("output", "response", "completion", "prediction", "text", "generation")
 _SAMPLE_LIST_KEYS = ("samples", "generations")
-_PASS_KEYS = ("passed", "correct", "is_correct", "exact_match", "score")
+_PASS_KEYS_STRICT = ("passed", "correct", "is_correct", "exact_match")
+_PASS_KEYS = (*_PASS_KEYS_STRICT, "score")
 _STOP_KEYS = ("stop_reason", "finish_reason")
+_NON_SCORE_NUMERIC_KEYS = frozenset(
+    {
+        "id",
+        "prompt_id",
+        "task_id",
+        "doc_id",
+        "index",
+        "token_count",
+        "completion_tokens",
+        "output_tokens",
+        "k_samples",
+        "k",
+        "n_samples",
+        "pass_count",
+        "sample_idx",
+    }
+)
 _TOKEN_RE = re.compile(r"\w+|[^\w\s]", re.UNICODE)
 
 
@@ -110,15 +128,62 @@ def _normalize_passed(val: Any) -> bool | None:
     return None
 
 
-def _extract_numeric_score(row: dict[str, Any]) -> tuple[str, float] | None:
-    """Extract a continuous (or non-boolean) numeric score field from a raw JSONL row."""
-    for key in ("score", "reward", "rubric_score", "rating", "accuracy", "bleu", "rouge"):
-        val = row.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            f = float(val)
+def _extract_numeric_scores(row: dict[str, Any]) -> tuple[dict[str, float], set[str]]:
+    """Extract all numeric score fields from a raw JSONL row.
+
+    Returns `(scores_by_name, explicit_scores_dict_names)` where `explicit_scores_dict_names`
+    tracks keys explicitly supplied under `row["scores"]` (e.g. from importers).
+    """
+    out: dict[str, float] = {}
+    explicit: set[str] = set()
+    nested = row.get("scores")
+    if isinstance(nested, dict):
+        for k, v in nested.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                f = float(v)
+                if f == f and abs(f) < float("inf"):
+                    name = str(k).strip()
+                    if name:
+                        out[name] = f
+                        explicit.add(name)
+    for k, v in row.items():
+        if k in _NON_SCORE_NUMERIC_KEYS or k in _PASS_KEYS_STRICT or k in out:
+            continue
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            f = float(v)
             if f == f and abs(f) < float("inf"):
-                return key, f
-    return None
+                out[str(k)] = f
+    return out, explicit
+
+
+def _score_column_is_binary(rows_a: list[dict[str, Any]], rows_b: list[dict[str, Any]]) -> bool:
+    """Return True only if every numeric `score` value across both files is strictly 0 or 1."""
+    saw_score = False
+    for rows in (rows_a, rows_b):
+        for r in rows:
+            raw = r.get("raw") or {}
+            if "score" in raw and raw["score"] is not None:
+                val = raw["score"]
+                if isinstance(val, bool):
+                    saw_score = True
+                    continue
+                if isinstance(val, (int, float)):
+                    f = float(val)
+                    saw_score = True
+                    if f not in (0.0, 1.0):
+                        return False
+                elif isinstance(val, str):
+                    low = val.strip().lower()
+                    if low not in {"true", "1", "1.0", "false", "0", "0.0", "yes", "no", "pass", "passed", "fail", "failed"}:
+                        return False
+                    saw_score = True
+            for s in r.get("samples") or []:
+                s_score = s.get("raw_score")
+                if s_score is not None and not isinstance(s_score, bool) and isinstance(s_score, (int, float)):
+                    saw_score = True
+                    if float(s_score) not in (0.0, 1.0):
+                        return False
+    return saw_score
 
 
 def _format_messages(messages: Any) -> str:
@@ -135,17 +200,29 @@ def _format_messages(messages: Any) -> str:
 
 def _normalize_sample_entry(entry: Any) -> dict[str, Any]:
     if isinstance(entry, str):
-        return {"output": entry, "passed": None, "stop_reason": "unknown"}
+        return {"output": entry, "passed": None, "passed_from_score": False, "raw_score": None, "stop_reason": "unknown"}
     if isinstance(entry, dict):
         has_out, out_val = _first_present(entry, _OUTPUT_KEYS)
-        has_pass, pass_val = _first_present(entry, _PASS_KEYS)
+        has_strict, strict_val = _first_present(entry, _PASS_KEYS_STRICT)
+        has_score = "score" in entry and entry["score"] is not None
+        if has_strict:
+            passed = _normalize_passed(strict_val)
+            from_score = False
+        elif has_score:
+            passed = _normalize_passed(entry["score"])
+            from_score = True
+        else:
+            passed = None
+            from_score = False
         has_stop, stop_val = _first_present(entry, _STOP_KEYS)
         return {
             "output": str(out_val) if has_out else "",
-            "passed": _normalize_passed(pass_val) if has_pass else None,
+            "passed": passed,
+            "passed_from_score": from_score,
+            "raw_score": entry.get("score") if has_score else None,
             "stop_reason": _normalize_stop_reason(stop_val) if has_stop else "unknown",
         }
-    return {"output": str(entry), "passed": None, "stop_reason": "unknown"}
+    return {"output": str(entry), "passed": None, "passed_from_score": False, "raw_score": None, "stop_reason": "unknown"}
 
 
 def load_results_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -192,8 +269,19 @@ def load_results_jsonl(path: Path) -> list[dict[str, Any]]:
         else:
             output_text = ""
 
-        has_pass, pass_val = _first_present(raw, _PASS_KEYS)
-        passed = _normalize_passed(pass_val) if has_pass else None
+        has_strict_pass, strict_pass_val = _first_present(raw, _PASS_KEYS_STRICT)
+        has_score_val = "score" in raw and raw["score"] is not None
+        if has_strict_pass:
+            passed = _normalize_passed(strict_pass_val)
+            passed_from_score = False
+        elif has_score_val:
+            passed = _normalize_passed(raw["score"])
+            passed_from_score = True
+        else:
+            passed = None
+            passed_from_score = False
+
+        numeric_scores, explicit_score_keys = _extract_numeric_scores(raw)
 
         has_stop, stop_val = _first_present(raw, _STOP_KEYS)
         stop_reason: StopReason = _normalize_stop_reason(stop_val) if has_stop else "unknown"
@@ -229,6 +317,9 @@ def load_results_jsonl(path: Path) -> list[dict[str, Any]]:
                 "output": output_text,
                 "samples": samples,
                 "passed": passed,
+                "passed_from_score": passed_from_score,
+                "numeric_scores": numeric_scores,
+                "explicit_score_keys": explicit_score_keys,
                 "stop_reason": stop_reason,
                 "tag": tag,
                 "category": category,
@@ -268,6 +359,8 @@ def _lexical_calibrated_divergence(text_a: str, text_b: str) -> float:
 def _evaluate_side(
     row: dict[str, Any],
     suite_item: PromptItem | None,
+    *,
+    allow_score_as_passed: bool = True,
 ) -> tuple[str, StopReason, list[CheckOutcome], bool | None, int, int | None, list[RolloutSample]]:
     """Evaluate text, stop reason, checks, and optional k-sample pass counts for one side."""
     text: str = row["output"]
@@ -279,6 +372,8 @@ def _evaluate_side(
     check_outcomes, suite_passed = evaluate_checks(suite_checks, text, stop_reason)
 
     explicit_passed: bool | None = row["passed"]
+    if not allow_score_as_passed and row.get("passed_from_score"):
+        explicit_passed = None
     if explicit_passed is not None:
         check_outcomes = [
             CheckOutcome(name="jsonl_passed", passed=explicit_passed, detail="from results JSONL"),
@@ -300,6 +395,8 @@ def _evaluate_side(
                 s_stop = "loop"
             s_outcomes, s_suite_ok = evaluate_checks(suite_checks, s_text, s_stop)
             s_explicit_ok: bool | None = s["passed"]
+            if not allow_score_as_passed and s.get("passed_from_score"):
+                s_explicit_ok = None
             s_passed: bool | None = None
             if s_explicit_ok is not None and s_suite_ok is not None:
                 s_passed = s_explicit_ok and s_suite_ok
@@ -388,7 +485,12 @@ def _merge_duplicate_rows(group: list[dict[str, Any]]) -> dict[str, Any]:
         return group[0]
 
     merged_samples: list[dict[str, Any]] = []
+    score_accum: dict[str, list[float]] = {}
+    merged_explicit_keys: set[str] = set()
     for r in group:
+        for sk, sv in (r.get("numeric_scores") or {}).items():
+            score_accum.setdefault(sk, []).append(float(sv))
+        merged_explicit_keys.update(r.get("explicit_score_keys") or set())
         if r["samples"]:
             merged_samples.extend(r["samples"])
         else:
@@ -396,9 +498,12 @@ def _merge_duplicate_rows(group: list[dict[str, Any]]) -> dict[str, Any]:
                 {
                     "output": r["output"],
                     "passed": r["passed"],
+                    "passed_from_score": r.get("passed_from_score", False),
+                    "raw_score": (r.get("raw") or {}).get("score"),
                     "stop_reason": r["stop_reason"],
                 }
             )
+    merged_scores = {sk: sum(vals) / len(vals) for sk, vals in score_accum.items() if vals}
 
     first = group[0]
     prompt_text = next((r["prompt"] for r in group if r["prompt"]), "")
@@ -421,6 +526,9 @@ def _merge_duplicate_rows(group: list[dict[str, Any]]) -> dict[str, Any]:
         "output": output_text,
         "samples": merged_samples,
         "passed": None,
+        "passed_from_score": False,
+        "numeric_scores": merged_scores,
+        "explicit_score_keys": merged_explicit_keys,
         "stop_reason": stop_reason,
         "tag": tag,
         "category": category,
@@ -555,10 +663,12 @@ def run_results_diff(
 
     resolved_measures = resolve_run_measures(explicit=measures, suite_cfg=suite_cfg)
 
+    score_is_binary = _score_column_is_binary(rows_a, rows_b)
+
     results: list[PromptDiffResult] = []
     prompts_payload: list[dict[str, Any]] = []
     continuous_scores: dict[str, dict[str, tuple[float | None, float | None]]] = {}
-    has_non_binary_score: dict[str, bool] = {}
+    importable_score_col: dict[str, bool] = {}
     max_k = 1
 
     for pid, row_a, row_b in paired:
@@ -567,18 +677,28 @@ def run_results_diff(
         category = suite_item.category if (suite_item and suite_item.category) else (row_a["category"] or row_b["category"])
         prompt_text = row_a["prompt"] or row_b["prompt"] or (suite_item.display_prompt() if suite_item else "")
 
-        text_a, stop_a, checks_a, passed_a, k_a, pass_count_a, rollouts_a = _evaluate_side(row_a, suite_item)
-        text_b, stop_b, checks_b, passed_b, k_b, pass_count_b, rollouts_b = _evaluate_side(row_b, suite_item)
+        text_a, stop_a, checks_a, passed_a, k_a, pass_count_a, rollouts_a = _evaluate_side(
+            row_a, suite_item, allow_score_as_passed=score_is_binary
+        )
+        text_b, stop_b, checks_b, passed_b, k_b, pass_count_b, rollouts_b = _evaluate_side(
+            row_b, suite_item, allow_score_as_passed=score_is_binary
+        )
 
-        sc_a = _extract_numeric_score(row_a["raw"])
-        sc_b = _extract_numeric_score(row_b["raw"])
-        if sc_a is not None or sc_b is not None:
-            key = sc_a[0] if sc_a is not None else sc_b[0]  # type: ignore[index]
-            va = sc_a[1] if sc_a is not None else None
-            vb = sc_b[1] if sc_b is not None else None
+        # Pair numeric scores strictly by identical metric name across A and B
+        scores_a: dict[str, float] = row_a.get("numeric_scores") or {}
+        scores_b: dict[str, float] = row_b.get("numeric_scores") or {}
+        exp_keys = (row_a.get("explicit_score_keys") or set()) | (row_b.get("explicit_score_keys") or set())
+        for key in set(scores_a) | set(scores_b):
+            va = scores_a.get(key)
+            vb = scores_b.get(key)
             continuous_scores.setdefault(key, {})[pid] = (va, vb)
-            if (va is not None and va not in (0.0, 1.0)) or (vb is not None and vb not in (0.0, 1.0)):
-                has_non_binary_score[key] = True
+            # Import any explicit `scores: {}` metric, or any non-binary numeric column (and non-binary `score`)
+            if key in exp_keys:
+                importable_score_col[key] = True
+            elif (va is not None and va not in (0.0, 1.0)) or (vb is not None and vb not in (0.0, 1.0)):
+                importable_score_col[key] = True
+            elif key != "score" and (va is not None or vb is not None):
+                importable_score_col[key] = True
 
         k_samples = max(k_a, k_b)
         if k_samples > max_k:
@@ -721,10 +841,12 @@ def run_results_diff(
     )
     if resolved_measures:
         apply_measures_to_bundle(bundle, resolved_measures)
-    # Auto-import continuous numeric scores (e.g. rubric/reward floats not in {0, 1}) as numeric metrics
+    # Auto-import numeric score columns (continuous scores, graded `score`, and `scores: {}` dicts)
     existing_names = {m.name.lower() for m in bundle.measures}
-    for col_name, is_cont in has_non_binary_score.items():
-        if not is_cont or col_name.lower() in existing_names:
+    for col_name in sorted(importable_score_col):
+        if not importable_score_col[col_name] or col_name.lower() in existing_names:
+            continue
+        if col_name == "score" and score_is_binary:
             continue
         m = Measure(name=col_name, kind="number", better="higher")
         for pid, (va, vb) in continuous_scores[col_name].items():

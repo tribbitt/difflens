@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 from pathlib import Path
 from typing import Any
@@ -185,7 +186,9 @@ def _resolve_sampling_with_cfg(
     Explicitly typing `--temp > 0` enables sampled decoding even when `k == 1`.
     """
     temp_typed = is_typed(ctx, "temp")
-    want_sampled = (k > 1) or (temp_typed and float(temp) > 0.0)
+    top_k_typed = is_typed(ctx, "top_k") and top_k is not None and top_k > 0
+    min_p_typed = is_typed(ctx, "min_p") and min_p is not None
+    want_sampled = (k > 1) or (temp_typed and float(temp) > 0.0) or top_k_typed or min_p_typed
     if cfg is None:
         return SamplingConfig(
             mode="sampled" if want_sampled else "greedy",
@@ -202,18 +205,22 @@ def _resolve_sampling_with_cfg(
         sampling.k = k
         if k > 1:
             sampling.mode = "sampled"
-        elif not (temp_typed and float(temp) > 0.0):
+        elif not ((temp_typed and float(temp) > 0.0) or top_k_typed or min_p_typed):
             sampling.mode = "greedy"
     if temp_typed:
         sampling.temperature = temp
         if float(temp) > 0.0:
             sampling.mode = "sampled"
-        elif sampling.k <= 1:
+        elif sampling.k <= 1 and not (top_k_typed or min_p_typed):
             sampling.mode = "greedy"
     if is_typed(ctx, "top_k"):
         sampling.top_k = top_k
+        if top_k is not None and top_k > 0 and sampling.temperature > 0.0:
+            sampling.mode = "sampled"
     if is_typed(ctx, "min_p"):
         sampling.min_p = min_p
+        if min_p is not None and sampling.temperature > 0.0:
+            sampling.mode = "sampled"
     if is_typed(ctx, "seed"):
         sampling.seed = seed
     if is_typed(ctx, "max_tokens"):
@@ -347,6 +354,8 @@ _REMOTE_PARAMS = (
     "sequential",
     "top_n_internals",
     "trust_remote_code",
+    "bidirectional",
+    "parity_mode",
 )
 
 
@@ -435,6 +444,9 @@ def cmd_diff(
     model_a: str | None = typer.Argument(None, help="Model A path, HF Hub ID, or host:path."),
     model_b: str | None = typer.Argument(None, help="Model B path, HF Hub ID, or host:path."),
     base: str | None = typer.Option(None, "--base", help="Base model for LoRA adapters."),
+    tokenizer: str | None = typer.Option(
+        None, "--tokenizer", help="Tokenizer path or HF Hub ID for endpoint diffs (falls back to --base)."
+    ),
     suite: Path | None = typer.Option(None, "--suite", help="Path to difflens.yaml, .jsonl, or .json suite."),
     results: tuple[Path, Path] | None = typer.Option(
         None,
@@ -565,9 +577,52 @@ def cmd_diff(
 
         # Direct dispatch for remote endpoint (SGLang/vLLM/OpenAI) or Apple Silicon MLX backends
         if ref_a.kind == "endpoint" or ref_b.kind == "endpoint":
+            if from_corpus is not None:
+                fail(
+                    StructuredError(
+                        error_code="USAGE_ERROR",
+                        message="`--from-corpus` cannot be combined with remote endpoint URLs.",
+                    ),
+                    EXIT_USAGE_ERROR,
+                    json_output=json_output,
+                )
+            if plan or run_async:
+                fail(
+                    StructuredError(
+                        error_code="USAGE_ERROR",
+                        message="`--plan` and `--async` are not supported for remote endpoint diffs.",
+                    ),
+                    EXIT_USAGE_ERROR,
+                    json_output=json_output,
+                )
+            tok_source = tokenizer or base
+            if not tok_source:
+                fail(
+                    StructuredError(
+                        error_code="USAGE_ERROR",
+                        message=(
+                            "Endpoint diffs require `--tokenizer <hf_id_or_path>` (or `--base`) so prompts can be "
+                            "formatted and token IDs scored for lockstep divergence."
+                        ),
+                    ),
+                    EXIT_USAGE_ERROR,
+                    json_output=json_output,
+                )
             from difflens.engine.endpoint_backend import EndpointDiffEngine
+            from difflens.engine.loader import load_tokenizer
 
-            ep_engine = EndpointDiffEngine(ref_a, ref_b)
+            ep_tokenizer = load_tokenizer(parse_model_ref(tok_source), trust_remote_code=trust_remote_code)
+            default_key = os.environ.get("DIFFLENS_API_KEY") or os.environ.get("OPENAI_API_KEY")
+            api_key_a = os.environ.get("DIFFLENS_API_KEY_A") or default_key
+            api_key_b = os.environ.get("DIFFLENS_API_KEY_B") or default_key
+
+            ep_engine = EndpointDiffEngine(
+                ref_a,
+                ref_b,
+                tokenizer=ep_tokenizer,
+                api_key_a=api_key_a,
+                api_key_b=api_key_b,
+            )
             bundle = ep_engine.run_diff(
                 prompts,
                 sampling=sampling,
@@ -587,6 +642,15 @@ def cmd_diff(
             return
 
         if ref_a.kind == "mlx" or ref_b.kind == "mlx":
+            if from_corpus is not None or plan or run_async:
+                fail(
+                    StructuredError(
+                        error_code="USAGE_ERROR",
+                        message="`--from-corpus`, `--plan`, and `--async` are not supported for MLX backend diffs.",
+                    ),
+                    EXIT_USAGE_ERROR,
+                    json_output=json_output,
+                )
             from difflens.engine.mlx_backend import MlxDiffEngine
 
             mlx_engine = MlxDiffEngine(ref_a, ref_b)
@@ -613,34 +677,94 @@ def cmd_diff(
 
         # Zero-decode prefill-only mode on imported corpus / human gold JSONL
         if from_corpus is not None:
-            from difflens.engine.diff_engine import DiffEngine
+            if run_async:
+                fail(
+                    StructuredError(
+                        error_code="USAGE_ERROR",
+                        message="`--async` is not supported with `--from-corpus`.",
+                    ),
+                    EXIT_USAGE_ERROR,
+                    json_output=json_output,
+                )
             from difflens.importers import import_eval_artifact
+            from difflens.preflight import run_preflight
 
             _, recs = import_eval_artifact(from_corpus)
-            corpus = [(r.to_prompt_item(), r.output, None) for r in recs]
-            eng = DiffEngine(
-                ref_a,
-                ref_b,
-                dtype=dtype,
-                gpu_index=gpu,
-                sequential=sequential,
-                trust_remote_code=trust_remote_code,
+            report = run_preflight(ref_a, ref_b, base_model=base, dtype=dtype, gpu_index=gpu, sequential=sequential)
+            problem = _preflight_problem(report)
+            if plan:
+                _show_plan(
+                    ctx,
+                    report,
+                    problem,
+                    None,
+                    models=(model_a, model_b),
+                    prompt_count=len(recs),
+                    suite_source=str(from_corpus),
+                    json_output=json_output,
+                )
+                if problem is not None:
+                    raise typer.Exit(EXIT_INFRA_OR_PREFLIGHT)
+                return
+            if problem is not None and problem.error_code != "PREFLIGHT_UNVERIFIED":
+                if json_output:
+                    emit_json(_preflight_error_payload(ctx, report, problem, {}))
+                else:
+                    emit_error(problem, json_output=False, suggested_command=remedy_command(ctx, problem))
+                raise typer.Exit(EXIT_INFRA_OR_PREFLIGHT)
+
+            from difflens.engine.diff_engine import DiffEngine
+            from difflens.remote.leases import acquire_lease, release_lease, resolve_gpu_lease_key
+
+            ep = report.execution_plan
+            eff_gpu = gpu if gpu is not None or ep is None else ep.gpu_index
+            eff_seq = sequential or (ep is not None and ep.strategy == "sequential")
+            run_id = store.generate_run_id()
+            lease = acquire_lease(
+                gpu_key=resolve_gpu_lease_key(eff_gpu),
+                run_id=run_id,
+                owner="cli_corpus",
+                lease_dir=store.home / "leases",
             )
+            corpus = [(r.to_prompt_item(), r.output, None) for r in recs]
+            eng: DiffEngine | None = None
             try:
+                eng = DiffEngine(
+                    ref_a,
+                    ref_b,
+                    dtype=dtype,
+                    gpu_index=eff_gpu,
+                    sequential=eff_seq,
+                    trust_remote_code=trust_remote_code,
+                )
                 bundle = eng.run_prefill_diff(
                     corpus,
                     thresholds=thresholds,
+                    preflight=report,
                     suite_source=str(from_corpus),
+                    run_id=run_id,
                     parity_mode=parity,
                 )
             finally:
-                eng.unload()
+                try:
+                    if eng is not None:
+                        eng.unload()
+                except Exception:
+                    pass
+                release_lease(lease)
             apply_measures_to_bundle(bundle, measures)
+            if with_weights and ref_a.kind == "local" and ref_b.kind == "local":
+                from difflens.weights import diff_weights
+
+                bundle.weights_diff = diff_weights(ref_a.path, ref_b.path)
+                bundle.has_weights_diff = True
             store.save_run(bundle)
             if json_output:
                 emit_json({"ok": True, **format_run_summary_json(bundle, store)})
             else:
                 print_run_summary(bundle, store)
+            if fail_on_regression and is_regression_breach(bundle):
+                raise typer.Exit(EXIT_REGRESSION_BREACH)
             return
 
         from difflens.preflight import run_preflight
@@ -676,6 +800,7 @@ def cmd_diff(
             "measures": [measure_to_spec_dict(m) for m in measures],
             "bidirectional": not unidirectional,
             "parity_mode": parity,
+            "with_weights": with_weights,
         }
         if report.model_a.fingerprint:
             params["fp_a"] = report.model_a.fingerprint
@@ -716,6 +841,13 @@ def cmd_diff(
         conflicts: list[str] = []
         if cached_run is not None:
             bundle, conflicts = store.attach_measures_on_reuse(cached_run.run_id, measures)
+            if with_weights and not bundle.has_weights_diff and ref_a.kind == "local" and ref_b.kind == "local":
+                from difflens.weights import diff_weights
+
+                wdiff = diff_weights(ref_a.path, ref_b.path)
+                store.save_weights_diff(bundle.run_id, wdiff)
+                bundle.weights_diff = wdiff
+                bundle.has_weights_diff = True
         else:
             run_id = store.generate_run_id()
             if exec_host is not None:

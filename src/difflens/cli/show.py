@@ -17,6 +17,7 @@ from difflens.cli.errors import (
     fail,
     fail_ref_not_found,
     find_prompt_or_fail,
+    is_typed,
     load_run_or_fail,
     reported_errors,
 )
@@ -25,13 +26,14 @@ from difflens.cli.output import (
     console,
     emit_json,
     format_run_summary_json,
-    lockstep_side,
     print_run_summary,
     prompt_measures,
     top_token_ref,
     truncate_words,
     wrap_bundle,
     wrap_internals,
+    wrap_nmf_factors,
+    wrap_shift_ledger,
 )
 from difflens.prompts import (
     TOKEN_REF_RE,
@@ -238,25 +240,27 @@ def _check_token_ref(
     json_output: bool,
 ) -> None:
     """Stop with NOT_FOUND unless the run has data for this token."""
-    scored_side = lockstep_side(p)
-    has_scores = side == scored_side and any(t.pos == pos for t in p.lockstep_tokens)
+    side_tokens = p.tokens_for_side(side)
+    has_scores = any(t.pos == pos for t in side_tokens)
     if has_scores or any(v.side == side and v.token_pos == pos for v in p.internals.values()):
         return
     completion = p.completion_token_ids_a if side == "a" else p.completion_token_ids_b
     if "--snippet" in flags and pos < len(completion):
         return  # a snippet needs only the token IDs
 
+    other_side: Literal["a", "b"] = "b" if side == "a" else "a"
+    other_tokens = p.tokens_for_side(other_side)
     top_ref = top_token_ref(p)
-    if not p.lockstep_tokens and not p.internals:
+    if not side_tokens and not other_tokens and not p.internals:
         message = f"Run '{bundle.run_id}' has no token scores for prompt '{p.prompt_id}'."
         if bundle.mode == "results_diff":
             message += " It compares saved text only. A GPU diff gives token scores."
-    elif side != scored_side and p.lockstep_tokens:
-        message = f"Side '{side}' of prompt '{p.prompt_id}' has no token scores in this run. They exist for side '{scored_side}'."
-        if any(t.pos == pos for t in p.lockstep_tokens):
-            top_ref = f"{p.prompt_id}.{scored_side}.t{pos}"
+    elif not side_tokens and other_tokens:
+        message = f"Side '{side}' of prompt '{p.prompt_id}' has no token scores in this run. They exist for side '{other_side}'."
+        if any(t.pos == pos for t in other_tokens):
+            top_ref = f"{p.prompt_id}.{other_side}.t{pos}"
     else:
-        last = max((t.pos for t in p.lockstep_tokens), default=0)
+        last = max((t.pos for t in side_tokens), default=0)
         message = f"Token '{token_ref}' is not in run '{bundle.run_id}'. Valid positions are t0 to t{last}."
     fail_ref_not_found(
         bundle,
@@ -269,6 +273,7 @@ def _check_token_ref(
 
 
 def cmd_show(
+    ctx: typer.Context,
     run_id: str = typer.Argument(..., help="Run ID to inspect. `difflens list` shows the run IDs."),
     token_ref: str | None = typer.Argument(None, help="Optional prompt ID (e.g. g1) or token ref (e.g. g1.b.t4)."),
     lens: bool = typer.Option(False, "--lens", help="Add a summary of the layers for a token ref. With --full, add every layer."),
@@ -278,7 +283,7 @@ def cmd_show(
         False, "--ledger", help="Show Corpus Shift Ledger (promoted/suppressed tokens, n-grams, and NMF factors)."
     ),
     weights_view: bool = typer.Option(False, "--weights", help="Show attached Tier-0 weight diff summary."),
-    status_filter: Literal["all", "broke", "fixed", "changed", "same", "unreliable"] = typer.Option(
+    status_filter: Literal["all", "broke", "fixed", "both_failed", "changed", "same", "unreliable"] = typer.Option(
         "all", "--filter", help="Filter prompts by status."
     ),
     limit: int = typer.Option(10, "--limit", min=1, max=500, help="Number of prompts to show in run summary."),
@@ -338,8 +343,8 @@ def cmd_show(
                 payload_l = {
                     "ok": True,
                     "run_id": run_id,
-                    "shift_ledger": sl.model_dump() if sl else None,
-                    "nmf_factors": [f.model_dump() for f in nmf],
+                    "shift_ledger": wrap_shift_ledger(sl.model_dump()) if sl else None,
+                    "nmf_factors": wrap_nmf_factors([f.model_dump() for f in nmf]),
                 }
                 if json_output:
                     emit_json(payload_l)
@@ -376,13 +381,14 @@ def cmd_show(
                 return
 
             if json_output:
+                eff_limit = limit if is_typed(ctx, "limit") else 5
                 emit_json(
                     {
                         "ok": True,
                         **format_run_summary_json(
                             bundle,
                             store,
-                            top_n=limit,
+                            top_n=eff_limit,
                             offset=offset,
                             status_filter=status_filter,
                             include_annotations=annotations,
@@ -417,8 +423,9 @@ def cmd_show(
                     sys.stdout.write(code + ("\n" if not code.endswith("\n") else ""))
                 return
 
-            # The scores of the other side must never appear under this token ref.
-            tok = next((t for t in p.lockstep_tokens if t.pos == pos), None) if side == lockstep_side(p) else None
+            # Use side-specific lockstep scores (supports bidirectional lockstep_a + lockstep_b).
+            side_tokens = p.tokens_for_side(side)
+            tok = next((t for t in side_tokens if t.pos == pos), None)
             cached = next((v for v in p.internals.values() if v.side == side and v.token_pos == pos), None)
             payload = _token_payload(bundle, p, token_ref, side, pos, tok, cached, lens=lens, full=full)
 

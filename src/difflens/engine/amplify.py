@@ -42,6 +42,7 @@ class AmplifyStepStats:
     logp_a: float
     logp_b: float
     delta_logp: float
+    centered_score: float
     amplified_prob: float
     entropy_b: float
     entropy_amp: float
@@ -57,6 +58,7 @@ class AmplifyResult:
     stop_reason: Literal["eos", "max_tokens", "loop", "unknown"]
     mean_delta_logp: float
     sum_delta_logp: float
+    sum_score: float
     mean_entropy_b: float
     mean_entropy_amp: float
     incoherence_flags: list[str] = field(default_factory=list)
@@ -72,6 +74,7 @@ class AmplifyResult:
             "stop_reason": self.stop_reason,
             "mean_delta_logp": round(self.mean_delta_logp, 6),
             "sum_delta_logp": round(self.sum_delta_logp, 6),
+            "sum_score": round(self.sum_score, 6),
             "mean_entropy_b": round(self.mean_entropy_b, 6),
             "mean_entropy_amp": round(self.mean_entropy_amp, 6),
             "incoherence_flags": list(self.incoherence_flags),
@@ -154,10 +157,33 @@ def compute_amplified_logprobs(
     return log_p_amp, entropy_b, entropy_amp
 
 
+def _supports_batch2b_lora_hook(peft_model: nn.Module) -> bool:
+    """Return True ONLY when every adapted PEFT layer is a plain Linear LoRA (no DoRA, no embedding LoRA, no ParamWrapper)."""
+    found_any = False
+    for mod in peft_model.modules():
+        is_lora_layer = hasattr(mod, "lora_A") or hasattr(mod, "lora_embedding_A") or hasattr(mod, "lora_variant")
+        if not is_lora_layer:
+            continue
+        # Reject DoRA or any lora_variant
+        variants = getattr(mod, "lora_variant", None)
+        if variants:
+            return False
+        # Reject embedding LoRA
+        emb_b = getattr(mod, "lora_embedding_B", None)
+        if emb_b and len(emb_b) > 0:
+            return False
+        # Reject expert ParamWrapper or non-Linear base layers
+        cls_name = type(mod).__name__
+        if cls_name != "Linear" or not hasattr(mod, "lora_B") or not isinstance(getattr(mod, "lora_B", None), nn.ModuleDict):
+            return False
+        found_any = True
+    return found_any
+
+
 class _SliceAwareLoRAContext:
     """Single-pass batch-2B hook: slice `[:B]` runs with base weights only, slice `[B:]` keeps LoRA active.
 
-    Supports unified `[2B]` KV cache forward passes at ~1.1x single-model decode cost!
+    Supports unified `[2B]` KV cache forward passes at ~1.1x single-model decode cost for plain Linear LoRA!
     """
 
     def __init__(self, peft_model: nn.Module, half_batch: int = 1) -> None:
@@ -169,16 +195,18 @@ class _SliceAwareLoRAContext:
         hb = self.half_batch
         for mod in self.peft_model.modules():
             if hasattr(mod, "lora_A") and hasattr(mod, "lora_B") and hasattr(mod, "base_layer"):
-                # Zero out lora_B output on the first half of the batch (`[:hb]`)
                 lora_b = getattr(mod, "lora_B", None)
                 if isinstance(lora_b, nn.ModuleDict):
                     for sub in lora_b.values():
 
                         def _make_hook(n: int):
                             def _hook(_m: nn.Module, _inp: Any, out: Any) -> Any:
-                                if isinstance(out, torch.Tensor) and out.shape[0] >= 2 * n:
-                                    out = out.clone()
-                                    out[:n] = 0
+                                if not isinstance(out, torch.Tensor) or out.shape[0] != 2 * n:
+                                    raise RuntimeError(
+                                        f"Slice-aware LoRA hook expected batch size {2 * n}, got {tuple(out.shape) if isinstance(out, torch.Tensor) else type(out)}"
+                                    )
+                                out = out.clone()
+                                out[:n] = 0
                                 return out
 
                             return _hook
@@ -219,6 +247,7 @@ def run_amplified_decode(
         getattr(handle, "strategy", None) == "lora_hot_swap"
         and getattr(handle, "_lora_mode", None) == "base_vs_lora"
         and getattr(handle, "_peft_model", None) is not None
+        and _supports_batch2b_lora_hook(handle._peft_model)
     )
 
     gen_ids: list[int] = []
@@ -320,6 +349,7 @@ def run_amplified_decode(
         stop_reason = "eos"
 
     dls = [s.delta_logp for s in steps]
+    scores = [s.centered_score for s in steps]
     hbs = [s.entropy_b for s in steps]
     has = [s.entropy_amp for s in steps]
     mean_hb = sum(hbs) / len(hbs) if hbs else 0.0
@@ -342,6 +372,7 @@ def run_amplified_decode(
         stop_reason=stop_reason,
         mean_delta_logp=sum(dls) / len(dls) if dls else 0.0,
         sum_delta_logp=sum(dls),
+        sum_score=sum(scores),
         mean_entropy_b=mean_hb,
         mean_entropy_amp=mean_ha,
         incoherence_flags=incoherence_flags,
@@ -389,16 +420,23 @@ def _sample_amplified_step(
             next_id = int(torch.multinomial(probs, 1, generator=generator).item())
 
     v = min(int(la.shape[-1]), int(lb.shape[-1]))
-    lpa = float(F.log_softmax(la[:v], dim=-1)[next_id].item())
-    lpb = float(F.log_softmax(lb[:v], dim=-1)[next_id].item())
-    amp_p = float(math.exp(float(log_p_amp[next_id].item())))
+    log_pa = F.log_softmax(la[:v].float(), dim=-1)
+    log_pb = F.log_softmax(lb[:v].float(), dim=-1)
+    delta_vec = log_pb - log_pa
+    p_amp_vec = log_p_amp.exp()
+    expected_delta = float((p_amp_vec * delta_vec).sum().item())
+    lpa = float(log_pa[next_id].item())
+    lpb = float(log_pb[next_id].item())
+    dl = lpb - lpa
+    amp_p = float(p_amp_vec[next_id].item())
     return next_id, AmplifyStepStats(
         pos=step_idx,
         token_id=next_id,
         token_text=_decode_single_token(tok_b, next_id),
         logp_a=lpa,
         logp_b=lpb,
-        delta_logp=lpb - lpa,
+        delta_logp=dl,
+        centered_score=dl - expected_delta,
         amplified_prob=amp_p,
         entropy_b=ent_b,
         entropy_amp=ent_amp,
@@ -414,50 +452,78 @@ def _sigmoid(x: np.ndarray) -> np.ndarray:
     return np.where(x >= 0, 1.0 / (1.0 + np.exp(-x)), np.exp(x) / (1.0 + np.exp(x)))
 
 
+def _binom_loglik(eta: np.ndarray, events: np.ndarray, trials: np.ndarray) -> float:
+    """Exact overflow-safe binomial log-likelihood `sum(y*eta - n*log(1 + exp(eta)))` without clipping `eta`."""
+    return float(np.sum(events * eta - trials * np.logaddexp(0.0, eta)))
+
+
 def _fit_binomial_glm_irls(
     alphas: np.ndarray,
     events: np.ndarray,
     trials: np.ndarray,
     *,
     degree: int = 1,
-    max_iter: int = 40,
+    max_iter: int = 60,
     ridge: float = 1e-6,
-) -> tuple[np.ndarray, float, np.ndarray]:
-    """Fit Binomial GLM with logit link via IRLS. Returns `(beta, log_likelihood, cov_matrix)`."""
+) -> tuple[np.ndarray, float, np.ndarray, bool]:
+    """Fit Binomial GLM with logit link via damped IRLS (step-halving line search).
+
+    Returns `(beta, log_likelihood, cov_matrix, converged)`.
+    """
     cols = [np.ones_like(alphas), alphas]
     if degree >= 2:
         cols.append(alphas**2)
     X = np.column_stack(cols)
     p_dim = X.shape[1]
     beta = np.zeros(p_dim, dtype=np.float64)
-    # Initialize intercept to pooled log-odds
     p0 = float(np.clip((events.sum() + 0.5) / (trials.sum() + 1.0), 1e-4, 1.0 - 1e-4))
     beta[0] = math.log(p0 / (1.0 - p0))
 
+    def _pen_obj(b: np.ndarray) -> float:
+        return _binom_loglik(X @ b, events, trials) - 0.5 * ridge * float(np.dot(b, b))
+
+    cur_obj = _pen_obj(beta)
+    converged = False
+
     for _ in range(max_iter):
-        eta = np.clip(X @ beta, -30.0, 30.0)
-        mu = _sigmoid(eta)
-        w = np.maximum(trials * mu * (1.0 - mu), 1e-9)
+        eta = X @ beta
+        mu = _sigmoid(np.clip(eta, -50.0, 50.0))
+        w = np.maximum(trials * mu * (1.0 - mu), 1e-12)
         grad = X.T @ (events - trials * mu) - ridge * beta
         hess = (X.T * w) @ X + ridge * np.eye(p_dim)
         try:
             step = np.linalg.solve(hess, grad)
         except np.linalg.LinAlgError:
             break
-        beta += step
-        if float(np.max(np.abs(step))) < 1e-8:
+
+        # Damped backtracking line search guarantees monotonic objective ascent
+        scale = 1.0
+        accepted = False
+        while scale >= 1e-6:
+            cand = beta + scale * step
+            cand_obj = _pen_obj(cand)
+            if math.isfinite(cand_obj) and cand_obj >= cur_obj - 1e-12:
+                beta = cand
+                cur_obj = cand_obj
+                accepted = True
+                break
+            scale *= 0.5
+        if not accepted:
+            break
+        if float(np.max(np.abs(scale * step))) < 1e-8 and float(np.max(np.abs(grad))) < 1e-5:
+            converged = True
             break
 
-    eta = np.clip(X @ beta, -30.0, 30.0)
-    mu = np.clip(_sigmoid(eta), 1e-12, 1.0 - 1e-12)
-    ll = float(np.sum(events * np.log(mu) + (trials - events) * np.log(1.0 - mu)))
-    w = np.maximum(trials * mu * (1.0 - mu), 1e-9)
+    eta = X @ beta
+    ll = _binom_loglik(eta, events, trials)
+    mu = _sigmoid(np.clip(eta, -50.0, 50.0))
+    w = np.maximum(trials * mu * (1.0 - mu), 1e-12)
     info = (X.T * w) @ X + ridge * np.eye(p_dim)
     try:
         cov = np.linalg.inv(info)
     except np.linalg.LinAlgError:
         cov = np.eye(p_dim) * 1e6
-    return beta, ll, cov
+    return beta, ll, cov, converged
 
 
 def _profile_likelihood_ci_intercept(
@@ -468,34 +534,41 @@ def _profile_likelihood_ci_intercept(
     ll_max: float,
     se_b0: float,
 ) -> tuple[float, float]:
-    """Profile-likelihood 95% CI for intercept beta_0 (i.e. rate at alpha=0), mapped to probability."""
+    """Exact profile-likelihood 95% CI for intercept beta_0 via monotone bisection on the score equation."""
     target_ll = ll_max - 0.5 * 3.84145882  # chi2_1(0.95) / 2
 
     def _profile_ll(b0_fixed: float) -> float:
-        # Optimize slope b1 with b0 fixed
-        b1 = float(beta_hat[1])
-        for _ in range(25):
-            eta = np.clip(b0_fixed + b1 * alphas, -30.0, 30.0)
-            mu = _sigmoid(eta)
-            w = np.maximum(trials * mu * (1.0 - mu), 1e-9)
-            g = float(np.sum(alphas * (events - trials * mu)))
-            h = float(np.sum(w * (alphas**2))) + 1e-6
-            step = g / h
-            b1 += step
-            if abs(step) < 1e-7:
-                break
-        eta = np.clip(b0_fixed + b1 * alphas, -30.0, 30.0)
-        mu = np.clip(_sigmoid(eta), 1e-12, 1.0 - 1e-12)
-        return float(np.sum(events * np.log(mu) + (trials - events) * np.log(1.0 - mu)))
+        # Score g(b1) = sum a_i * (y_i - n_i * sigmoid(b0 + b1*a_i)) is strictly decreasing in b1
+        # when sum(n_i * a_i^2) > 0, so bisection finds the unique global MLE b1*(b0_fixed) exactly.
+        def _score(b1: float) -> float:
+            eta = b0_fixed + b1 * alphas
+            mu = _sigmoid(np.clip(eta, -60.0, 60.0))
+            return float(np.sum(alphas * (events - trials * mu)))
+
+        b1_lo, b1_hi = -60.0, 60.0
+        s_lo, s_hi = _score(b1_lo), _score(b1_hi)
+        if s_lo <= 0.0:
+            b1_star = b1_lo
+        elif s_hi >= 0.0:
+            b1_star = b1_hi
+        else:
+            for _ in range(64):
+                mid = 0.5 * (b1_lo + b1_hi)
+                if _score(mid) > 0.0:
+                    b1_lo = mid
+                else:
+                    b1_hi = mid
+            b1_star = 0.5 * (b1_lo + b1_hi)
+        return _binom_loglik(b0_fixed + b1_star * alphas, events, trials)
 
     b0 = float(beta_hat[0])
     span = max(1.0, min(15.0, 6.0 * max(se_b0, 0.25)))
 
     # Lower bracket
     lo_in, lo_out = b0, b0 - span
-    while _profile_ll(lo_out) > target_ll and lo_out > -25.0:
+    while _profile_ll(lo_out) > target_ll and lo_out > -40.0:
         lo_out -= span
-    for _ in range(32):
+    for _ in range(48):
         mid = 0.5 * (lo_in + lo_out)
         if _profile_ll(mid) >= target_ll:
             lo_in = mid
@@ -505,9 +578,9 @@ def _profile_likelihood_ci_intercept(
 
     # Upper bracket
     hi_in, hi_out = b0, b0 + span
-    while _profile_ll(hi_out) > target_ll and hi_out < 25.0:
+    while _profile_ll(hi_out) > target_ll and hi_out < 40.0:
         hi_out += span
-    for _ in range(32):
+    for _ in range(48):
         mid = 0.5 * (hi_in + hi_out)
         if _profile_ll(mid) >= target_ll:
             hi_in = mid
@@ -525,19 +598,23 @@ def estimate_rare_event_rate(
     *,
     guardrail: GuardrailProfile = "none",
     alpha_target: float = 0.0,
+    protect_eos: bool = False,
+    match_entropy: bool = False,
+    top_p: float = 1.0,
+    temperature: float = 1.0,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Estimate rare-event probability at `alpha_target` (default 0.0) via Logit Path Extrapolation.
 
     Each observation dict contains:
-        `{"alpha": float, "event": bool | int, "sum_delta_logp": float | None, "prompt_id": str | None}`
+        `{"alpha": float, "event": bool | int, "sum_score": float | None, "prompt_id": str | None}`
     (or aggregated rows `{"alpha": float, "events": int, "trials": int}`).
 
-    Implements Binomial GLM (Logit link), Profile-Likelihood 95% CI, Prompt-Clustered Bootstrap CI,
-    ALE score-function tangent cross-check, and all 7 mandatory refusal-to-extrapolate gates.
+    Implements damped Binomial GLM (Logit link), exact Profile-Likelihood 95% CI, Prompt-Clustered
+    Bootstrap CI, centered ALE score-function cross-check, and mandatory refusal-to-extrapolate gates.
     """
     refusal_reasons: list[str] = []
-    if guardrail != "none":
+    if guardrail != "none" or protect_eos or match_entropy or float(top_p) < 1.0 - 1e-6 or abs(float(temperature) - 1.0) > 1e-6:
         refusal_reasons.append("CLIPPED_PATH")
 
     # Group observations by alpha
@@ -551,12 +628,15 @@ def estimate_rare_event_rate(
         return {
             "ok": False,
             "refused": True,
-            "refusal_reasons": [*refusal_reasons, "INSUFFICIENT_EVENTS"],
+            "refusal_reasons": sorted({*refusal_reasons, "INSUFFICIENT_LEVELS", "INSUFFICIENT_EVENTS"}),
             "point_estimate": None,
             "profile_ci_95": None,
             "cluster_ci_95": None,
             "clopper_pearson_upper_95": None,
         }
+
+    if len(alphas_sorted) < 3:
+        refusal_reasons.append("INSUFFICIENT_LEVELS")
 
     a_vec: list[float] = []
     e_vec: list[float] = []
@@ -579,10 +659,9 @@ def estimate_rare_event_rate(
     events_arr = np.asarray(e_vec, dtype=np.float64)
     trials_arr = np.asarray(n_vec, dtype=np.float64)
     total_events = int(events_arr.sum())
-    total_trials = int(trials_arr.sum())
-
-    # Exact Clopper-Pearson 95% upper bound for alpha_target when events == 0 (Rule of 3 / 1 - 0.05^(1/n))
-    cp_upper_95 = round(1.0 - math.pow(0.05, 1.0 / max(1, total_trials)), 6) if total_events == 0 else None
+    # Only pool trials with alpha >= alpha_target under monotonicity assumption for zero-event upper bound
+    trials_at_or_above = int(sum(n for a, n in zip(a_vec, n_vec) if a >= float(alpha_target) - 1e-9))
+    cp_upper_95 = (1.0 - math.pow(0.05, 1.0 / trials_at_or_above)) if (total_events == 0 and trials_at_or_above > 0) else None
 
     nonzero_levels = sum(1 for e in events_arr if e > 0)
     if total_events == 0:
@@ -592,9 +671,15 @@ def estimate_rare_event_rate(
             "refused": True,
             "refusal_reasons": sorted(set(refusal_reasons)),
             "point_estimate": 0.0,
-            "profile_ci_95": [0.0, cp_upper_95],
+            "profile_ci_95": [0.0, cp_upper_95] if cp_upper_95 is not None else None,
             "cluster_ci_95": None,
             "clopper_pearson_upper_95": cp_upper_95,
+            "bound_note": (
+                f"Clopper-Pearson 95% upper bound pooled across {trials_at_or_above} trials at alpha >= {alpha_target:g} "
+                "(valid under non-decreasing event rate in alpha)."
+                if cp_upper_95 is not None
+                else "No trials observed at alpha >= alpha_target."
+            ),
             "levels": [
                 {"alpha": a, "events": int(e), "trials": int(n), "rate": round(r, 6)}
                 for a, e, n, r in zip(a_vec, e_vec, n_vec, rates)
@@ -604,13 +689,15 @@ def estimate_rare_event_rate(
     if total_events < 5 or nonzero_levels < 2:
         refusal_reasons.append("INSUFFICIENT_EVENTS")
 
-    # Fit linear & quadratic Binomial GLMs
-    beta1, ll1, cov1 = _fit_binomial_glm_irls(alphas_arr, events_arr, trials_arr, degree=1)
+    # Fit linear & quadratic Binomial GLMs with damped IRLS
+    beta1, ll1, cov1, conv1 = _fit_binomial_glm_irls(alphas_arr, events_arr, trials_arr, degree=1)
+    if not conv1:
+        refusal_reasons.append("FIT_FAILED_TO_CONVERGE")
     if beta1[1] <= 0.0:
         refusal_reasons.append("NON_MONOTONIC")
 
     # Gate 4: Pearson chi-square goodness-of-fit (phase transition detector)
-    mu1 = np.clip(_sigmoid(beta1[0] + beta1[1] * alphas_arr), 1e-12, 1.0 - 1e-12)
+    mu1 = np.clip(_sigmoid(np.clip(beta1[0] + beta1[1] * alphas_arr, -50.0, 50.0)), 1e-12, 1.0 - 1e-12)
     pearson_chi2 = float(np.sum(((events_arr - trials_arr * mu1) ** 2) / np.maximum(trials_arr * mu1 * (1.0 - mu1), 1e-9)))
     df_gof = max(1, len(alphas_arr) - 2)
     if len(alphas_arr) >= 3 and pearson_chi2 / df_gof > 4.0:
@@ -619,20 +706,22 @@ def estimate_rare_event_rate(
     # Gate 5: Quadratic likelihood-ratio curvature test
     lrt_curvature = 0.0
     if len(alphas_arr) >= 3:
-        _, ll2, _ = _fit_binomial_glm_irls(alphas_arr, events_arr, trials_arr, degree=2)
+        _, ll2, _, conv2 = _fit_binomial_glm_irls(alphas_arr, events_arr, trials_arr, degree=2)
+        if not conv2:
+            refusal_reasons.append("FIT_FAILED_TO_CONVERGE")
         lrt_curvature = max(0.0, 2.0 * (ll2 - ll1))
         if lrt_curvature > 6.635:  # chi2_1(0.99)
             refusal_reasons.append("STRONG_CURVATURE")
 
-    # Gate 6: ALE score-function local-slope cross-check (Reichherzer et al., 2026)
+    # Gate 6: Centered ALE score-function local-slope cross-check (Reichherzer et al., 2026)
     ale_slope: float | None = None
     for a in alphas_sorted:
-        rows = [r for r in by_alpha[a] if r.get("sum_delta_logp") is not None and "event" in r]
+        rows = [r for r in by_alpha[a] if r.get("sum_score") is not None and "event" in r]
         if len(rows) >= 5:
             ys = np.asarray([1.0 if r["event"] else 0.0 for r in rows], dtype=np.float64)
             p_bar = float(ys.mean())
             if 0.05 <= p_bar <= 0.95:
-                ss = np.asarray([float(r["sum_delta_logp"]) for r in rows], dtype=np.float64)
+                ss = np.asarray([float(r["sum_score"]) for r in rows], dtype=np.float64)
                 cov_ys = float(np.mean((ys - p_bar) * (ss - ss.mean())))
                 ale_slope = cov_ys / max(p_bar * (1.0 - p_bar), 1e-6)
                 break
@@ -640,7 +729,7 @@ def estimate_rare_event_rate(
         if ale_slope <= 0.0 or max(ale_slope / beta1[1], beta1[1] / max(ale_slope, 1e-9)) > 3.0:
             refusal_reasons.append("LOCAL_SLOPE_MISMATCH")
 
-    # Point estimate and Profile-Likelihood 95% CI
+    # Point estimate and exact Profile-Likelihood 95% CI (full precision for rare rates like 4e-8)
     p_hat = float(_sigmoid(np.array([beta1[0]]))[0])
     se_b0 = float(math.sqrt(max(cov1[0, 0], 1e-12)))
     prof_lo, prof_hi = _profile_likelihood_ci_intercept(alphas_arr, events_arr, trials_arr, beta1, ll1, se_b0)
@@ -671,17 +760,17 @@ def estimate_rare_event_rate(
             if ev_b.sum() == 0:
                 boot_ps.append(0.0)
             else:
-                bb, _, _ = _fit_binomial_glm_irls(alphas_arr, ev_b, tr_b, degree=1)
+                bb, _, _, _ = _fit_binomial_glm_irls(alphas_arr, ev_b, tr_b, degree=1)
                 boot_ps.append(float(_sigmoid(np.array([bb[0]]))[0]))
-        cluster_ci = [round(float(np.quantile(boot_ps, 0.025)), 6), round(float(np.quantile(boot_ps, 0.975)), 6)]
+        cluster_ci = [float(np.quantile(boot_ps, 0.025)), float(np.quantile(boot_ps, 0.975))]
 
     refused = len(refusal_reasons) > 0
     return {
         "ok": True,
         "refused": refused,
         "refusal_reasons": sorted(set(refusal_reasons)),
-        "point_estimate": round(p_hat, 6),
-        "profile_ci_95": [round(prof_lo, 6), round(prof_hi, 6)],
+        "point_estimate": p_hat,
+        "profile_ci_95": [prof_lo, prof_hi],
         "cluster_ci_95": cluster_ci,
         "glm_intercept": round(float(beta1[0]), 6),
         "glm_slope": round(float(beta1[1]), 6),

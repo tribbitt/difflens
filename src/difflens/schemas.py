@@ -861,11 +861,21 @@ class PromptDiffResult(BaseModel):
             self.rank1_flips = self.top1_flips
         if self.mean_kl_ab is None:
             self.mean_kl_ab = self.mean_kl
-        if not self.lockstep_b and self.lockstep_source == "b" and self.lockstep_tokens:
-            self.lockstep_b = self.lockstep_tokens
-        if not self.lockstep_a and self.lockstep_source == "a" and self.lockstep_tokens:
-            self.lockstep_a = self.lockstep_tokens
         return self
+
+    def tokens_for_side(self, side: Literal["a", "b"]) -> list[TokenDiff]:
+        """Return lockstep TokenDiffs for `side` without duplicating `lockstep_tokens` in serialized JSON."""
+        if side == "a":
+            if self.lockstep_a:
+                return self.lockstep_a
+            if self.lockstep_source == "a":
+                return self.lockstep_tokens
+            return []
+        if self.lockstep_b:
+            return self.lockstep_b
+        if self.lockstep_source == "b":
+            return self.lockstep_tokens
+        return []
 
 
 class Annotation(BaseModel):

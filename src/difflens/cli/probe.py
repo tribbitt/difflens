@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 import typer
 
@@ -10,8 +10,34 @@ from difflens import EXIT_USAGE_ERROR
 from difflens.cli.errors import fail, find_prompt_or_fail, load_run_or_fail, reported_errors
 from difflens.cli.output import console, emit_json
 from difflens.prompts import TOKEN_REF_RE, parse_token_ref
-from difflens.schemas import StructuredError
+from difflens.schemas import StructuredError, wrap_untrusted
 from difflens.storage import get_store
+
+_UNTRUSTED_PROBE_KEYS = frozenset(
+    {
+        "continuation_a",
+        "continuation_b",
+        "text",
+        "answer",
+        "answer_a",
+        "answer_b",
+        "prompt_text",
+        "chunk_text",
+        "forced_phrase",
+        "sample_text",
+    }
+)
+
+
+def _wrap_probe_payload(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: (wrap_untrusted(v) if k in _UNTRUSTED_PROBE_KEYS and isinstance(v, str) else _wrap_probe_payload(v))
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_wrap_probe_payload(v) for v in obj]
+    return obj
 
 
 def cmd_probe(
@@ -37,6 +63,16 @@ def cmd_probe(
         store = get_store()
         bundle = load_run_or_fail(store, run_id, json_output=json_output)
 
+        if bundle.mode == "results_diff":
+            fail(
+                StructuredError(
+                    error_code="USAGE_ERROR",
+                    message=f"Run '{run_id}' is a zero-GPU results_diff without model weights; `difflens probe` requires a local model diff run.",
+                ),
+                EXIT_USAGE_ERROR,
+                json_output=json_output,
+            )
+
         side: Literal["a", "b"] = "b"
         pos: int | None = None
         if TOKEN_REF_RE.match(target.strip()) and not any(p.prompt_id == target for p in bundle.prompts):
@@ -45,8 +81,22 @@ def cmd_probe(
             prompt_id = target
 
         pr = find_prompt_or_fail(bundle, prompt_id, json_output=json_output)
+        side_tokens = pr.tokens_for_side(side)
         if op in {"rebranch", "causal-lora", "causal-patch"} and pos is None:
-            pos = max(pr.lockstep_tokens, key=lambda t: t.kl).pos if pr.lockstep_tokens else 0
+            pos = max(side_tokens, key=lambda t: t.kl).pos if side_tokens else 0
+
+        if pos is not None:
+            comp_ids = pr.completion_token_ids_b if side == "b" else pr.completion_token_ids_a
+            max_pos = len(comp_ids) if op == "rebranch" else max(0, len(comp_ids) - 1)
+            if pos < 0 or (comp_ids and pos > max_pos):
+                fail(
+                    StructuredError(
+                        error_code="USAGE_ERROR",
+                        message=f"Token position t{pos} is out of range for prompt '{prompt_id}' side '{side}' (length {len(comp_ids)}).",
+                    ),
+                    EXIT_USAGE_ERROR,
+                    json_output=json_output,
+                )
 
         from difflens.engine.counterfactual import (
             forced_think_curve,
@@ -87,11 +137,14 @@ def cmd_probe(
             elif op == "swaps":
                 result = sparse_cross_sampling_swaps(handle, pr, swap_fraction=swap_fraction, max_new_tokens=max_tokens)
             elif op == "causal-lora":
-                if handle.strategy != "lora_hot_swap" or handle._peft_model is None:
+                if handle.strategy != "lora_hot_swap" or handle._lora_mode != "base_vs_lora":
                     fail(
                         StructuredError(
                             error_code="USAGE_ERROR",
-                            message="causal-lora requires a base-vs-LoRA run loaded in lora_hot_swap mode.",
+                            message=(
+                                "causal-lora requires a base-vs-LoRA run (Model A = base, Model B = LoRA adapter). "
+                                "For LoRA-vs-LoRA runs, use `--op causal-patch`."
+                            ),
                         ),
                         EXIT_USAGE_ERROR,
                         json_output=json_output,
@@ -99,7 +152,8 @@ def cmd_probe(
                 assert pos is not None
                 comp = pr.completion_token_ids_b if side == "b" else pr.completion_token_ids_a
                 prefix = list(pr.prompt_token_ids_b or pr.prompt_token_ids) + list(comp[:pos])
-                result = causal_lora_band_ablation(handle._peft_model, prefix, tokenizer=handle.tokenizer_b)
+                with handle.use_model("b") as peft_model:
+                    result = causal_lora_band_ablation(peft_model, prefix, tokenizer=handle.tokenizer_b)
             elif op == "causal-patch":
                 assert pos is not None
                 comp = pr.completion_token_ids_b if side == "b" else pr.completion_token_ids_a
@@ -137,7 +191,7 @@ def cmd_probe(
             handle.unload()
 
         if json_output:
-            emit_json({"ok": True, "run_id": run_id, **result})
+            emit_json({"ok": True, "run_id": run_id, **_wrap_probe_payload(result)})
         else:
             console.print(f"[bold]Probe `{op}` on {run_id}/{target}:[/bold]")
             console.print(result, markup=False)

@@ -103,6 +103,8 @@ def _invoke_diff_engine(
     on_progress: Callable[..., None],
     on_prompt_done: Callable[..., None],
     preflight: PreflightReport | None = None,
+    bidirectional: bool = True,
+    parity_mode: bool = False,
 ) -> RunBundle:
     """Instantiate and run `DiffEngine`, adapting cleanly to its constructor/run_diff signature."""
     all_kwargs: dict[str, Any] = {
@@ -119,6 +121,8 @@ def _invoke_diff_engine(
         "sequential": sequential,
         "trust_remote_code": trust_remote_code,
         "top_n_internals": top_n_internals,
+        "bidirectional": bidirectional,
+        "parity_mode": parity_mode,
         "run_id": run_id,
         "suite_source": suite_source,
         "fingerprint": fingerprint,
@@ -244,6 +248,8 @@ def run_worker_payload(
         sequential = bool(payload.get("sequential", False))
         trust_remote_code = bool(payload.get("trust_remote_code", False))
         top_n_internals = int(payload.get("top_n_internals", 5))
+        bidirectional = bool(payload.get("bidirectional", True))
+        parity_mode = bool(payload.get("parity_mode", False))
         suite_source = str(payload.get("suite_source") or "smoke_pack")
         fingerprint = payload.get("fingerprint")
 
@@ -294,6 +300,8 @@ def run_worker_payload(
             sequential=sequential,
             trust_remote_code=trust_remote_code,
             top_n_internals=top_n_internals,
+            bidirectional=bidirectional,
+            parity_mode=parity_mode,
             run_id=run_id,
             suite_source=suite_source,
             fingerprint=fingerprint,

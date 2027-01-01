@@ -262,7 +262,7 @@ def _compute_job_fingerprint(
 
     eff_thresholds = thresholds if thresholds is not None else ThresholdConfig.model_validate(params.get("thresholds") or {})
     prompts_payload = [p.model_dump(mode="json") for p in prompts]
-    extra = {
+    extra: dict[str, Any] = {
         "sequential": bool(params.get("sequential", False)),
         "top_n_internals": int(params.get("top_n_internals", 5)),
         "trust_remote_code": bool(params.get("trust_remote_code", False)),
@@ -271,6 +271,11 @@ def _compute_job_fingerprint(
         "base_model_b": ref_b.base_model,
         "thresholds": eff_thresholds.model_dump(mode="json"),
     }
+    # Only include non-default v2 flags so default v1 fingerprints stay bit-identical.
+    if not bool(params.get("bidirectional", True)):
+        extra["bidirectional"] = False
+    if bool(params.get("parity_mode", False)):
+        extra["parity_mode"] = True
     return compute_run_fingerprint(
         fp_a=fp_a,
         fp_b=fp_b,
@@ -373,6 +378,9 @@ def start_async_diff_job(params: dict[str, Any], store: RunStore | None = None) 
         "sequential": bool(params.get("sequential", False)),
         "trust_remote_code": bool(params.get("trust_remote_code", False)),
         "top_n_internals": int(params.get("top_n_internals", 5)),
+        "bidirectional": bool(params.get("bidirectional", True)),
+        "parity_mode": bool(params.get("parity_mode", False)),
+        "with_weights": bool(params.get("with_weights", False)),
         "skip_preflight": bool(params.get("skip_preflight", False)),
         "python_path": params.get("python_path"),
     }
@@ -607,6 +615,9 @@ class _JobSpec:
     sequential: bool
     trust_remote_code: bool
     top_n_internals: int
+    bidirectional: bool = True
+    parity_mode: bool = False
+    with_weights: bool = False
 
 
 def _complete_empty_prompt_job(
@@ -776,6 +787,8 @@ def _run_remote_job_step(
         "trust_remote_code": spec.trust_remote_code,
         "top_n_internals": spec.top_n_internals,
         "suite_source": spec.suite_source,
+        "bidirectional": spec.bidirectional,
+        "parity_mode": spec.parity_mode,
     }
     return run_remote_diff_job(
         exec_host,
@@ -883,6 +896,8 @@ def _run_local_job_step(
             suite_source=spec.suite_source,
             fingerprint=bundle.fingerprint,
             preflight=preflight_report,
+            bidirectional=spec.bidirectional,
+            parity_mode=spec.parity_mode,
             on_progress=_on_progress,
             on_prompt_done=_on_prompt_done,
         )
@@ -943,6 +958,14 @@ def _finalize_job_bundle(
         total_prompts=len(spec.prompts) or len(final_bundle.prompts),
     )
     final_bundle.worker_pid = os.getpid()
+    if spec.with_weights and not final_bundle.has_weights_diff and spec.ref_a.kind == "local" and spec.ref_b.kind == "local":
+        try:
+            from difflens.weights import diff_weights
+
+            final_bundle.weights_diff = diff_weights(spec.ref_a.path, spec.ref_b.path)
+            final_bundle.has_weights_diff = True
+        except Exception:
+            pass
     store.save_run(final_bundle)
     return store.score_rule_measures(run_id)
 
@@ -1005,6 +1028,9 @@ def execute_job(run_id: str, home: str | Path | None = None) -> RunBundle:
         sequential=bool(params.get("sequential", False)),
         trust_remote_code=bool(params.get("trust_remote_code", False)),
         top_n_internals=int(params.get("top_n_internals", 5)),
+        bidirectional=bool(params.get("bidirectional", True)),
+        parity_mode=bool(params.get("parity_mode", False)),
+        with_weights=bool(params.get("with_weights", False)),
     )
 
     if len(spec.prompts) == 0:

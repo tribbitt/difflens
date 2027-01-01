@@ -10,7 +10,6 @@ from rich.table import Table
 from difflens.cli.errors import load_run_or_fail, reported_errors
 from difflens.cli.output import console, emit_json
 from difflens.storage import get_store
-from difflens.weights import diff_checkpoint_trajectory, diff_weights
 
 
 def cmd_weights(
@@ -25,6 +24,8 @@ def cmd_weights(
 ) -> None:
     """Zero-GPU streaming safetensors & exact LoRA QR-SVD weight diff (works up to 671B+ FP8)."""
     with reported_errors(json_output=json_output):
+        from difflens.weights import diff_checkpoint_trajectory, diff_weights
+
         if more:
             result = diff_checkpoint_trajectory([ckpt_a, ckpt_b, *more])
         else:

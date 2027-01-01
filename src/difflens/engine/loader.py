@@ -509,6 +509,16 @@ def _peft_load_adapter_verified(
     return load_result
 
 
+def _source_has_quantization_config(source: str) -> bool:
+    """Detect whether a local checkpoint config.json declares a quantization_config."""
+    p = Path(source)
+    if p.is_dir():
+        cfg = read_json_if_exists(p / "config.json")
+        if isinstance(cfg, dict) and cfg.get("quantization_config"):
+            return True
+    return False
+
+
 def _from_pretrained_causal_lm(
     source: str,
     *,
@@ -564,6 +574,7 @@ def _load_single_model(
     device: torch.device,
     dtype: torch.dtype,
     trust_remote_code: bool = False,
+    device_map: str | dict[str, Any] | None = None,
 ) -> nn.Module:
     """Load a full causal LM or a PEFT LoRA-wrapped causal LM onto `device`."""
     if _is_lora_ref(ref):
@@ -573,11 +584,13 @@ def _load_single_model(
                 f"LoRA checkpoint '{ref.raw}' does not specify base_model_name_or_path; pass an explicit base_model."
             )
         base_rev = _resolve_lora_base_revision(ref)
+        eff_dm = device_map or ({"": str(device)} if _source_has_quantization_config(base_src) else None)
         base_model = _from_pretrained_causal_lm(
             base_src,
             dtype=dtype,
             revision=base_rev,
             trust_remote_code=trust_remote_code,
+            device_map=eff_dm,
         )
         model = _peft_from_pretrained_verified(
             base_model,
@@ -587,11 +600,13 @@ def _load_single_model(
         )
         return _prepare_eval_model(model, device)
 
+    eff_dm = device_map or ({"": str(device)} if _source_has_quantization_config(ref.path) else None)
     model = _from_pretrained_causal_lm(
         ref.path,
         dtype=dtype,
         revision=ref.revision,
         trust_remote_code=trust_remote_code,
+        device_map=eff_dm,
     )
     return _prepare_eval_model(model, device)
 

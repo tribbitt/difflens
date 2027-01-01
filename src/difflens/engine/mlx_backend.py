@@ -84,17 +84,40 @@ class MlxDiffEngine:
         tokenizer: Any,
         prompt_text: str,
         sampling: SamplingConfig,
+        *,
+        sample_idx: int = 0,
     ) -> tuple[str, list[int], Literal["eos", "max_tokens", "loop", "unknown"]]:
-        _, mlx_lm = _require_mlx()
-        kwargs: dict[str, Any] = {
-            "max_tokens": int(sampling.max_new_tokens),
-            "temp": float(sampling.temperature) if sampling.mode == "sampled" else 0.0,
-        }
+        mx, mlx_lm = _require_mlx()
+        from mlx_lm.sample_utils import make_sampler  # type: ignore[import-not-found]
+
         if sampling.mode == "sampled":
-            kwargs["top_p"] = float(sampling.top_p)
-        text = str(mlx_lm.generate(model, tokenizer, prompt=prompt_text, **kwargs))
-        tok_ids = [int(t) for t in tokenizer.encode(text, add_special_tokens=False)]
-        hit_limit = len(tok_ids) >= sampling.max_new_tokens
+            mx.random.seed(int(sampling.seed) + int(sample_idx))
+            sampler = make_sampler(
+                temp=max(float(sampling.temperature), 1e-5),
+                top_p=float(sampling.top_p),
+                top_k=int(sampling.top_k) if sampling.top_k is not None else 0,
+                min_p=float(sampling.min_p) if sampling.min_p is not None else 0.0,
+            )
+        else:
+            sampler = make_sampler(temp=0.0)
+
+        tok_ids: list[int] = []
+        text_parts: list[str] = []
+        finish_reason: str | None = None
+        for resp in mlx_lm.stream_generate(
+            model,
+            tokenizer,
+            prompt=prompt_text,
+            max_tokens=int(sampling.max_new_tokens),
+            sampler=sampler,
+        ):
+            tok_ids.append(int(resp.token))
+            text_parts.append(str(resp.text))
+            if getattr(resp, "finish_reason", None):
+                finish_reason = str(resp.finish_reason)
+
+        text = "".join(text_parts)
+        hit_limit = finish_reason == "length" or (finish_reason != "stop" and len(tok_ids) >= sampling.max_new_tokens)
         if detect_loop(text, hit_token_limit=hit_limit):
             stop: Literal["eos", "max_tokens", "loop", "unknown"] = "loop"
         elif hit_limit:
@@ -139,14 +162,19 @@ class MlxDiffEngine:
         t0 = time.monotonic()
         started_at = utcnow_iso()
 
+        from difflens.engine.loader import render_prompt
+
+        k_samples = max(1, int(sampling.k)) if sampling.mode == "sampled" else 1
         results: list[PromptDiffResult] = []
         for item in prompts:
             text_prompt = item.display_prompt()
-            ids_a = [int(t) for t in self._tok_a.encode(text_prompt)]
-            ids_b = [int(t) for t in self._tok_b.encode(text_prompt)]
+            ra, ids_a = render_prompt(self._tok_a, item)
+            rb, ids_b = render_prompt(self._tok_b, item)
 
-            text_a, comp_a, stop_a = self._generate_one(self._model_a, self._tok_a, text_prompt, sampling)
-            text_b, comp_b, stop_b = self._generate_one(self._model_b, self._tok_b, text_prompt, sampling)
+            outs_a = [self._generate_one(self._model_a, self._tok_a, ra, sampling, sample_idx=i) for i in range(k_samples)]
+            outs_b = [self._generate_one(self._model_b, self._tok_b, rb, sampling, sample_idx=i) for i in range(k_samples)]
+            text_a, comp_a, stop_a = outs_a[0]
+            text_b, comp_b, stop_b = outs_b[0]
 
             checks_a, passed_a = evaluate_checks(item.checks, text_a, stop_a)
             checks_b, passed_b = evaluate_checks(item.checks, text_b, stop_b)

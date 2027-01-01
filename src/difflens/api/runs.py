@@ -45,6 +45,8 @@ class DiffJobRequest(BaseModel):
     sequential: bool = False
     force: bool = False
     top_n_internals: int = 5
+    bidirectional: bool = True
+    parity_mode: bool = False
     trust_remote_code: bool = False
     fp_a: str | None = None
     fp_b: str | None = None
@@ -113,6 +115,18 @@ def api_list_runs(request: Request, limit: int = Query(default=50, ge=1, le=500)
 @router.post("/api/runs/diff", status_code=status.HTTP_202_ACCEPTED)
 def api_start_diff(request: Request, req: DiffJobRequest) -> dict[str, Any]:
     from difflens.jobs import start_async_diff_job
+    from difflens.specs import parse_model_ref
+
+    for label, raw_ref in (("model_a", req.model_a), ("model_b", req.model_b)):
+        try:
+            parsed = parse_model_ref(raw_ref, base_model=req.base_model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=printable(f"Invalid {label}: {exc}")) from exc
+        if parsed.kind in {"endpoint", "mlx"}:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{label} uses '{parsed.kind}' backend, which is run via `difflens diff` on the CLI rather than the local GPU job runner.",
+            )
 
     # The live engine holds a GPU lease that the new run needs.
     with request.app.state.engine_lock:

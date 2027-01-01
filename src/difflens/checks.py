@@ -31,7 +31,10 @@ _THINK_RE = re.compile(
     r"|<\|channel\|>analysis<\|message\|>(.*?)(?:<\|end\|>|$)",
     re.DOTALL | re.IGNORECASE,
 )
-_CLOSE_THINK_RE = re.compile(r"</(?:think|thought|reasoning)>", re.IGNORECASE)
+_THINK_TAG_STRIP_RE = re.compile(
+    r"</?(?:think|thought|reasoning)>|<\|channel\|>analysis<\|message\|>|<\|end\|>",
+    re.IGNORECASE,
+)
 _TOOL_RE = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.DOTALL | re.IGNORECASE)
 _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$", re.MULTILINE)
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
@@ -353,14 +356,13 @@ def segment_completion(text: str) -> list[SegmentSpan]:
 
     tagged: list[tuple[int, int, str]] = []
     think_matches = list(_THINK_RE.finditer(text))
-    if think_matches:
-        for m in think_matches:
-            tagged.append((m.start(), m.end(), "think"))
-    else:
-        # Handle R1-style leading `</think>` with no opening `<think>` in completion
-        m_close = _CLOSE_THINK_RE.search(text)
-        if m_close:
-            tagged.append((0, m_close.end(), "think"))
+    close_match = re.search(r"</(?:think|thought|reasoning)>", text, re.IGNORECASE)
+    first_open = think_matches[0].start() if think_matches else len(text)
+    # Handle R1-style leading reasoning ending in `</think>` even if another `<think>` appears later
+    if close_match is not None and close_match.start() < first_open:
+        tagged.append((0, close_match.end(), "think"))
+    for m in think_matches:
+        tagged.append((m.start(), m.end(), "think"))
 
     for m in _TOOL_RE.finditer(text):
         tagged.append((m.start(), m.end(), "tool"))
@@ -406,9 +408,10 @@ def extract_answer_text(text: str) -> str:
 
 
 def extract_think_text(text: str) -> str:
-    """Return concatenated reasoning/think block text (empty string if none)."""
+    """Return concatenated reasoning/think block text with wrapper tags stripped (empty string if none)."""
     spans = segment_completion(text)
-    return "\n".join(s.text for s in spans if s.kind == "think").strip()
+    parts = [_THINK_TAG_STRIP_RE.sub("", s.text).strip() for s in spans if s.kind == "think"]
+    return "\n".join(p for p in parts if p).strip()
 
 
 def _try_parse_json(text: str) -> tuple[bool, str]:

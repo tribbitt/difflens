@@ -329,8 +329,8 @@ def test_sharded_v2_storage_and_api_routes(tmp_path: Path) -> None:
     assert raw_manifest["storage_layout"] == "sharded_v2"
     assert raw_manifest["prompts"] == []
     assert len(raw_manifest["prompt_index"]) == 4
-    assert (store.prompt_shards_dir("run_v2_shard") / "0000.json.gz").is_file()
-    assert (store.rollouts_shards_dir("run_v2_shard") / "0000.jsonl").is_file()
+    assert list(store.prompt_shards_dir("run_v2_shard").glob("0000.*.json.gz"))
+    assert list(store.rollouts_shards_dir("run_v2_shard").glob("0000.*.jsonl"))
     assert store.metrics_file("run_v2_shard").is_file()
 
     # Diversity summary computed cleanly
@@ -444,9 +444,10 @@ def test_real_tiny_engine_bidirectional_prefill_amplify_probes_and_whitebox(
         assert bundle.summary.divergences.total_tokens_scored > 0
         assert len(bundle.prompt_index) == 2
         pr = bundle.prompts[0]
-        assert len(pr.lockstep_b) > 0
-        assert len(pr.lockstep_a) > 0
-        assert pr.lockstep_b[0].top_k_union
+        assert len(pr.tokens_for_side("b")) > 0
+        assert len(pr.tokens_for_side("a")) > 0
+        assert pr.lockstep_b == []  # Not duplicated onto the wire when lockstep_source == "b"
+        assert pr.tokens_for_side("b")[0].top_k_union
 
         # Prefill-only diff (zero decode)
         pre_bundle = eng.run_prefill_diff([(prompts[0], "hello alpha beta", None)])
@@ -612,3 +613,444 @@ def test_endpoint_topk_step_diffs_and_cli_commands(
     res_help = runner.invoke(cli_mod.app, ["metric", "--help"])
     assert res_help.exit_code == 0
     assert "add" in res_help.output
+
+
+# ---------------------------------------------------------------------------
+# 7. Opus Audit Regression Tests (Math, Systems, Storage, Security & CLI)
+# ---------------------------------------------------------------------------
+
+
+def test_topk_bounds_stress_uncorrelated_small_k_and_extra_tokens() -> None:
+    """Zero bound violations across 300 uncorrelated pairs, small K, extra scored tokens, and partial cross-fill."""
+    rng = np.random.default_rng(2027)
+    vocab = 64
+    for trial in range(300):
+        k = int(rng.choice([2, 3, 5]))
+        la = rng.normal(0.0, 2.5, size=vocab)
+        lb = rng.normal(0.0, 2.5, size=vocab)  # Independent / uncorrelated!
+        log_pa = la - np.log(np.sum(np.exp(la - la.max()))) - la.max()
+        log_pb = lb - np.log(np.sum(np.exp(lb - lb.max()))) - lb.max()
+        pa, pb = np.exp(log_pa), np.exp(log_pb)
+
+        true_ha = float(-np.sum(pa * log_pa))
+        true_hb = float(-np.sum(pb * log_pb))
+        true_kl_ab = float(np.sum(pa * (log_pa - log_pb)))
+        true_kl_ba = float(np.sum(pb * (log_pb - log_pa)))
+        m = 0.5 * (pa + pb)
+        true_js = float(0.5 * (np.sum(pa * np.log(pa / m)) + np.sum(pb * np.log(pb / m))))
+        true_tv = float(0.5 * np.sum(np.abs(pa - pb)))
+
+        top_a = np.argsort(-pa)[:k]
+        top_b = np.argsort(-pb)[:k]
+        # Add a tiny-probability scored token (outside top-K!) just like vLLM/SGLang does
+        extra_tok = int(np.argmin(pa))
+        dict_a = {int(i): float(log_pa[i]) for i in top_a}
+        dict_b = {int(i): float(log_pb[i]) for i in top_b}
+        dict_a[extra_tok] = float(log_pa[extra_tok])
+        dict_b[extra_tok] = float(log_pb[extra_tok])
+
+        b = compute_topk_bounds(
+            dict_a,
+            dict_b,
+            vocab_size=vocab,
+            cross_filled=(trial % 2 == 1),  # Even if server claimed cross_filled with missing entries!
+            top_k=k,
+        )
+        assert b["entropy_a_lower"] - 1e-4 <= true_ha <= b["entropy_a_upper"] + 1e-4
+        assert b["entropy_b_lower"] - 1e-4 <= true_hb <= b["entropy_b_upper"] + 1e-4
+        assert b["kl_ab_lower"] <= true_kl_ab + 1e-4
+        assert b["kl_ba_lower"] <= true_kl_ba + 1e-4
+        assert b["js_lower"] - 1e-4 <= true_js <= b["js_upper"] + 1e-4
+        assert b["tv_lower"] - 1e-4 <= true_tv <= b["tv_upper"] + 1e-4
+
+
+def test_lpe_saturated_profile_ci_centered_ale_and_refusal_gates() -> None:
+    """Profile CI bisection, centered ALE score, 2-level refusal, clipped-path flags, and unrounded rare rates."""
+    # Opus R1 P0 #4 saturated data: true upper CI ~0.0227 (old Newton gave 0.0031)
+    sat_obs = [
+        {"alpha": 0.5, "events": 0, "trials": 20},
+        {"alpha": 3.0, "events": 9, "trials": 20},
+        {"alpha": 3.5, "events": 16, "trials": 20},
+        {"alpha": 4.0, "events": 18, "trials": 20},
+    ]
+    rep_sat = estimate_rare_event_rate(sat_obs, guardrail="none")
+    assert rep_sat["profile_ci_95"] is not None
+    assert rep_sat["profile_ci_95"][1] > 0.015
+
+    # Two alpha levels MUST refuse with INSUFFICIENT_LEVELS
+    two_lvl = [
+        {"alpha": 1.0, "events": 5, "trials": 50},
+        {"alpha": 2.0, "events": 25, "trials": 50},
+    ]
+    rep_two = estimate_rare_event_rate(two_lvl, guardrail="none")
+    assert rep_two["refused"] is True
+    assert "INSUFFICIENT_LEVELS" in rep_two["refusal_reasons"]
+
+    # Hidden exponential-family violations (`protect_eos`, `match_entropy`, `top_p < 1`) MUST refuse with CLIPPED_PATH
+    for kw in ({"protect_eos": True}, {"match_entropy": True}, {"top_p": 0.9}, {"temperature": 0.7}):
+        rep_clip = estimate_rare_event_rate(sat_obs, guardrail="none", **kw)  # type: ignore[arg-type]
+        assert rep_clip["refused"] is True
+        assert "CLIPPED_PATH" in rep_clip["refusal_reasons"]
+
+    # Zero-event upper bound ignores trials below alpha_target
+    zero_below = [
+        {"alpha": -1.0, "events": 0, "trials": 1000},
+        {"alpha": 0.5, "events": 0, "trials": 20},
+        {"alpha": 1.0, "events": 0, "trials": 20},
+    ]
+    rep_zb = estimate_rare_event_rate(zero_below, alpha_target=0.0, guardrail="none")
+    assert rep_zb["refused"] is True and "BOUND_ONLY" in rep_zb["refusal_reasons"]
+    # With only 40 eligible trials (not 1040!), 95% Clopper-Pearson upper bound = 1 - 0.05^(1/40) ~ 0.072
+    assert rep_zb["clopper_pearson_upper_95"] > 0.05
+
+
+def test_stats_exact_wilcoxon_ties_bca_symmetry_and_perfect_tie() -> None:
+    from difflens.measures import recompute_measure_summary
+    from difflens.schemas import Measure, MeasureValue
+
+    # Exact Wilcoxon with ties: 5 identical +1 deltas -> p = 2 * (1/2)^5 = 0.0625 (never < 0.05!)
+    assert abs(wilcoxon_signed_rank_pvalue([1.0, 1.0, 1.0, 1.0, 1.0]) - 0.0625) < 1e-9
+
+    # Mirror symmetry A <-> B on 40 prompts (15 improved, 5 worse vs 5 improved, 15 worse)
+    prompts = [PromptDiffResult(prompt_id=f"p{i}", prompt_text="q") for i in range(40)]
+    m_pos = Measure(name="m", kind="number", better="higher")
+    m_neg = Measure(name="m", kind="number", better="higher")
+    for i in range(40):
+        va, vb = (0.0, 1.0) if i < 15 else ((1.0, 0.0) if i < 20 else (0.0, 0.0))
+        m_pos.values[f"p{i}"] = MeasureValue(a=va, b=vb, change="better" if vb > va else ("worse" if vb < va else "same"))
+        m_neg.values[f"p{i}"] = MeasureValue(a=vb, b=va, change="better" if va > vb else ("worse" if va < vb else "same"))
+    recompute_measure_summary(m_pos, prompts)
+    recompute_measure_summary(m_neg, prompts)
+    assert abs((m_pos.summary.p_value or 0.0) - (m_neg.summary.p_value or 0.0)) < 1e-9
+    assert (m_pos.summary.verdict, m_neg.summary.verdict) in {("better", "worse"), ("leaning_better", "leaning_worse")}
+
+    # Perfect tie (3 improved, 3 worse, delta=0) -> "unchanged"
+    m_tie = Measure(name="tie", kind="number", better="higher")
+    for i in range(6):
+        va, vb = (0.0, 1.0) if i < 3 else (1.0, 0.0)
+        m_tie.values[f"p{i}"] = MeasureValue(a=va, b=vb, change="better" if vb > va else "worse")
+    recompute_measure_summary(m_tie, prompts[:6])
+    assert m_tie.summary.verdict == "unchanged"
+
+
+def test_forensics_loop_resistance_nmf_scale_and_think_tags() -> None:
+    from difflens.checks import extract_think_text
+    from difflens.forensics import compute_diff_mining_nmf, compute_shift_ledger
+
+    # Think-tag stripping: empty <think>\n\n</think> has 0 words, not 2
+    assert extract_think_text("<think>\n\n</think>Final answer") == ""
+    assert extract_think_text("<think>one two</think>Done").split() == ["one", "two"]
+    # R1 leading </think> before a later <think> must NOT leak leading reasoning into answer
+    spans = segment_completion("step one</think>Answer<think>extra</think>")
+    assert spans[0].kind == "think" and "step one" in spans[0].text
+
+    # One looping answer in B must NOT fill phrase ledger with false suppressions
+    prompts = [
+        PromptDiffResult(
+            prompt_id=f"p{i}",
+            prompt_text="q",
+            text_a="clean factual answer with clear wording",
+            text_b="clean factual answer with clear wording",
+        )
+        for i in range(20)
+    ]
+    prompts.append(
+        PromptDiffResult(
+            prompt_id="p_loop",
+            prompt_text="q",
+            text_a="short answer",
+            text_b=("loop spam token " * 200).strip(),
+        )
+    )
+    ledger = compute_shift_ledger(prompts)
+    assert all("clean factual" not in e.ngram for e in ledger.suppressed_ngrams)
+
+    # NMF invariance at 0.01x scale
+    from difflens.schemas import TokenDiff, TopKUnionItem
+
+    nmf_prompts = []
+    for i in range(12):
+        grp = i % 3
+        toks = [
+            TokenDiff(
+                pos=j,
+                token_id=grp * 10 + j,
+                token_text=f"tok_{grp}_{j}",
+                kl=0.01,
+                delta_logp_sampled=0.01,
+                prob_a=0.40,
+                prob_b=0.41,
+                top1_id_a=grp * 10 + j,
+                top1_text_a=f"tok_{grp}_{j}",
+                top1_prob_a=0.40,
+                top1_id_b=grp * 10 + j,
+                top1_text_b=f"tok_{grp}_{j}",
+                top1_prob_b=0.41,
+                top_k_union=[TopKUnionItem(token_id=grp * 10 + j, token_text=f"tok_{grp}_{j}", prob_a=0.40, prob_b=0.41)],
+            )
+            for j in range(4)
+        ]
+        nmf_prompts.append(PromptDiffResult(prompt_id=f"p{i}", prompt_text="q", lockstep_tokens=toks))
+    factors = compute_diff_mining_nmf(nmf_prompts, k_factors=3)
+    assert len(factors) == 3
+    assert all(len(f.top_tokens) >= 3 for f in factors)
+
+
+def test_fp8_multi_tile_block_scale_and_cross_shard_lookup(tmp_path: Path) -> None:
+    """FP8 tensor > 8192 rows with weight_scale_inv in a separate shard matches its dequantized bf16 copy."""
+    from safetensors.torch import save_file
+
+    dir_fp8 = tmp_path / "m_fp8"
+    dir_bf16 = tmp_path / "m_bf16"
+    dir_fp8.mkdir()
+    dir_bf16.mkdir()
+
+    rows, cols = 10240, 128  # > 8192 rows -> multiple tiles
+    block = 128
+    # Build positive-range fp8 values + distinct scale per 128-row block
+    rng = torch.Generator().manual_seed(7)
+    base_fp8 = (torch.rand((rows, cols), generator=rng) * 2.0 - 1.0).to(torch.float8_e4m3fn)
+    scale = torch.linspace(0.5, 2.5, rows // block, dtype=torch.float32).view(rows // block, 1)
+    dequant = (base_fp8.to(torch.float32) * scale.repeat_interleave(block, dim=0)).to(torch.bfloat16)
+
+    # Put weight and weight_scale_inv in DIFFERENT shards!
+    save_file({"model.layers.0.mlp.up_proj.weight": base_fp8}, str(dir_fp8 / "model-00001-of-00002.safetensors"))
+    save_file(
+        {"model.layers.0.mlp.up_proj.weight_scale_inv": scale},
+        str(dir_fp8 / "model-00002-of-00002.safetensors"),
+    )
+    (dir_fp8 / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.layers.0.mlp.up_proj.weight": "model-00001-of-00002.safetensors",
+                    "model.layers.0.mlp.up_proj.weight_scale_inv": "model-00002-of-00002.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    save_file({"model.layers.0.mlp.up_proj.weight": dequant}, str(dir_bf16 / "model.safetensors"))
+
+    res = diff_weights(dir_fp8, dir_bf16)
+    assert res["tensors_compared"] == 1
+    assert res["top_modules"][0]["rel_delta"] < 1e-2
+
+
+def test_storage_security_live_nonfinite_weights_export_and_api_400(tmp_path: Path) -> None:
+    from difflens.schemas import RunProgress, TokenInternals
+
+    store = RunStore(home=tmp_path / "home")
+    bundle = RunBundle(
+        run_id="run_sec",
+        fingerprint="fp_sec",
+        status="completed",
+        model_a=ModelRef(raw="/a", kind="local", path="/a"),
+        model_b=ModelRef(raw="/b", kind="local", path="/b"),
+        prompts=[
+            PromptDiffResult(
+                prompt_id="p1",
+                prompt_text="hi",
+                text_a="a",
+                text_b="b",
+                internals={
+                    "p1.b.t0": TokenInternals(
+                        prompt_id="p1",
+                        token_pos=0,
+                        side="b",
+                        token_ref="p1.b.t0",
+                        token_a_id=1,
+                        token_a_text="a",
+                        token_b_id=2,
+                        token_b_text="b",
+                    )
+                },
+            )
+        ],
+    )
+    store.save_run(bundle)
+    store.save_weights_diff("run_sec", {"mode": "test", "tensors_compared": 1})
+
+    # Re-saving an already-inline token must NOT double-count cached_internals_count
+    store.save_token_internals("run_sec", "p1", "p1.b.t0", bundle.prompts[0].internals["p1.b.t0"])
+    man = store.load_manifest("run_sec")
+    assert man["prompt_index"][0]["cached_internals_count"] == 1
+
+    # Export preserves weights_diff; import strips hostile rollouts_ref / shard_file
+    exp_path = store.export_bundle("run_sec", tmp_path / "exp.difflens")
+    exp_raw = json.loads(exp_path.read_text(encoding="utf-8"))
+    assert exp_raw["weights_diff"] == {"mode": "test", "tensors_compared": 1}
+    exp_raw["run_id"] = "run_sec_imp"
+    exp_raw["prompts"][0]["rollouts_ref"] = "/etc/passwd"
+    evil_path = tmp_path / "evil.difflens"
+    evil_path.write_text(json.dumps(exp_raw), encoding="utf-8")
+    imported = store.import_bundle(evil_path)
+    assert imported.prompts[0].rollouts_ref is None
+    with pytest.raises(ValueError):
+        store._safe_run_subpath("run_sec_imp", "/etc/passwd")
+    with pytest.raises(ValueError):
+        store._safe_run_subpath("run_sec_imp", "../../escape.jsonl")
+
+    # save_weights_diff on non-existent run raises FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        store.save_weights_diff("run_does_not_exist", {"mode": "x"})
+
+    # Live run with non-finite prompt: /manifest and /search return 200 (not 400!)
+    live_bundle = RunBundle(
+        run_id="run_live_nf",
+        fingerprint="fp_live_nf",
+        status="running",
+        model_a=ModelRef(raw="/a", kind="local", path="/a"),
+        model_b=ModelRef(raw="/b", kind="local", path="/b"),
+    )
+    store.save_run(live_bundle)
+    nf_prompt = PromptDiffResult(prompt_id="nf1", prompt_text="test nf", has_non_finite_logits=True, mean_kl=float("nan"))
+    store.update_progress("run_live_nf", RunProgress(stage="running", completed_prompts=1, total_prompts=2), nf_prompt)
+
+    app = create_app(store=store, auth_token="tok")
+    client = TestClient(app)
+    hdrs = {"X-DiffLens-Token": "tok"}
+    assert client.get("/api/runs/run_live_nf/manifest", headers=hdrs).status_code == 200
+    assert client.get("/api/runs/run_live_nf/search?q=nf", headers=hdrs).status_code == 200
+    # Invalid run_id returns 400 (not 500!) on prompt and rollouts endpoints
+    assert client.get("/api/runs/a..b/prompts/p1", headers=hdrs).status_code == 400
+    assert client.get("/api/runs/a..b/prompts/p1/rollouts", headers=hdrs).status_code == 400
+
+
+def test_results_diff_graded_score_and_importers_security(tmp_path: Path) -> None:
+    # Graded 1-5 scores containing 1 and 0 must NOT trigger pass->fail binarization
+    fa = tmp_path / "ga.jsonl"
+    fb = tmp_path / "gb.jsonl"
+    fa.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "1", "prompt": "p1", "output": "a1", "score": 1, "scores": {"rubric": 2.5}}),
+                json.dumps({"id": "2", "prompt": "p2", "output": "a2", "score": 4, "scores": {"rubric": 4.0}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fb.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "1", "prompt": "p1", "output": "b1", "score": 0, "scores": {"rubric": 3.5}}),
+                json.dumps({"id": "2", "prompt": "p2", "output": "b2", "score": 5, "scores": {"rubric": 4.5}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    bundle = run_results_diff(fa, fb)
+    assert all(p.passed_a is None and p.passed_b is None for p in bundle.prompts)
+    metric_names = {m.name for m in bundle.measures}
+    assert {"score", "rubric"} <= metric_names
+
+    # GRPO rollouts without IDs grouped by prompt text, chat messages preserved, ID 0 preserved
+    grpo = tmp_path / "grpo_noid.jsonl"
+    grpo.write_text(
+        "\n".join(
+            [
+                json.dumps({"prompt": [{"role": "user", "content": "Hi"}], "completion": "A1", "reward": 1.0}),
+                json.dumps({"prompt": [{"role": "user", "content": "Hi"}], "completion": "A2", "reward": 0.0}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fmt, recs = import_eval_artifact(grpo)
+    assert fmt == "grpo_rollout" and len(recs) == 1
+    assert len(recs[0].samples) == 2
+    assert recs[0].messages == [{"role": "user", "content": "Hi"}]
+
+    # lm-eval dedup preserves distinct tasks with same doc_id=0
+    lme = tmp_path / "lme_multi.jsonl"
+    lme.write_text(
+        "\n".join(
+            [
+                json.dumps({"task": "t1", "doc_id": 0, "doc": {"question": "q1"}, "filtered_resps": ["a"], "acc": 1.0}),
+                json.dumps({"task": "t2", "doc_id": 0, "doc": {"question": "q2"}, "filtered_resps": ["b"], "acc": 0.0}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _, recs_lme = import_eval_artifact(lme)
+    assert len(recs_lme) == 2
+
+    # Inspect AI ZIP bomb guard rejects >50MB entry before reading
+    bomb = tmp_path / "bomb.eval"
+    with zipfile.ZipFile(bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("samples/huge.json", " " * (51 * 1024 * 1024))
+    with pytest.raises(ValueError, match="limit"):
+        import_eval_artifact(bomb)
+
+
+def test_cli_v2_guards_side_a_show_and_wrap_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from difflens.cli.output import wrap_bundle
+    from difflens.schemas import TokenDiff, TopKUnionItem
+
+    monkeypatch.setenv("DIFFLENS_HOME", str(tmp_path / "h"))
+    store = RunStore(home=tmp_path / "h")
+    td_a = TokenDiff(
+        pos=0,
+        token_id=1,
+        token_text="hello",
+        kl=0.5,
+        prob_a=0.7,
+        prob_b=0.2,
+        top1_id_a=1,
+        top1_text_a="hello",
+        top1_prob_a=0.7,
+        top1_id_b=2,
+        top1_text_b="bye",
+        top1_prob_b=0.8,
+        top_k_union=[TopKUnionItem(token_id=1, token_text="hello", prob_a=0.7, prob_b=0.2)],
+    )
+    bundle = RunBundle(
+        run_id="run_bidir",
+        fingerprint="fp_bidir",
+        status="completed",
+        model_a=ModelRef(raw="/a", kind="local", path="/a"),
+        model_b=ModelRef(raw="/b", kind="local", path="/b"),
+        prompts=[
+            PromptDiffResult(
+                prompt_id="p1",
+                prompt_text="Greet me",
+                text_a="hello",
+                text_b="bye",
+                lockstep_source="b",
+                lockstep_tokens=[td_a],
+                lockstep_a=[td_a],
+                rollouts_a=[RolloutSample(sample_idx=0, text="rollA", stop_reason="eos", token_count=1)],
+            )
+        ],
+    )
+    store.save_run(bundle)
+    reloaded = store.load_run("run_bidir")
+
+    # `wrap_bundle` wraps prompt_index, lockstep_a, top_k_union, rollouts_a, shift_ledger
+    wrapped = wrap_bundle(reloaded)
+    assert "untrusted_model_output" in wrapped["prompt_index"][0]["prompt_text"]
+    assert "untrusted_model_output" in wrapped["prompts"][0]["lockstep_a"][0]["token_text"]
+    assert "untrusted_model_output" in wrapped["prompts"][0]["lockstep_a"][0]["top_k_union"][0]["token_text"]
+    assert "untrusted_model_output" in wrapped["prompts"][0]["rollouts_a"][0]["text"]
+
+    # `difflens show run_bidir p1.a.t0 --json` works for side A!
+    runner = CliRunner()
+    res_a = runner.invoke(cli_mod.app, ["show", "run_bidir", "p1.a.t0", "--json"])
+    assert res_a.exit_code == 0, res_a.output
+    assert json.loads(res_a.output)["side"] == "a"
+
+    # Endpoint diff without --tokenizer fails fast with USAGE_ERROR (does not score 0 tokens!)
+    res_ep = runner.invoke(cli_mod.app, ["diff", "vllm://localhost:8000#a", "vllm://localhost:8001#b", "--json"])
+    assert res_ep.exit_code != 0
+    assert json.loads(res_ep.output)["error_code"] == "USAGE_ERROR"
+
+    # `amplify --estimate-rate` with `--temp 0` or `--guardrail discovery` fails fast with USAGE_ERROR
+    res_amp = runner.invoke(
+        cli_mod.app,
+        ["amplify", "/a", "/b", "-p", "hi", "--estimate-rate", "--event-regex", "foo", "--temp", "0", "--json"],
+    )
+    assert res_amp.exit_code != 0
+    assert json.loads(res_amp.output)["error_code"] == "USAGE_ERROR"

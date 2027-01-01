@@ -7,7 +7,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from difflens.api.common import find_prompt, load_run_or_404, verify_token
+from difflens.api.common import find_prompt, load_run_or_404, run_lookup, verify_token
 from difflens.api.live_engine import free_device_cache, unload_engine_locked, use_live_engine
 from difflens.prompts import (
     parse_token_ref,
@@ -109,24 +109,22 @@ def _check_forced_token_bounds(
 @router.get("/api/runs/{run_id}/prompts/{prompt_id:path}/rollouts")
 def api_get_prompt_rollouts(request: Request, run_id: str, prompt_id: str) -> dict[str, Any]:
     store = request.app.state.store
-    try:
-        rollouts = store.load_rollouts(run_id, prompt_id)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found") from exc
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=f"Prompt '{prompt_id}' not found in run '{run_id}'") from exc
+    with run_lookup(run_id):
+        try:
+            rollouts = store.load_rollouts(run_id, prompt_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"Prompt '{prompt_id}' not found in run '{run_id}'") from exc
     return {"run_id": run_id, "prompt_id": prompt_id, "rollouts": rollouts}
 
 
 @router.get("/api/runs/{run_id}/prompts/{prompt_id:path}")
 def api_get_prompt(request: Request, run_id: str, prompt_id: str) -> dict[str, Any]:
     store = request.app.state.store
-    try:
-        return store.load_prompt(run_id, prompt_id).model_dump()
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found") from exc
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=f"Prompt '{prompt_id}' not found in run '{run_id}'") from exc
+    with run_lookup(run_id):
+        try:
+            return store.load_prompt(run_id, prompt_id).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"Prompt '{prompt_id}' not found in run '{run_id}'") from exc
 
 
 @router.get("/api/runs/{run_id}/tokens/{token_ref:path}/internals")

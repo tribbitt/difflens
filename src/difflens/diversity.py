@@ -49,7 +49,8 @@ def compute_maj_at_k(rollouts: Sequence[RolloutSample]) -> bool | None:
             passed_by_key.setdefault(key, []).append(bool(r.passed))
     if not votes:
         return None
-    top_key, _ = votes.most_common(1)[0]
+    # Deterministic tie-breaking by (count desc, key asc)
+    top_key = sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
     flags = passed_by_key.get(top_key)
     if not flags:
         return None
@@ -118,7 +119,10 @@ def compute_self_bleu(texts: Sequence[str], max_n: int = 4) -> float:
     scores: list[float] = []
     for i in range(k):
         refs = [tok_lists[j] for j in range(k) if j != i]
-        scores.append(_sentence_bleu(tok_lists[i], refs, max_n=max_n))
+        if not tok_lists[i] and all(not r for r in refs):
+            scores.append(1.0)
+        else:
+            scores.append(_sentence_bleu(tok_lists[i], refs, max_n=max_n))
     return float(sum(scores) / len(scores))
 
 
@@ -235,19 +239,21 @@ def compute_diversity_summary(prompts: Sequence[PromptDiffResult]) -> DiversityS
     vendi_backend = "char_word_tfidf"
 
     for p in multi:
-        # pass@k from retained rollouts or pass_count_a/b
-        n_a = len(p.rollouts_a) if p.rollouts_a else p.k_samples
-        n_b = len(p.rollouts_b) if p.rollouts_b else p.k_samples
-        c_a: int | None = (
-            sum(1 for r in p.rollouts_a if r.passed is True)
-            if (p.rollouts_a and any(r.passed is not None for r in p.rollouts_a))
-            else p.pass_count_a
-        )
-        c_b: int | None = (
-            sum(1 for r in p.rollouts_b if r.passed is True)
-            if (p.rollouts_b and any(r.passed is not None for r in p.rollouts_b))
-            else p.pass_count_b
-        )
+        # pass@k: use count of GRADED rollouts as n when counting from rollouts, else k_samples
+        graded_a = [r for r in p.rollouts_a if r.passed is not None]
+        graded_b = [r for r in p.rollouts_b if r.passed is not None]
+        if graded_a:
+            n_a = len(graded_a)
+            c_a: int | None = sum(1 for r in graded_a if r.passed is True)
+        else:
+            n_a = p.k_samples
+            c_a = p.pass_count_a
+        if graded_b:
+            n_b = len(graded_b)
+            c_b: int | None = sum(1 for r in graded_b if r.passed is True)
+        else:
+            n_b = p.k_samples
+            c_b = p.pass_count_b
         if c_a is not None and c_b is not None:
             for k in k_grid:
                 if k <= n_a and k <= n_b:
