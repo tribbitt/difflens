@@ -353,7 +353,7 @@ FL.Launcher = class Launcher {
     const row = FL.models.parsePath(ref) ? null : this.runs.find((r) => r.model_a === ref || r.model_b === ref);
     if (!row) return ref;
     try {
-      const run = await this.app.api(`/api/runs/${encodeURIComponent(row.run_id)}`);
+      const run = await this.app.api(`/api/runs/${encodeURIComponent(row.run_id)}/manifest`);
       return FL.Launcher.inputOf(row.model_a === ref ? run.model_a : run.model_b);
     } catch {
       return ref; // the setup check says if this is not a model
