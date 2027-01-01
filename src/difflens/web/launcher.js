@@ -7,6 +7,7 @@
  * host list and calls `setHosts`. Two modes share the page: "checkpoints" and "results".
  */
 FL.Launcher = class Launcher {
+  static WIDE_FROM = 1040; // the width that gives the side column its place. launcher.css has the same one
   static MAX_PAIRS = 2; // more would cut the names
   /** Two small open models, for a machine with none: 269 MB each. */
   static EXAMPLE = ["HuggingFaceTB/SmolLM2-135M", "HuggingFaceTB/SmolLM2-135M-Instruct"];
@@ -96,10 +97,18 @@ FL.Launcher = class Launcher {
     el.suiteNote = h("p", { class: "hint" });
     el.packNote = h("p", { class: "hint prompt-note", hidden: true }, icon("info"), "These prompts expect chat models. A base model often fails them.");
     el.suiteField = h("div", { class: "prompt-set-body", hidden: true },
-      file("suite", "Suite file", "suite", { hint: "A .jsonl or .json file, or a difflens.yaml", onEnter: () => this.next() }),
-      h("p", { class: "hint example" }, "One line of a .jsonl suite: ", h("code", null, '{"id": "refund-1", "prompt": "…", "tag": "guard", "checks": ["json"]}')));
+      file("suite", "Suite file", "suite", { hint: "A .jsonl or .json file, or a difflens.yaml", onEnter: () => this.next() }));
+    const code = (text) => h("code", null, text);
+    /** A part of the side column that folds. It is open while it has a column of its own. */
+    const fold = (title, ...rest) => h("details", { class: "aside-fold" }, h("summary", null, icon("chevron", "twist"), title), rest);
+    /** The fields of a line in a file, and an example. */
+    const format = (title, line, fields, example, ...rest) => fold(title, h("div", { class: "file-format" }, h("p", { class: "hint" }, line),
+      h("dl", { class: "file-fields" }, fields.map(([name, text]) => [h("dt", null, code(name)), h("dd", null, text)])), h("pre", { class: "text-block" }, example), rest));
+    el.suiteFormat = format("File format", "One JSON object per line.", [["id", "A name, to find the prompt again"], ["prompt", "Required. The text, or messages for a chat"], ["tag", "guard (must still pass) or target (is meant to improve)"], ["category", "A group for the results"],
+      ["checks", ["json, contains:", h("i", null, "text"), ", not_contains:", h("i", null, "text"), ", regex:", h("i", null, "pattern"), " or no_loop"]]], '{"id": "refund-1", "prompt": "…",\n "tag": "guard", "checks": ["json"]}');
     el.pack = h("div", { class: "pack" }, h("p", { class: "empty" }, "Loading prompts"));
-    el.preview = h("details", { class: "preview" }, h("summary", null, icon("chevron", "twist"), "Preview prompts"), el.pack);
+    el.previewTitle = h("span");
+    el.preview = fold(el.previewTitle, el.pack);
     el.measures = h("div", { class: "measures-line", hidden: true });
     el.resultsMeasures = h("div", { class: "measures-line", hidden: true });
     this.suiteKind = "smoke";
@@ -118,16 +127,18 @@ FL.Launcher = class Launcher {
     el.advanced = h("details", { class: "advanced" },
       h("summary", null, icon("chevron", "twist"), el.advancedTitle),
       h("div", { class: "advanced-body" },
-        h("div", { class: "number-fields" },
-          h("div", { class: "field" }, h("span", { class: "field-label" }, "dtype", el.dtypeMark), el.dtype),
-          el.gpuField = h("div", { class: "field", hidden: true }, h("span", { class: "field-label" }, "GPU", el.gpuMark), el.gpu),
-          number("maxTokens", "max_new_tokens", "256", { min: 1, max: 32768, step: 1 }, "Longer answers are cut off.")),
-        h("div", { class: "field" }, h("span", { class: "field-label" }, "Sampling"), h("div", null, el.sampling), el.samplingNote, el.sampledFields),
         h("div", { class: "switches" },
           toggle("sequential", "sequential", "Loads one model at a time. Uses less memory, but is slower. Same answers."),
           toggle("force", "force", "Runs again even if this comparison is saved."),
-          toggle("trustRemoteCode", "trust_remote_code", "Runs Python code from the model. Only for models you trust.")),
-        el.baseField = h("div", { class: "field", hidden: true }, h("span", { class: "field-label" }, "Base model of the adapter", FL.helpButton("adapter")), el.base.el)));
+          toggle("trustRemoteCode", "trust_remote_code", "Runs Python code from the model. Only for models you trust."))));
+    el.baseField = h("div", { class: "field", hidden: true }, h("span", { class: "field-label" }, "Base model of the adapter", FL.helpButton("adapter")), el.base.el);
+    el.options = h("section", { class: "options", "aria-label": "Generation" }, h("h2", null, "Generation"),
+      h("div", { class: "option-fields" },
+        h("div", { class: "field" }, h("span", { class: "field-label" }, "Sampling"), el.sampling),
+        number("maxTokens", "max_new_tokens", "256", { min: 1, max: 32768, step: 1 }),
+        h("div", { class: "field" }, h("span", { class: "field-label" }, "dtype", el.dtypeMark), el.dtype),
+        el.gpuField = h("div", { class: "field", hidden: true }, h("span", { class: "field-label" }, "GPU", el.gpuMark), el.gpu)),
+      el.samplingNote, el.sampledFields);
 
     // Setup check
     el.checkHead = h("div", { class: "setup-head" });
@@ -140,15 +151,22 @@ FL.Launcher = class Launcher {
       head("Compare two models", [el.pairs, el.lead], el.machine),
       h("div", { class: "launch-main" },
         pair(model("modelA", "a", "Baseline"), model("modelB", "b", "Candidate"), "Swap Model A and Model B", () => this.swap()),
-        el.pairNote,
+        el.pairNote, el.baseField,
         h("section", { class: "prompt-set", "aria-label": "Prompts to test" },
           h("div", { class: "prompt-set-head" }, h("div", null, el.suiteTitle, el.suiteNote), el.suiteKind),
-          el.packNote, el.suiteField, el.preview, el.measures),
-        el.advanced, el.setup),
+          el.packNote, el.suiteField, el.measures),
+        el.options, el.advanced),
+      h("div", { class: "launch-aside" }, el.setup, el.preview, el.suiteFormat),
       h("div", { class: "launch-foot" }, el.launchNote, el.launch));
 
-    this.buildResults({ file, side, pair, head });
+    this.buildResults({ file, side, pair, head, format });
     FL.fill(this.root, el.checkpoints, el.results);
+    let isWide = null;
+    new ResizeObserver(([{ contentRect: { width } }]) => {
+      if (!width || isWide === (width >= FL.Launcher.WIDE_FROM)) return;
+      isWide = width >= FL.Launcher.WIDE_FROM;
+      for (const part of this.root.querySelectorAll(".aside-fold")) part.open = isWide;
+    }).observe(this.root);
     this.bind();
     this.renderSuite();
     this.changed();
@@ -156,7 +174,7 @@ FL.Launcher = class Launcher {
   }
 
   /** The form for eval files. It uses the same parts as the form for models. */
-  buildResults({ file, side, pair, head }) {
+  buildResults({ file, side, pair, head, format }) {
     const { h } = FL;
     const { el } = this;
     const evalFile = (name, letter, role) => {
@@ -173,17 +191,10 @@ FL.Launcher = class Launcher {
         h("section", { class: "prompt-set", "aria-label": "Checks" },
           h("div", { class: "prompt-set-head" }, h("div", null, h("h2", null, "Checks", h("span", { class: "tag" }, " · Optional")),
             h("p", { class: "hint" }, "Add checks from a suite file, or use the results in the files."))),
-          h("div", { class: "prompt-set-body" }, file("resultsSuite", "Suite file", "suite", { hint: "A .jsonl or .json file, or a difflens.yaml", isOptional: true })), el.resultsMeasures),
-        h("details", { class: "advanced" }, h("summary", null, FL.icon("chevron", "twist"), "File format"), h("div", { class: "advanced-body" },
-          h("p", { class: "hint" }, "One JSON object per line, matched by ", h("code", null, "id"), "."),
-          h("dl", { class: "file-fields" },
-            h("dt", null, h("code", null, "id")), h("dd", null, "Same in both files"),
-            h("dt", null, h("code", null, "output")), h("dd", null, "Required. The answer"),
-            h("dt", null, h("code", null, "prompt")), h("dd", null, "The question"),
-            h("dt", null, h("code", null, "tag")), h("dd", null, "guard (must still pass) or target (is meant to improve)"),
-            h("dt", null, h("code", null, "passed")), h("dd", null, "true or false, if already scored")),
-          h("pre", { class: "text-block" }, '{"id": "q1", "prompt": "…",\n "output": "…", "passed": true}'),
-          h("p", { class: "hint" }, "Eval files have no token scores.")))),
+          h("div", { class: "prompt-set-body" }, file("resultsSuite", "Suite file", "suite", { hint: "A .jsonl or .json file, or a difflens.yaml", isOptional: true })), el.resultsMeasures)),
+      h("div", { class: "launch-aside" }, format("File format", ["One JSON object per line, matched by ", h("code", null, "id"), "."],
+        [["id", "Same in both files"], ["output", "Required. The answer"], ["prompt", "The question"], ["tag", "guard (must still pass) or target (is meant to improve)"], ["passed", "true or false, if already scored"]],
+        '{"id": "q1", "prompt": "…",\n "output": "…", "passed": true}', h("p", { class: "hint" }, "Eval files have no token scores."))),
       h("div", { class: "launch-foot" }, el.resultsNote, el.launchResults));
   }
 
@@ -531,7 +542,7 @@ FL.Launcher = class Launcher {
     FL.fill(el.pairNote,
       a && a === b && say("Model A and Model B are the same."),
       suggested && say("Model B is an adapter.", `Use ${FL.modelName(suggested)} as Model A`, () => this.setModel("modelA", suggested)),
-      (needsBase || codes.has("LORA_BASE_MISMATCH")) && !el.base.value && say(needsBase ? "The base model of the adapter was not found." : "The adapter was trained on a different base model.", "Set the base model", () => { el.advanced.open = true; el.baseField.hidden = false; el.base.open(); }));
+      (needsBase || codes.has("LORA_BASE_MISMATCH")) && !el.base.value && say(needsBase ? "The base model of the adapter was not found." : "The adapter was trained on a different base model.", "Set the base model", () => { el.baseField.hidden = false; el.base.open(); }));
     el.packNote.hidden = this.suiteKind !== "smoke" || !report || ![report.model_a, report.model_b].some((m) => m.has_chat_template === false);
   }
 
@@ -552,7 +563,7 @@ FL.Launcher = class Launcher {
     const from = this.fromRun?.prompts || [];
     const regressed = from.filter((p) => p.check_delta === "pass->fail");
     FL.fill(el.suiteKind, FL.controls.segmented("Prompts", [["smoke", "Built-in"], ["file", "Suite file"], ...(from.length ? [["same", "Same prompts"]] : []), ...(regressed.length ? [["run", "Regressions"]] : [])], kind, (next) => this.setSuiteKind(next)));
-    const prompts = kind === "run" || kind === "same" ? (kind === "run" ? regressed : from).map((p) => p.original_prompt || { id: p.prompt_id, prompt: p.prompt_text, tag: p.tag, category: p.category, checks: [] }) : this.packPrompts;
+    const prompts = kind === "run" || kind === "same" ? (kind === "run" ? regressed : from).map((p) => ({ id: p.prompt_id, prompt: p.prompt_text, tag: p.tag, category: p.category, checks: [], ...p.original_prompt })) : this.packPrompts;
     const count = (tag) => prompts.filter((p) => p.tag === tag).length;
     const title = { smoke: "Built-in prompts", file: "Suite file", same: "Same prompts", run: "Regressions" }[kind];
     FL.fill(el.suiteTitle, title, kind !== "file" && prompts && h("span", { class: "tag" }, ` · ${prompts.length}`));
@@ -564,6 +575,8 @@ FL.Launcher = class Launcher {
     }[kind];
     el.suiteField.hidden = kind !== "file";
     el.preview.hidden = kind === "file";
+    el.suiteFormat.hidden = kind !== "file";
+    el.previewTitle.textContent = title;
     if (prompts) this.renderPack(prompts);
   }
 
@@ -714,7 +727,7 @@ FL.Launcher = class Launcher {
       this.setGpus(this.gpus);
       this.overrides.add("gpu");
     }
-    if (this.overrides.size) el.advanced.open = true;
+    if (this.overrides.has("sequential")) el.advanced.open = true;
     this.isRevealing = this.overrides.size > 0;
     this.reveal();
   }
@@ -946,16 +959,16 @@ FL.Launcher = class Launcher {
   }
 
   /**
-   * Count the options that the user or a fix changed, so a closed section never hides one. After a run they count from the
-   * options of that run, and else from the defaults.
+   * Count the options of the closed section that the user or a fix changed, so it never hides one. After a run they count
+   * from the options of that run, and else from the defaults.
    */
   renderAdvanced() {
     const { el } = this;
     const isSampled = el.sampling.value === "sampled";
-    const start = this.runOptions || { dtype: "bf16" };
-    const changed = Object.entries(this.options()).filter(([name, value]) => value !== (start[name] ?? "")).length;
+    const options = this.options();
+    const changed = ["sequential", "force", "trustRemoteCode"].filter((name) => options[name] !== (this.runOptions?.[name] ?? "")).length;
     for (const name of ["dtype", "gpu", "sequential"]) el[`${name}Mark`].hidden = !this.overrides.has(name);
-    el.advancedTitle.textContent = changed ? `Advanced options (${changed} changed)` : this.runOptions ? "Advanced options (same as the run)" : "Advanced options";
+    el.advancedTitle.textContent = changed ? `Advanced options (${changed} changed)` : "Advanced options";
     el.sampledFields.hidden = !isSampled;
     el.gpuField.hidden = this.gpus.length < 2 && el.gpu.value === "";
     const report = this.isCurrent ? this.checked.report : null;
@@ -982,13 +995,12 @@ FL.Launcher = class Launcher {
     return Object.keys(out).length ? out : null;
   }
 
-  /** Open the section and show the browser's message if a number is out of range. */
+  /** Show the browser's message if a number is out of range. */
   hasValidNumbers() {
     const { el } = this;
     const names = ["maxTokens", ...(el.sampling.value === "sampled" ? ["samples", "temperature", "topP", "seed"] : [])];
     const wrong = names.map((name) => el[name]).find((input) => !input.checkValidity());
     if (!wrong) return true;
-    el.advanced.open = true;
     wrong.reportValidity();
     return false;
   }

@@ -58,6 +58,45 @@ FL.charts = (() => {
 
   // ---------------------------------------------------------------- difference
 
+  /**
+   * KL at each token as bars, on the scale of the colors. Where a bar stands for more than one token, it shows the largest
+   * value. `levelOf(token)` gives the class of the token's fill. The element has `select(pos)`.
+   */
+  function klBars(tokens, { levelOf, selected, label, onHover, onLeave, onPick }) {
+    const HEIGHT = 44;
+    let chosen = selected;
+    let bins = [];
+    let step = 1;
+    let bars = [];
+    const mark = () => bars.forEach((bar, i) => bar.classList.toggle("is-selected", bins[i].some((t) => t.pos === chosen)));
+    const peakOf = (bin) => bin.reduce((a, b) => ((I.tokenKl(b) ?? -1) > (I.tokenKl(a) ?? -1) ? b : a));
+    const host = responsive((width) => {
+      const per = Math.ceil(tokens.length / Math.max(1, Math.floor(width / 3)));
+      bins = Array.from({ length: Math.ceil(tokens.length / per) }, (_, i) => tokens.slice(i * per, (i + 1) * per));
+      step = Math.max(1, Math.min(16, Math.floor(width / bins.length)));
+      const w = Math.max(1, step - (step > 5 ? 2 : 1));
+      bars = bins.map((bin, i) => {
+        const peak = peakOf(bin);
+        const tall = Math.max(1.5, I.klFraction(I.tokenKl(peak)) * HEIGHT);
+        return s("rect", { class: `kl-bin ${levelOf(peak)}`, x: i * step, y: HEIGHT - tall, width: w, height: tall, rx: 1 });
+      });
+      mark();
+      return s("svg", { width, height: HEIGHT + 1, role: "img", "aria-label": label }, s("line", { class: "axis", x1: 0, x2: bins.length * step, y1: HEIGHT + 0.5, y2: HEIGHT + 0.5 }), bars);
+    }, "is-kl", HEIGHT + 1);
+    const at = (ev) => Math.floor((ev.clientX - host.getBoundingClientRect().left) / step);
+    let lit = -1;
+    host.addEventListener("pointermove", (ev) => {
+      const i = at(ev);
+      if (i === lit) return;
+      lit = i;
+      if (bins[i]) onHover(peakOf(bins[i]), bars[i].getBoundingClientRect()); else onLeave();
+    });
+    host.addEventListener("pointerleave", () => { lit = -1; onLeave(); });
+    host.addEventListener("click", (ev) => { const bin = bins[at(ev)]; if (bin) onPick(peakOf(bin)); });
+    host.select = (pos) => { chosen = pos; mark(); };
+    return h("figure", { class: "kl-chart" }, h("figcaption", { class: "hint" }, label), host);
+  }
+
   /** Bar from `from` to `to` with a rounded end away from the base line. */
   function barPath(x, w, from, to, isRound = true) {
     const r = isRound ? Math.min(3, w / 2, Math.abs(to - from)) : 0;
@@ -365,5 +404,5 @@ FL.charts = (() => {
     });
   }
 
-  return { parts, headline, side, sparkline, choicesTable, layerScope, leanChart, deltaChart, pushChart, driftChart };
+  return { parts, headline, side, klBars, sparkline, choicesTable, layerScope, leanChart, deltaChart, pushChart, driftChart };
 })();

@@ -298,7 +298,7 @@ FL.measures = (() => {
 
   /** Draw the table of checks and measures of the open prompt again. The rest of the prompt stays as it is. */
   function drawScores(view) {
-    const box = view.els.detail.querySelector(".scores");
+    const box = view.els.detail.querySelector(".scores:not(.stats)");
     const next = view.prompt && view.scores(view.prompt);
     if (box && next) box.replaceWith(next);
     else if (box || next) view.renderDetail();

@@ -16,7 +16,7 @@
     h("span", { class: "report-brand" }, mark, "DiffLens"),
     h("div", { class: "report-pair" }, model("a", a), h("span", { class: "muted" }, "→"), model("b", b)),
     h("div", { class: "spacer" }),
-    h("span", { class: "report-meta", title: run.run_id }, new Date(run.created_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })), theme);
+    h("span", { class: "report-meta", title: run.run_id }, new Date(run.created_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })), FL.controls.viewMenu({ isLive: false }), theme);
 
   new FL.RunView(document.getElementById("run-view"), run, { mode: "report", api: null });
 })();

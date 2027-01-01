@@ -35,6 +35,8 @@ Windows does not work yet. [docs/windows.md](docs/windows.md) lists what is miss
    two different chat templates.
 3. Press Compare. The overview says what changed, and the list has the prompts that got worse first. In an answer, the color is the
    KL at each token. Click a token for its top-k probabilities, and to rebranch from it.
+4. View options, in the top bar, show more or less: the list of your runs, more statistics, a KL chart, or what the other model
+   puts first at each top-1 flip. DiffLens keeps your choice.
 
 If you have no models yet, the page offers two small ones to try (540 MB together). Any other model from Hugging Face works, too: type
 its name, such as `HuggingFaceTB/SmolLM2-135M`.

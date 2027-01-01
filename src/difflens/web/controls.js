@@ -22,9 +22,9 @@
 
   /**
    * Tie a floating part to its button. The caller adds both to the page. `beforeOpen` runs before the part shows, and
-   * `onOpen` after it has its place. Returns `panel`.
+   * `onOpen` after it has its place. `isFixed` is for a button that does not move when something scrolls. Returns `panel`.
    */
-  function popover(button, panel, { beforeOpen, onOpen } = {}) {
+  function popover(button, panel, { beforeOpen, onOpen, isFixed = false } = {}) {
     let whileOpen = null;
     const close = () => { if (panel.matches(":popover-open")) panel.hidePopover(); };
 
@@ -52,7 +52,7 @@
       whileOpen = new AbortController();
       const { signal } = whileOpen;
       window.addEventListener("resize", close, { signal });
-      document.addEventListener("scroll", (e) => { if (!panel.contains(e.target)) close(); }, { signal, capture: true, passive: true });
+      if (!isFixed) document.addEventListener("scroll", (e) => { if (!panel.contains(e.target)) close(); }, { signal, capture: true, passive: true });
     });
     // Escape closes only this part, and not the dialog or the X-ray behind it.
     for (const el of [button, panel]) {
@@ -197,6 +197,24 @@
     return h("span", { class: "help-wrap", onclick: (ev) => ev.stopPropagation() }, button, card);
   }
 
-  FL.controls = { select, segmented: FL.segmented, popover };
+  // The names are the ones of `view` in the settings. "runs" needs the live app.
+  const VIEW = [
+    ["Layout", [["runs", "List of runs", "Where there is room"], ["list", "Details in the prompt list"], ["side", "Side column", "Where there is room"], ["pinned", "Keep token details open"]]],
+    ["Overview", [["stats", "More statistics"]]],
+    ["Answers", [["chart", "KL chart"], ["flips", "Other model's token at top-1 flips"], ["think", "Open <think> blocks"]]],
+  ];
+
+  /** The View button of a run, with a switch for each part that can show or hide. A change is saved and shows at once. */
+  function viewMenu({ isLive }) {
+    const button = h("button", { type: "button", class: "btn btn-icon", title: "View options", "aria-label": "View options" }, icon("options"));
+    const panel = h("div", { class: "popover view-menu", role: "dialog", "aria-label": "View options" });
+    const row = ([name, text, hint]) => (isLive || name !== "runs") && h("label", { class: "switch" },
+      h("span", null, text, hint && h("span", { class: "hint option-note" }, hint)),
+      h("input", { type: "checkbox", role: "switch", checked: FL.prefs.shows(name), onchange: (ev) => FL.prefs.show(name, ev.target.checked) }));
+    popover(button, panel, { isFixed: true, beforeOpen: () => fill(panel, VIEW.map(([title, rows]) => h("section", { "aria-label": title }, h("h3", null, title), rows.map(row)))) });
+    return h("span", { class: "view-wrap" }, button, panel);
+  }
+
+  FL.controls = { select, segmented: FL.segmented, popover, viewMenu };
   FL.helpButton = helpButton;
 })();

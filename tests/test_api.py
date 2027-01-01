@@ -17,6 +17,7 @@ from difflens import (
 )
 from difflens.api import create_app
 from difflens.api.live_engine import engine_cache_key
+from difflens.export_html import WEB_DIR
 from difflens.schemas import (
     CheckpointInspectInfo,
     ExecutionPlan,
@@ -27,7 +28,7 @@ from difflens.schemas import (
     TokenInternals,
 )
 from difflens.specs import parse_model_ref
-from difflens.storage import RunStore
+from difflens.storage import VIEW_OPTIONS, RunStore
 
 
 def test_api_auth_and_endpoints(tmp_path: Path) -> None:
@@ -457,20 +458,23 @@ def test_api_run_summary_outcomes_prefs_and_recent_models(tmp_path: Path, monkey
 
     r_get = client.get("/api/prefs", headers=headers)
     assert r_get.status_code == 200
-    assert r_get.json() == {"theme": "system", "sidebar": "full", "measures": []}
+    assert r_get.json() == {"theme": "system", "sidebar": "full", "view": "list side", "measures": []}
 
     r_put = client.put(
         "/api/prefs",
         headers=headers,
-        json={"theme": "light", "sidebar": "hidden", "unknown_key": "ignored"},
+        json={"theme": "light", "sidebar": "hidden", "view": "chart unknown list", "unknown_key": "ignored"},
     )
     assert r_put.status_code == 200
-    assert r_put.json() == {"theme": "light", "sidebar": "hidden", "measures": []}
+    assert r_put.json() == {"theme": "light", "sidebar": "hidden", "view": "list chart", "measures": []}
 
     r_idx = client.get(f"/?token={token}")
     assert r_idx.status_code == 200
     assert 'data-theme="light"' in r_idx.text
     assert 'data-sidebar="hidden"' in r_idx.text
+    assert 'data-view="list chart"' in r_idx.text
+    # The page and the server have the same names for the view options.
+    assert json.dumps(list(VIEW_OPTIONS)) in (WEB_DIR / "core.js").read_text(encoding="utf-8")
 
     # B2: Recent models joins run models + HF cache
     fake_hf = tmp_path / "hf_hub"

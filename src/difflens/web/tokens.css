@@ -90,7 +90,7 @@
   --h-large: 36px;
   --h-topbar: 44px;
   --w-sidebar: 248px;
-  --w-prompts: 244px;
+  --w-prompts: 272px;
   --w-xray: 372px;
 
   /* Elevation. Panels use a hairline, not a shadow. Only floating things have one. */

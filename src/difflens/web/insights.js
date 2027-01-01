@@ -53,6 +53,9 @@ FL.insights = (() => {
 
   const SEGMENTS = { think: "<think>", tool: "Tool call", answer: "Answer" };
 
+  /** The name of a kind inside a line of text. */
+  const segmentName = (kind) => (kind === "think" ? SEGMENTS.think : (SEGMENTS[kind] || SEGMENTS.answer).toLowerCase());
+
   /** Neighboring tokens of the same kind, in order. `meanKl` is null if no token in the group was measured. */
   function segments(prompt) {
     const groups = [];
@@ -311,7 +314,7 @@ FL.insights = (() => {
 
   return {
     level, klFraction,
-    firstDisagreement, segments, reasoningHeadline, tokenLine, choices,
+    firstDisagreement, segments, segmentName, reasoningHeadline, tokenLine, choices,
     leans, pushes, drift, CAVEAT,
     // The same functions as in explainer.js, so chart code needs only this namespace.
     change, plainText, promptKl, tokenKl,

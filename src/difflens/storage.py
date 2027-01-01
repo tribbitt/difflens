@@ -1662,8 +1662,12 @@ class RunStore:
 DEFAULT_PREFS: dict[str, Any] = {
     "theme": "system",
     "sidebar": "full",
+    "view": "list side",
     "measures": [],
 }
+
+# The names of the view options in `core.js`. The saved value has the names of those that are on, with spaces between them.
+VIEW_OPTIONS = ("runs", "list", "side", "pinned", "chart", "flips", "think", "stats")
 
 
 def _sanitize_saved_measures(raw_measures: Any) -> list[dict[str, Any]]:
@@ -1711,6 +1715,7 @@ def _sanitize_prefs(raw: Any) -> dict[str, Any]:
     out: dict[str, Any] = {
         "theme": DEFAULT_PREFS["theme"],
         "sidebar": DEFAULT_PREFS["sidebar"],
+        "view": DEFAULT_PREFS["view"],
         "measures": [],
     }
     if not isinstance(raw, dict):
@@ -1721,6 +1726,9 @@ def _sanitize_prefs(raw: Any) -> dict[str, Any]:
     sidebar = raw.get("sidebar")
     if sidebar in {"full", "hidden"}:
         out["sidebar"] = sidebar
+    view = raw.get("view")
+    if isinstance(view, str):
+        out["view"] = " ".join(name for name in VIEW_OPTIONS if name in view.split())
     if "measures" in raw:
         out["measures"] = _sanitize_saved_measures(raw.get("measures"))
     return out
@@ -1743,7 +1751,7 @@ def save_prefs(updates: dict[str, Any], home: str | Path | None = None) -> dict[
     base = load_prefs(home)
     merged = dict(base)
     if isinstance(updates, dict):
-        for key in ("theme", "sidebar"):
+        for key in ("theme", "sidebar", "view"):
             if key in updates:
                 merged[key] = updates[key]
         if "measures" in updates:

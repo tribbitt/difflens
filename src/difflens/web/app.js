@@ -298,7 +298,7 @@
   function toggleSidebar() {
     if (appEl.dataset.drawer === "open") { closeDrawer(); return; }
     if (!hasRoomForSidebar()) { openDrawer(); return; }
-    if (appEl.dataset.page === "run") dock(() => appEl.toggleAttribute("data-runs-docked"));
+    if (appEl.dataset.page === "run") dock(() => prefs.show("runs", !prefs.shows("runs")));
     else dock(() => prefs.set("sidebar", prefs.get("sidebar") === "full" ? "hidden" : "full"));
   }
 
@@ -782,6 +782,7 @@
       h("div", { class: "spacer pywebview-drag-region" }),
       action("search", "Search", `Search (${shortcut("K")})`, openPalette),
       canEdit && action("again", "Run again", "Run again with the same or other models and options", () => editRun(current.run_id)),
+      FL.controls.viewMenu({ isLive: true }),
       action("save", "Export", "Export as one HTML file", () => exportRun(current.run_id), !current.prompts?.length));
   }
 

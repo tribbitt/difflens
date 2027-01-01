@@ -18,8 +18,8 @@ html, body, .app { height: 100%; overflow: hidden; }
  * which has a list of its own, it is hidden until the user shows it. app.js has the same widths.
  */
 .app { --dock: var(--w-sidebar); --dock-visibility: visible; --topbar-start: var(--s4); --w-tools: 56px; }
-:root[data-sidebar="hidden"] .app:not([data-page="run"]), .app[data-page="run"]:not([data-runs-docked]) { --dock: 0px; --dock-visibility: hidden; --new-tool-visibility: visible; --topbar-start: calc(var(--x-tools) + var(--w-tools) + var(--s2)); }
-@media (max-width: 1239px) { .app[data-page="run"][data-runs-docked] { --dock: 0px; --dock-visibility: hidden; --new-tool-visibility: visible; --topbar-start: calc(var(--x-tools) + var(--w-tools) + var(--s2)); } }
+:root[data-sidebar="hidden"] .app:not([data-page="run"]), :root:not([data-view~="runs"]) .app[data-page="run"] { --dock: 0px; --dock-visibility: hidden; --new-tool-visibility: visible; --topbar-start: calc(var(--x-tools) + var(--w-tools) + var(--s2)); }
+@media (max-width: 1239px) { :root .app[data-page="run"] { --dock: 0px; --dock-visibility: hidden; --new-tool-visibility: visible; --topbar-start: calc(var(--x-tools) + var(--w-tools) + var(--s2)); } }
 @media (max-width: 900px) { .app { --dock: 0px; --dock-visibility: hidden; --new-tool-visibility: visible; --topbar-start: calc(var(--x-tools) + var(--w-tools) + var(--s2)); } }
 
 /* These stay in one place, with the sidebar open or hidden. The top bar starts after them. */
@@ -122,7 +122,7 @@ html, body, .app { height: 100%; overflow: hidden; }
 .search .icon { opacity: 0.8; }
 .search kbd { margin-left: var(--s1); }
 .topbar > :last-child { margin-right: calc(-1 * var(--s2)); } /* its text or its icon ends at the edge of the page */
-.topbar > .btn-icon + .btn-icon { margin-left: calc(-1 * var(--s2)); }
+.topbar > :is(.btn-icon, .view-wrap) + :is(.btn-icon, .view-wrap) { margin-left: calc(-1 * var(--s2)); }
 @container topbar (max-width: 760px) { .topbar-meta { display: none; } }
 @container topbar (max-width: 600px) {
   .search > :is(span, kbd) { display: none; }

@@ -81,6 +81,7 @@ const FL = (() => {
     "cross-circle": "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM6 6l4 4M10 6l-4 4",
     "check-circle": "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM5.5 8.2l1.8 1.8 3.3-3.6",
     sidebar: "M2.5 3h11v10h-11zM6.5 3v10",
+    options: "M2.5 5h6M11.5 5h2M10 3.3v3.4M2.5 11h2M7.5 11h6M6 9.3v3.4",
     sort: "M4 4h8M5.5 8h5M7 12h2",
     scan: "M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3M4.5 8h7",
     layers: "M8 2l6 3-6 3-6-3zM2 8l6 3 6-3M2 11l6 3 6-3",
@@ -472,14 +473,16 @@ const FL = (() => {
   // ---------------------------------------------------------------- saved settings
 
   /**
-   * Settings: `theme` ("system", "light", "dark") and `sidebar` ("full", "hidden").
+   * Settings: `theme` ("system", "light", "dark"), `sidebar` ("full", "hidden") and `view`, the names of the view options
+   * that are on, with spaces between them. `shows(name)` and `show(name, isOn)` read and change one of those.
    *
-   * The current value is on <html> as `data-theme` and `data-sidebar`, and CSS reads it
+   * The current value is on <html> as `data-theme`, `data-sidebar` and `data-view`, and CSS reads it
    * there. The live server puts the saved values there when it sends the page. The offline report has no server, so it
    * reads localStorage. The native window clears localStorage when it closes, so the live app must call `connect`.
    */
   const prefs = (() => {
-    const KNOWN = { theme: ["system", "light", "dark"], sidebar: ["full", "hidden"] }; // default first
+    const KNOWN = { theme: ["system", "light", "dark"], sidebar: ["full", "hidden"], view: ["list side"] }; // default first
+    const VIEW = ["runs", "list", "side", "pinned", "chart", "flips", "think", "stats"]; // VIEW_OPTIONS in storage.py has the same names
     const data = globalThis.document?.documentElement.dataset ?? {}; // the tests load this file without a page
     const values = {};
     const listeners = new Set();
@@ -487,7 +490,8 @@ const FL = (() => {
     let unsaved = {};
     let isSaving = false;
 
-    const known = (key, value) => (KNOWN[key].includes(value) ? value : undefined);
+    const inView = (value) => VIEW.filter((name) => value.split(" ").includes(name)).join(" ");
+    const known = (key, value) => (key === "view" ? (typeof value === "string" ? inView(value) : undefined) : KNOWN[key].includes(value) ? value : undefined);
     // Storage can be missing or blocked (private window, file page), so each access can fail.
     const stored = (key) => { try { return localStorage.getItem(`difflens.${key}`); } catch { return null; } };
     const store = (key, value) => { try { localStorage.setItem(`difflens.${key}`, value); } catch { /* The setting lasts until the page closes. */ } };
@@ -520,7 +524,7 @@ const FL = (() => {
       get: (key) => values[key],
       all: () => ({ ...values }),
       set(key, value) {
-        if (!KNOWN[key]?.includes(value)) throw new RangeError(`Unknown setting: ${key} = ${value}`);
+        if (!KNOWN[key] || known(key, value) !== value) throw new RangeError(`Unknown setting: ${key} = ${value}`);
         if (values[key] === value) return;
         values[key] = value;
         if (key === "theme") swapColors(() => { data[key] = value; });
@@ -531,6 +535,9 @@ const FL = (() => {
         unsaved[key] = value;
         save();
       },
+      /** Whether a view option is on. */
+      shows: (name) => values.view.split(" ").includes(name),
+      show(name, isOn) { prefs.set("view", inView(isOn ? `${values.view} ${name}` : values.view.split(" ").filter((other) => other !== name).join(" "))); },
       /** From dark to light or back, so each click shows a change. "system" stays in the command palette. */
       flipTheme() {
         const isDark = values.theme === "system" ? matchMedia("(prefers-color-scheme: dark)").matches : values.theme === "dark";

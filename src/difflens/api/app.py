@@ -24,7 +24,7 @@ public = APIRouter()
 @public.get("/", response_class=HTMLResponse)
 def serve_index(request: Request, token_q: str | None = Query(default=None, alias="token")) -> HTMLResponse:
     prefs = load_prefs(request.app.state.store.home)
-    attrs = f' data-theme="{prefs["theme"]}" data-sidebar="{prefs["sidebar"]}"'
+    attrs = f' data-theme="{prefs["theme"]}" data-sidebar="{prefs["sidebar"]}" data-view="{prefs["view"]}"'
     html = (WEB_DIR / "index.html").read_text(encoding="utf-8").replace("<html", f"<html{attrs}", 1)
     resp = HTMLResponse(content=html, media_type="text/html")
     if tokens_match(token_q, request.app.state.auth_token):

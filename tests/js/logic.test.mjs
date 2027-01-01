@@ -349,3 +349,19 @@ test("the list can be cut by text, and sorted by what changed", () => {
 test("a probability is exact, and never 0% or 100%", () => {
   assert.deepEqual([0, 3.2e-5, 0.0002, 0.0456, 0.5, 0.9994, 0.99998, 1, null].map(FL.explain.percent), ["<1e-6", "3.2e-5", "0.02%", "4.6%", "50.0%", "99.94%", ">99.99%", ">99.99%", "–"]);
 });
+
+test("each view option turns on and off by itself", () => {
+  const { prefs } = FL;
+  assert.deepEqual(["list", "side", "chart"].map(prefs.shows), [true, true, false]);
+  const seen = [];
+  const stop = prefs.subscribe((key, value) => seen.push(`${key}: ${value}`));
+  prefs.show("chart", true);
+  prefs.show("chart", true);
+  prefs.show("list", false);
+  prefs.show("side", false);
+  prefs.show("chart", false);
+  stop();
+  assert.deepEqual(seen, ["view: list side chart", "view: side chart", "view: chart", "view: "]);
+  assert.throws(() => prefs.set("view", "unknown"), /Unknown setting/);
+  prefs.set("view", "list side");
+});
