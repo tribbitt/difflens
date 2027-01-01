@@ -115,7 +115,7 @@ difflens export <run_id> --html report.html --json
 | --- | --- |
 | `0` | Success |
 | `1` | Runtime error, `RUN_NOT_FOUND`, `NOT_FOUND`, or `WAIT_TIMEOUT` |
-| `2` | Wrong command or flag |
+| `2` | Wrong command or flag, or a metric name that the run does not have (`NOT_FOUND`) |
 | `10` | Too many regressions, or a prompt with no valid result (only with `--fail-on-regression`) |
 | `11` | Preflight, GPU memory, GPU lease, or SSH problem |
 | `134` | A sandbox stopped torch. Ask the user to allow the command outside the sandbox. Do not retry. |
