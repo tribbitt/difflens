@@ -326,3 +326,7 @@ test("worse and better need more than a split by chance", () => {
   assert.deepEqual([spec.margin, error], [5, undefined]);
   assert.equal(FL.measures.buildSpec({ way: "words", margin: "-1" }).field, "margin");
 });
+
+test("a probability is exact, and never 0% or 100%", () => {
+  assert.deepEqual([0, 3.2e-5, 0.0002, 0.0456, 0.5, 0.9994, 0.99998, 1, null].map(FL.explain.percent), ["<1e-6", "3.2e-5", "0.02%", "4.6%", "50.0%", "99.94%", ">99.99%", ">99.99%", "–"]);
+});

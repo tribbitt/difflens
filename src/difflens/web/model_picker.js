@@ -529,7 +529,7 @@ FL.ModelPicker = class ModelPicker {
     const rest = models.filter((m) => !recent.includes(m));
     const isHere = (m) => m.kind !== "ssh";
     const groups = [
-      ["Recent", recent], [this.isRemote ? "From Hugging Face" : `On ${this.source.hostName("local").replace(/^This/, "this")}`, rest.filter((m) => isHere(m) && !m.is_lora)],
+      ["Recent", recent], [this.isRemote ? "From Hugging Face" : `On ${this.source.hostName("local")}`, rest.filter((m) => isHere(m) && !m.is_lora)],
       ["Adapters", rest.filter((m) => isHere(m) && m.is_lora)], ["On SSH machines", rest.filter((m) => !isHere(m))],
     ].map(([title, list]) => ({ title, rows: list.map((m) => this.modelRow(m)) }));
     const rows = groups.flatMap((g) => g.rows);

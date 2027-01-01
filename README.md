@@ -31,7 +31,7 @@ Windows does not work yet. [docs/windows.md](docs/windows.md) lists what is miss
 
 1. Pick Model A, the baseline, and Model B, the one you want to test. The list has the models of your last runs, your Hugging Face
    cache, and other checkpoints next to them. You can also type a folder or a Hugging Face name.
-2. Read Setup. It checks the files before any weights load, and says what can make the comparison misleading, such as
+2. Read Preflight. It checks the files before any weights load, and says what can make the comparison misleading, such as
    two different chat formats.
 3. Press Compare. The overview says what changed, and the list has the prompts that got worse first. In an answer, the color shows
    where the models part. Click a token to see why.
@@ -87,7 +87,7 @@ that fails an answer that repeats itself or hits the token limit. To keep a prom
 ## Judge what matters to you
 
 A check is only pass or fail. A **measure** gives each answer a number, a yes or no, or a label, and shows how the two models compare
-on it. You choose what it looks for, and which direction is better, if any. Press **Add measure** in a run, or use the terminal.
+on it. You choose what it looks for, and which direction is better, if any. Press **Add metric** in a run, or use the terminal.
 The models do not run again.
 
 Some measures follow a rule, and get their values at once:

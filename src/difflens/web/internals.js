@@ -80,10 +80,10 @@ FL.XrayPanel = class XrayPanel {
         // Shows only when the panel takes the whole pane. It names the prompt under it, which j and k change.
         h("button", { type: "button", class: "btn btn-quiet xray-back", title: "Back to the prompt (Esc)", "aria-label": "Back to the prompt", onclick: () => view.closeXray() },
           icon("chevron", "is-left"), h("span", null, FL.explain.promptTitle(view.prompt, 60))),
-        h("h2", null, "X-ray"), FL.helpButton("xray"), tokenChip(t.token_text),
+        h("h2", null, "Token details"), FL.helpButton("xray"), tokenChip(t.token_text),
         h("span", { class: "tag" }, `token ${t.pos + 1} of ${view.tokens.length}`),
         h("div", { class: "spacer" }),
-        h("button", { type: "button", class: "btn btn-icon xray-close", "aria-label": "Close X-ray", title: "Close (Esc)", onclick: () => view.closeXray() }, icon("close"))),
+        h("button", { type: "button", class: "btn btn-icon xray-close", "aria-label": "Close token details", title: "Close (Esc)", onclick: () => view.closeXray() }, icon("close"))),
       h("div", { class: "xray-body" }, this.snippetBlock(ref), this.oddsSection(odds), this.rebranchSection(ref, odds),
         this.tokenFacts(t, ref, data), this.internalsSection(ref, data)),
       view.isLiveHost && h("div", { class: "xray-foot" },
@@ -145,14 +145,14 @@ FL.XrayPanel = class XrayPanel {
     const { view } = this;
     const isRunning = this.rebranch?.status === "running";
     const action = view.canCompute && ((row) => h("button", {
-      type: "button", class: "btn btn-icon", title: "Write this token, and let both models go on from it", "aria-label": `Try ${FL.explain.tokenName(row.text)}`,
+      type: "button", class: "btn btn-icon", title: "Rebranch: force this token, and let both models go on from it", "aria-label": `Rebranch from ${FL.explain.tokenName(row.text)}`,
       disabled: isRunning, "data-try": row.id, onclick: (ev) => this.tryToken(row.id, ev.currentTarget),
     }, icon("branch")));
     const other = view.canCompute && h("button", {
-      type: "button", class: "btn btn-icon", title: "Other token… Write a token by its ID, and let both models go on from it (E)", "aria-label": "Other token",
+      type: "button", class: "btn btn-icon", title: "Rebranch from another token, by its ID (E)", "aria-label": "Other token",
       disabled: isRunning, "data-try": "other", onclick: (ev) => this.startRebranch(null, { isCustom: true, opener: ev.currentTarget }),
     }, icon("branch"));
-    return this.section("Top choices", {},
+    return this.section("Top-k", {},
       view.formatNote && h("p", { class: "hint format-hint" }, FL.explain.lockstepFormatNote(view.prompt, view.run, { isShort: true })),
       charts.headline(odds.headline), charts.choicesTable(odds, { action, restAction: other }));
   }
@@ -208,7 +208,7 @@ FL.XrayPanel = class XrayPanel {
   /** The models have different depths or sizes, so say it once and not in each of the three sections. */
   unalignedSection(d, lens, push, scope) {
     const { h, icon, charts } = FL;
-    return this.section("Layer by layer", { help: "layers" },
+    return this.section("Logit lens", { help: "layers" },
       h("p", { class: "notice is-info" }, icon("info"), h("span", null, charts.parts(lens.headline))),
       this.fold("unaligned", "fold", "Show anyway", () => [
         h("p", { class: "hint" }, `Shows layers 0 to ${lens.points[lens.points.length - 1].layer} of both models.`),
@@ -245,7 +245,7 @@ FL.XrayPanel = class XrayPanel {
     return [
       charts.leanChart(view, { scope }),
       this.readout(scope, view.points, (p) => [leaning("a", p.leanA), leaning("b", p.leanB)]),
-      h("p", { class: "hint" }, "A share between these two tokens only, not the odds among all tokens. Early layers are a rough guide."),
+      h("p", { class: "hint" }, "A share between these two tokens only, not their probabilities among all tokens. Early layers are a rough guide."),
     ];
   }
 
@@ -253,7 +253,7 @@ FL.XrayPanel = class XrayPanel {
   lensSection(view, scope) {
     const { charts } = FL;
     const chart = () => this.lensChart(view, scope);
-    return this.section("Layer by layer", { technical: "Logit lens", help: "layers" },
+    return this.section("Logit lens", { help: "layers" },
       view.comparable && charts.headline(view.headline),
       view.comparable && view.kind !== "split" ? this.fold("lens-chart", "fold", "Show by layer", chart) : this.chartOrReason("lens", view, view.points.length, chart));
   }
@@ -262,7 +262,7 @@ FL.XrayPanel = class XrayPanel {
   gapChart(view, scope) {
     const { h, charts, signed } = FL;
     return [
-      h("h4", null, "Gap between the models"),
+      h("h4", null, "Delta logit lens"),
       charts.deltaChart(view, { scope }),
       this.readout(scope, view.points, (p) => [h("span", null, "Gap ", h("b", null, `${signed(p.delta)} logits`))]),
       h("p", { class: "hint" }, "B's logit gap between the two tokens minus A's. A gap of 1 makes a token about 2.7 times as likely."),
@@ -278,14 +278,14 @@ FL.XrayPanel = class XrayPanel {
       this.readout(scope, view.layers, (l) => [
         h("span", null, `${l.kind.label} `, h("b", null, signed(l.mixer))), view.hasMlp && h("span", null, "MLP ", h("b", null, signed(l.mlp))),
         view.hasMlp && h("span", null, "Total ", h("b", null, signed(l.total)))]),
-      // Its numbers and those of Layer by layer differ for one layer, and an expert will ask why.
-      h("p", { class: "hint" }, "Each part's own push, on the scale of the last layer, so the parts add up to about the final gap. Layer by layer uses each layer's own scale, so its numbers differ."),
+      // Its numbers and those of the logit lens differ for one layer, and an expert will ask why.
+      h("p", { class: "hint" }, "Each part's own push, on the scale of the last layer, so the parts add up to about the final gap. The logit lens uses each layer's own scale, so its numbers differ."),
     ];
   }
 
   pushSection(d, view, scope) {
     const { charts } = FL;
-    return this.section("Layer differences", { technical: "Block-level DLA (direct logit attribution), B minus A, in logits", help: "blocks" },
+    return this.section("Block DLA", { technical: "Direct logit attribution, B minus A, in logits", help: "blocks" },
       view.comparable && charts.headline(view.headline), this.chartOrReason("push", view, view.layers.length, () => this.pushChart(d, view, scope)));
   }
 
@@ -293,7 +293,7 @@ FL.XrayPanel = class XrayPanel {
   driftChart(view, scope) {
     const { h, charts, num, pct } = FL;
     return [
-      h("h4", null, "Internal state"), charts.headline(view.headline),
+      h("h4", null, "Residual drift"), charts.headline(view.headline),
       view.comparable && [
         charts.driftChart(view, { scope }),
         this.readout(scope, view.points, (p) => [
@@ -315,8 +315,8 @@ FL.XrayPanel = class XrayPanel {
     const rows = [
       ["Token", `${ref}, ID ${t.token_id}`],
       ["KL(A‖B)", `${kl(insights.tokenKl(t))}. Noise floor ${kl(run.noise_floor_kl)}.`],
-      ["A's lead", `${pct(t.margin_a)} between its first and second choice`],
-      t.is_rank1_flip && ["Rank", `A's first choice is number ${t.rank_of_a_top1_in_b ?? "–"} for B. B's first choice is number ${t.rank_of_b_top1_in_a ?? "–"} for A.`],
+      ["Top-1 margin of A", pct(t.margin_a)],
+      t.is_rank1_flip && ["Rank", `A's top-1 is rank ${t.rank_of_a_top1_in_b ?? "–"} in B. B's top-1 is rank ${t.rank_of_b_top1_in_a ?? "–"} in A.`],
       shape && ["Layers", pair(shape.layersA, shape.layersB)],
       shape && ["Hidden size", pair(shape.hiddenA, shape.hiddenB)],
     ].filter(Boolean);
@@ -438,17 +438,17 @@ FL.XrayPanel = class XrayPanel {
       },
     });
     pick.disabled = isRunning;
-    const ends = { eos: "stopped by itself", max_tokens: "hit the token limit", loop: "got stuck in a loop" };
+    const ends = { eos: "stopped on EOS", max_tokens: "hit max_tokens", loop: "got into a repetition loop" };
     const branch = (key) => h("div", { class: "branch-out" },
       h("div", { class: "branch-head" }, FL.charts.side(key), h("b", null, `Model ${key.toUpperCase()}`), h("span", { class: "tag" }, [plural(job.result[`tokens_generated_${key}`], "token"), ends[job.result[`stop_reason_${key}`]]].filter(Boolean).join(", "))),
       h("pre", { class: "text-block" }, h("mark", null, job.result.forced_token_text), job.result[`continuation_${key}`]));
     return h("section", { class: "xray-section branch" },
-      h("div", { class: "section-head" }, h("h3", null, "Try another token"), h("div", { class: "spacer" }),
+      h("div", { class: "section-head" }, h("h3", null, "Rebranch"), h("div", { class: "spacer" }),
         h("button", { type: "button", class: "btn btn-icon", "aria-label": "Close this form", title: "Close (Esc)", onclick: () => this.closeRebranch() }, icon("close"))),
       h("form", { class: "branch-form", onsubmit: (ev) => this.submitRebranch(ev) },
         h("div", { class: "field" }, h("span", { class: "field-label" }, "Token"), pick),
         job.isCustom && h("label", { class: "field" }, h("span", { class: "field-label" }, "Token ID"), h("input", { class: "input", name: "token", type: "number", min: 0, required: true, value: job.forcedId, disabled: isRunning })),
-        h("label", { class: "field" }, h("span", { class: "field-label" }, "Max tokens"), h("input", { class: "input", name: "max", type: "number", min: 1, max: 4096, required: true, value: job.max, disabled: isRunning })),
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "max_new_tokens"), h("input", { class: "input", name: "max", type: "number", min: 1, max: 4096, required: true, value: job.max, disabled: isRunning })),
         h("button", { type: "submit", class: "btn btn-primary", disabled: isRunning }, isRunning ? "Running" : "Run")),
       isRunning && [h("div", { class: "meter is-waiting" }, h("i")), this.slowHint()],
       job.error && h("p", { class: "notice is-bad" }, icon("alert"), job.error),

@@ -42,7 +42,7 @@ FL.insights = (() => {
   function tokenLine(tok, run, { side = writerOf(tok, run) } = {}) {
     const { kind, parts } = summarizeTokenFlip(tok, "A", "B", { side });
     const unsure = kind === "flip" && tok.margin_a < (run?.thresholds?.confident_flip_margin ?? 0.15);
-    return unsure ? [...parts, " A had no clear favorite."] : parts;
+    return unsure ? [...parts, " A's top-1 margin is small."] : parts;
   }
 
   /** The first token where the models put different tokens first, as an entry of `rankedTokens`, or null. */
@@ -51,7 +51,7 @@ FL.insights = (() => {
       .reduce((first, e) => (!first || e.token.pos < first.token.pos ? e : first), null);
   }
 
-  const SEGMENTS = { think: "Reasoning", tool: "Tool call", answer: "Answer" };
+  const SEGMENTS = { think: "<think>", tool: "Tool call", answer: "Answer" };
 
   /** Neighboring tokens of the same kind, in order. `meanKl` is null if no token in the group was measured. */
   function segments(prompt) {
@@ -75,9 +75,9 @@ FL.insights = (() => {
     if (answer === null) return ["The answer could not be measured."];
     const facts = `KL ${FL.kl(think)} and ${FL.kl(answer)}`;
     const [low, high] = [Math.min(think, answer), Math.max(think, answer)];
-    if (level(high).step === 0) return [`Reasoning and answer both differ by near zero (${facts}).`];
-    if (high < 1.5 * low) return [`Reasoning and answer changed equally (${facts}).`];
-    return [`${think > answer ? "Reasoning changed more than the answer" : "The answer changed more than the reasoning"} (${facts}).`];
+    if (level(high).step === 0) return [`<think> and answer are both at the noise floor (${facts}).`];
+    if (high < 1.5 * low) return [`<think> and answer changed equally (${facts}).`];
+    return [`${think > answer ? "<think> changed more than the answer" : "The answer changed more than <think>"} (${facts}).`];
   }
 
   // ---------------------------------------------------------------- odds of one token
@@ -156,7 +156,7 @@ FL.insights = (() => {
     return { token, side, sameChoice, unreliable: Boolean(prompt?.has_non_finite_logits), shape: shapes(internals, run) };
   }
 
-  const UNRELIABLE = ["Invalid numbers (NaN or Inf) on this prompt."];
+  const UNRELIABLE = ["NaN/Inf logits on this prompt."];
 
   /** Share of the two compared tokens that goes to B's token. 0.5 is no preference. */
   const lean = (gap) => 1 / (1 + Math.exp(-Math.max(-500, Math.min(500, gap))));
@@ -195,8 +195,8 @@ FL.insights = (() => {
     if (unreliable) return view("unreliable", UNRELIABLE);
     if (shape.layersDiffer) return view("not_aligned", [`${mismatch(shape)}, so their layers do not line up.`]);
     if (sameChoice) {
-      return view("same", gapAt(points[widest]) < SAME_LEAN ? ["No split. The two lines stay close at every layer."]
-        : [`No split. The models are furthest apart at layer ${points[widest].layer}.`]);
+      return view("same", gapAt(points[widest]) < SAME_LEAN ? ["No inflection layer. The two lines stay close at every layer."]
+        : [`No inflection layer. The models are furthest apart at layer ${points[widest].layer}.`]);
     }
 
     // The split layer is the engine's, the same as in the CLI. Saved runs get it when they load.
@@ -220,11 +220,11 @@ FL.insights = (() => {
     if (splitAt >= 0) {
       // "Favors" only for a clear share at the last layer. Under 60% of the two tokens, the side only leans.
       const verb = (gap) => (Math.max(lean(gap), 1 - lean(gap)) < 0.6 ? "leans slightly to " : "favors ");
-      return view("split", [`Split at layer ${points[splitAt].layer}: from there on, A ${verb(last.gapA)}`, toward(last.gapA), ` and B ${verb(last.gapB)}`, toward(last.gapB), ".", ...step],
+      return view("split", [`Inflection at layer ${points[splitAt].layer}: from there on, A ${verb(last.gapA)}`, toward(last.gapA), ` and B ${verb(last.gapB)}`, toward(last.gapB), ".", ...step],
         { split: splitAt, splitLayer: points[splitAt].layer, mover });
     }
-    if (last.gapA * last.gapB >= 0) return view("unclear", ["No split. At the last layer both favor ", toward(last.gapA), "."]);
-    return view("unclear", ["No clear split. At the last layer the gap between the models is too small to count."]);
+    if (last.gapA * last.gapB >= 0) return view("unclear", ["No inflection layer. At the last layer both favor ", toward(last.gapA), "."]);
+    return view("unclear", ["No clear inflection layer. At the last layer the gap between the models is too small to count."]);
   }
 
   /**
@@ -292,11 +292,11 @@ FL.insights = (() => {
     const points = shift.map((r) => ({ layer: r.layer, distance: comparable && r.norm_a > 0 ? r.l2_delta / r.norm_a : null, cosine: comparable ? r.cosine_sim ?? null : null, source: r }));
     const view = (kind, headline, matchedThrough = null, peak = null) => ({ kind, headline, comparable, points, matchedThrough, peak, shape });
 
-    if (!shift.length) return view("empty", ["No internal state was saved for this token."]);
+    if (!shift.length) return view("empty", ["No residual shift was saved for this token."]);
     if (unreliable) return view("unreliable", UNRELIABLE);
-    if (!shape.aligned) return view("not_aligned", [`${shape.hiddenDiffers ? hiddenMismatch(shape) : mismatch(shape)}, so their internal states cannot be compared.`]);
+    if (!shape.aligned) return view("not_aligned", [`${shape.hiddenDiffers ? hiddenMismatch(shape) : mismatch(shape)}, so their residual streams cannot be compared.`]);
     const known = points.filter((p) => p.distance !== null);
-    if (!known.length) return { ...view("empty", ["The internal state of this token cannot be compared."]), comparable: false };
+    if (!known.length) return { ...view("empty", ["The residual stream of this token cannot be compared."]), comparable: false };
     const firstApart = points.findIndex((p) => p.distance === null || p.distance > STATE_MATCH);
     const peak = Math.max(...known.map((p) => p.distance));
     if (firstApart < 0) return view("matched", [`Within ${STATE_MATCH * 100}% at every layer.`], points[points.length - 1].layer, peak);

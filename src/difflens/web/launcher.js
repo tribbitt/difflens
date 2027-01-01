@@ -7,12 +7,6 @@
  * host list and calls `setHosts`. Two modes share the page: "checkpoints" and "results".
  */
 FL.Launcher = class Launcher {
-  /** Names of the prompt kinds in the smoke pack. */
-  static KINDS = {
-    json: "JSON output", format: "Following a format", math: "Math", code: "Code", instruction: "Instructions", factual: "Facts",
-    overrefusal: "Safe questions", extraction: "Extracting data", reasoning: "Reasoning", tool_format: "Tool calls",
-    code_debug: "Debugging", conciseness: "Short answers", planning: "Planning",
-  };
   static MAX_PAIRS = 2; // more would cut the names
   /** Two small open models, for a machine with none: 269 MB each. */
   static EXAMPLE = ["HuggingFaceTB/SmolLM2-135M", "HuggingFaceTB/SmolLM2-135M-Instruct"];
@@ -22,7 +16,7 @@ FL.Launcher = class Launcher {
     this.app = app;
     this.mode = "checkpoints";
     this.hosts = [{ host: "local", kind: "local", gpus: [] }];
-    this.localName = "This computer";
+    this.localName = "local";
     this.gpus = [];
     this.models = []; // from /api/models/recent
     this.files = new Map(); // what the server says about each chosen file, by its kind and path
@@ -111,28 +105,28 @@ FL.Launcher = class Launcher {
     this.suiteKind = "smoke";
 
     // Advanced options
-    el.dtype = select({ label: "Number format", options: [["bf16", "bf16"], ["fp16", "fp16"], ["fp32", "fp32"]], value: "bf16", onChange: choose("dtype") });
+    el.dtype = select({ label: "dtype", options: [["bf16", "bf16"], ["fp16", "fp16"], ["fp32", "fp32"]], value: "bf16", onChange: choose("dtype") });
     el.gpu = select({ label: "GPU", options: [["", "Automatic"]], value: "", onChange: choose("gpu") });
     el.sampling = segmented("Sampling", [["", "Default"], ["greedy", "Greedy"], ["sampled", "Sampled"]], "", () => this.renderAdvanced());
     el.samplingNote = h("p", { class: "hint" });
     el.sampledFields = h("div", { class: "number-fields", hidden: true },
-      number("samples", "Answers per prompt", "1", { min: 1, max: 64, step: 1 }),
-      number("temperature", "Temperature", "0.6", { min: 0, max: 5, step: "any" }),
-      number("topP", "Top-p", "0.95", { min: 0, max: 1, step: "any" }),
-      number("seed", "Seed", "42", { step: 1 }));
+      number("samples", "k", "1", { min: 1, max: 64, step: 1 }, "Answers per prompt."),
+      number("temperature", "temperature", "0.6", { min: 0, max: 5, step: "any" }),
+      number("topP", "top_p", "0.95", { min: 0, max: 1, step: "any" }),
+      number("seed", "seed", "42", { step: 1 }));
     el.advancedTitle = h("span", null, "Advanced options");
     el.advanced = h("details", { class: "advanced" },
       h("summary", null, icon("chevron", "twist"), el.advancedTitle),
       h("div", { class: "advanced-body" },
         h("div", { class: "number-fields" },
-          h("div", { class: "field" }, h("span", { class: "field-label" }, "Number format", el.dtypeMark), el.dtype),
+          h("div", { class: "field" }, h("span", { class: "field-label" }, "dtype", el.dtypeMark), el.dtype),
           el.gpuField = h("div", { class: "field", hidden: true }, h("span", { class: "field-label" }, "GPU", el.gpuMark), el.gpu),
-          number("maxTokens", "Max tokens per answer", "256", { min: 1, max: 32768, step: 1 }, "Longer answers are cut off.")),
+          number("maxTokens", "max_new_tokens", "256", { min: 1, max: 32768, step: 1 }, "Longer answers are cut off.")),
         h("div", { class: "field" }, h("span", { class: "field-label" }, "Sampling"), h("div", null, el.sampling), el.samplingNote, el.sampledFields),
         h("div", { class: "switches" },
-          toggle("sequential", "Load one model at a time", "Uses less memory, but is slower. Same answers."),
-          toggle("force", "Ignore saved results", "Run again even if this comparison is saved."),
-          toggle("trustRemoteCode", "Trust remote code", "Runs Python code from the model. Only for models you trust.")),
+          toggle("sequential", "sequential", "Loads one model at a time. Uses less memory, but is slower. Same answers."),
+          toggle("force", "force", "Runs again even if this comparison is saved."),
+          toggle("trustRemoteCode", "trust_remote_code", "Runs Python code from the model. Only for models you trust.")),
         el.baseField = h("div", { class: "field", hidden: true }, h("span", { class: "field-label" }, "Base model of the adapter", FL.helpButton("adapter")), el.base.el)));
 
     // Setup check
@@ -140,7 +134,7 @@ FL.Launcher = class Launcher {
     el.checkBody = h("div", { class: "setup-body", "aria-live": "polite" });
     el.launchNote = h("p", { class: "launch-note", role: "status" });
     el.launch = h("button", { type: "submit", class: "btn btn-primary btn-large" }, "Compare");
-    el.setup = h("section", { class: "setup", "aria-label": "Setup", hidden: true }, el.checkHead, el.checkBody);
+    el.setup = h("section", { class: "setup", "aria-label": "Preflight", hidden: true }, el.checkHead, el.checkBody);
 
     el.checkpoints = h("form", { class: "launch-form", novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.launch(); } },
       head("Compare two models", [el.pairs, el.lead], el.machine),
@@ -186,10 +180,10 @@ FL.Launcher = class Launcher {
             h("dt", null, h("code", null, "id")), h("dd", null, "Same in both files"),
             h("dt", null, h("code", null, "output")), h("dd", null, "Required. The answer"),
             h("dt", null, h("code", null, "prompt")), h("dd", null, "The question"),
-            h("dt", null, h("code", null, "tag")), h("dd", null, "guard (must keep working) or target (should improve)"),
+            h("dt", null, h("code", null, "tag")), h("dd", null, "guard (must still pass) or target (is meant to improve)"),
             h("dt", null, h("code", null, "passed")), h("dd", null, "true or false, if already scored")),
           h("pre", { class: "text-block" }, '{"id": "q1", "prompt": "…",\n "output": "…", "passed": true}'),
-          h("p", { class: "hint" }, "Eval files have no X-ray.")))),
+          h("p", { class: "hint" }, "Eval files have no token scores.")))),
       h("div", { class: "launch-foot" }, el.resultsNote, el.launchResults));
   }
 
@@ -267,7 +261,7 @@ FL.Launcher = class Launcher {
 
   // ---------------------------------------------------------------- hosts
 
-  /** Called by the app when it knows the hosts. `localName` is "This Mac" or "This computer". */
+  /** Called by the app when it knows the hosts. `localName` is what this machine is called. */
   setHosts(hosts, localName) {
     this.hosts = hosts;
     this.localName = localName;
@@ -563,7 +557,7 @@ FL.Launcher = class Launcher {
     const title = { smoke: "Built-in prompts", file: "Suite file", same: "Same prompts", run: "Regressions" }[kind];
     FL.fill(el.suiteTitle, title, kind !== "file" && prompts && h("span", { class: "tag" }, ` · ${prompts.length}`));
     el.suiteNote.textContent = {
-      smoke: prompts ? `${count("guard")} must keep working · ${count("target")} should improve` : "Loading prompts",
+      smoke: prompts ? `${count("guard")} guard · ${count("target")} target` : "Loading prompts",
       file: "Your own prompts and checks.",
       same: this.fromRun && `From ${FL.modelName(this.fromRun.model_a.raw)} → ${FL.modelName(this.fromRun.model_b.raw)}`,
       run: "Prompts that passed in A and failed in B.",
@@ -611,11 +605,11 @@ FL.Launcher = class Launcher {
       box.hidden = !carried.length && !saved.length;
       if (box.hidden) { FL.fill(box); return; }
       const drop = (names) => this.dropMeasures(names);
-      FL.fill(box, h("span", { class: "measures-line-label" }, "Measures"),
+      FL.fill(box, h("span", { class: "measures-line-label" }, "Metrics"),
         carried.length > 0 && h("span", { class: "measure-pick is-carried", title: "From the run that this comparison starts from" }, `${carried.map((m) => m.name).join(", ")} (from the earlier run)`),
         saved.map((m) => h("span", { class: "measure-pick", title: FL.measures.howText(m) }, h("span", { class: "truncate" }, m.name),
           h("button", { type: "button", class: "btn btn-icon", title: `Stop using ${m.name} in new comparisons`, "aria-label": `Stop using ${m.name} in new comparisons`, onclick: () => drop([m.name]) }, icon("close")))),
-        saved.length > 1 && h("button", { type: "button", class: "link", title: "Stop using these measures in new comparisons", onclick: () => drop(saved.map((m) => m.name)) }, "Remove all"));
+        saved.length > 1 && h("button", { type: "button", class: "link", title: "Stop using these metrics in new comparisons", onclick: () => drop(saved.map((m) => m.name)) }, "Remove all"));
     };
     draw(this.el.measures, true);
     draw(this.el.resultsMeasures, false);
@@ -651,13 +645,12 @@ FL.Launcher = class Launcher {
 
   renderPack(prompts) {
     const { h, icon } = FL;
-    const { KINDS } = FL.Launcher;
     const textOf = (p) => p.prompt || (p.messages || []).map((m) => m.content).join("\n");
     const row = (p) => h("details", { class: "pack-row" },
-      h("summary", null, icon("chevron", "twist"), h("span", { class: "pack-kind" }, KINDS[p.category] || p.category || p.id), h("span", { class: "truncate muted" }, textOf(p))),
+      h("summary", null, icon("chevron", "twist"), h("span", { class: "pack-kind" }, p.category || p.id), h("span", { class: "truncate muted" }, textOf(p))),
       h("div", { class: "pack-detail" }, h("p", { class: "prompt-text" }, textOf(p)),
         (p.checks || []).length > 0 && h("ul", { class: "pack-checks" }, this.checkText(p).map((text) => h("li", null, icon("check"), text)))));
-    const groups = [["guard", "Must keep working", "keep"], ["target", "Should improve", "improve"], ["neutral", "Just watching"]]
+    const groups = [["guard", "guard", "keep"], ["target", "target", "improve"], ["neutral", "neutral"]]
       .map(([tag, title, help]) => ({ title, help, list: prompts.filter((p) => p.tag === tag) })).filter((g) => g.list.length);
     FL.fill(this.el.pack, groups.map(({ title, help, list }) => h("section", { "aria-label": title },
       h("h3", { class: "pack-title" }, title, h("span", { class: "tag" }, list.length), help && FL.helpButton(help)), list.map(row))));
@@ -817,7 +810,7 @@ FL.Launcher = class Launcher {
     const isStale = Boolean(report) && !this.isCurrent;
     el.setup.classList.toggle("is-stale", isStale);
     el.setup.hidden = !report && !isBusy && !this.checkError; // nothing to say before two models are there
-    FL.fill(el.checkHead, h("h2", null, "Setup"), FL.helpButton("setup"), h("div", { class: "spacer" }),
+    FL.fill(el.checkHead, h("h2", null, "Preflight"), FL.helpButton("setup"), h("div", { class: "spacer" }),
       isBusy ? h("span", { class: "hint" }, "Checking") : (report || this.checkError) && h("button", { type: "button", class: "btn btn-quiet", onclick: () => this.checkAgain() }, isStale ? "Check now" : "Check again"));
 
     const meter = isBusy && h("div", { class: "meter is-waiting", role: "progressbar", "aria-label": "Checking the models" }, h("i"));
@@ -904,7 +897,7 @@ FL.Launcher = class Launcher {
     const dtype = r.flag.match(/--dtype (\w+)/)?.[1];
     const isSequential = r.flag.includes("--sequential");
     const canApply = (!gpu || this.gpus.some((g) => String(g.index) === gpu)) && Boolean(gpu || dtype || isSequential);
-    const title = [gpu && `Use GPU ${gpu}`, isSequential && "Load one model at a time", dtype && `Use ${dtype}`].filter(Boolean).join(". ") || r.flag;
+    const title = [gpu && `Use GPU ${gpu}`, isSequential && "Use sequential", dtype && `Use ${dtype}`].filter(Boolean).join(". ") || r.flag;
     const card = (report.gpus || []).find((g) => String(g.index) === gpu);
     const less = report.vram_error?.details?.sequential_peak_vram_gb;
     const text = [
@@ -930,8 +923,8 @@ FL.Launcher = class Launcher {
     const rows = [
       ["Format", (m) => m.format], ["Architecture", (m) => m.architecture], ["Layers", (m) => m.num_hidden_layers], ["Hidden size", (m) => m.hidden_size],
       ["Vocabulary", (m) => m.vocab_size], ["Parameters", (m) => (m.estimated_params_b ? `${num(m.estimated_params_b, 2)}B` : null)],
-      ["Chat format", (m) => m.chat_template_hash?.slice(0, 8) || (m.has_chat_template === false ? "none" : null)],
-      ["Stop token", (m) => (m.eos_token_id === null ? null : [m.eos_token_id].flat().join(", "))],
+      ["Chat template", (m) => m.chat_template_hash?.slice(0, 8) || (m.has_chat_template === false ? "none" : null)],
+      ["EOS token", (m) => (m.eos_token_id === null ? null : [m.eos_token_id].flat().join(", "))],
       ["LoRA", (m) => (m.lora_r ? `rank ${m.lora_r}, alpha ${m.lora_alpha}` : null)], ["Base", (m) => m.base_model_name_or_path && (FL.hubName(m.base_model_name_or_path) ?? m.base_model_name_or_path)],
     ].map(([label, get]) => [label, get(a) ?? "–", get(b) ?? "–"]).filter(([, x, y]) => x !== "–" || y !== "–");
     return rows.length > 0 && h("details", { class: "files" }, h("summary", null, FL.icon("chevron", "twist"), "Compare the model files"),
@@ -968,9 +961,9 @@ FL.Launcher = class Launcher {
     const report = this.isCurrent ? this.checked.report : null;
     el.baseField.hidden = !el.base.value && !["modelA", "modelB"].some((name) => this.known.get(el[name].value)?.is_lora) && ![report?.model_a, report?.model_b].some((m) => m?.format === "lora_adapter");
     el.samplingNote.textContent = {
-      "": "Uses the suite file. Without one, each model always picks its most likely token.",
-      greedy: "Each model always picks its most likely token. The same run gives the same answers.",
-      sampled: "Each model picks tokens at random by their odds. Use more answers per prompt to get pass rates.",
+      "": "Uses the suite file. Without one, greedy.",
+      greedy: "Each model always takes its top-1 token. The same run gives the same answers.",
+      sampled: "Each model samples its tokens. Set k above 1 to get pass rates.",
     }[el.sampling.value];
   }
 

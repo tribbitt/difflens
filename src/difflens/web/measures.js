@@ -50,7 +50,7 @@ FL.measures = (() => {
       number: arg === NUMBER ? "The first number in the answer" : arg.endsWith(`\\D*?${NUMBER}`) && plainOf(arg.slice(0, -NUMBER.length - 4)) !== null
         ? `The number after "${plainOf(arg.slice(0, -NUMBER.length - 4))}"` : `A number found by the pattern ${arg}`,
       json: "Writes valid JSON",
-      no_loop: "Stops by itself",
+      no_loop: "Stops on EOS",
       contains: `Contains "${arg}"`,
       not_contains: `Does not contain "${arg}"`,
       regex: `Matches the pattern ${arg}`,
@@ -138,7 +138,7 @@ FL.measures = (() => {
       const k = word === "worse" ? m.summary.worse : m.summary.improved;
       return `${word} on ${m.name} in ${k} of ${plural(m.summary.compared, "prompt")}`;
     }
-    return measures.length === 2 ? `${word} on ${measures[0].name} and ${measures[1].name}` : `${word} on ${measures.length} measures`;
+    return measures.length === 2 ? `${word} on ${measures[0].name} and ${measures[1].name}` : `${word} on ${measures.length} metrics`;
   }
 
   /** The measures of a run that got worse and better, for the headline. */
@@ -186,7 +186,7 @@ FL.measures = (() => {
     contains: { label: "Contains", kind: "yes_no", value: "text", placeholder: "Text to look for", better: null },
     not_contains: { label: "Does not contain", kind: "yes_no", value: "text", placeholder: "Text that must not be there", better: null },
     json: { label: "Valid JSON", kind: "yes_no", name: "valid JSON", better: "yes" },
-    no_loop: { label: "Stops by itself", kind: "yes_no", name: "stops by itself", better: "yes" },
+    no_loop: { label: "Stops on EOS", kind: "yes_no", name: "stops on EOS", better: "yes" },
     regex: { label: "Matches a pattern", kind: "yes_no", value: "text", placeholder: "Regular expression", better: null },
   };
 
@@ -203,7 +203,7 @@ FL.measures = (() => {
     const text = String(fields.text ?? "");
     const ask = String(fields.ask ?? "").trim();
     const name = String(fields.name ?? "").trim() || way.name || "";
-    if (!name) return { error: "Give the measure a name.", field: "name" };
+    if (!name) return { error: "Give the metric a name.", field: "name" };
     if (name.length > 60) return { error: "A name can have at most 60 characters.", field: "name" };
     const better = fields.better || null;
     const spec = { name };
@@ -269,7 +269,7 @@ FL.measures = (() => {
     const judged = list(run).filter((m) => isJudged(m) && m.summary?.missing > 0);
     const total = judged.reduce((sum, m) => sum + m.summary.missing, 0);
     if (!total) return "";
-    return judged.length === 1 ? `${plural(total, "answer")} to score for ${judged[0].name}` : `${plural(total, "score")} to give, on ${judged.length} measures`;
+    return judged.length === 1 ? `${plural(total, "answer")} to score for ${judged[0].name}` : `${plural(total, "score")} to give, on ${judged.length} metrics`;
   }
 
   // ---------------------------------------------------------------- saved specs
@@ -464,7 +464,7 @@ FL.measures = (() => {
       waiting && h("p", { class: "measure-wait" }, `${waiting}. `, h("button", { type: "button", class: "link", onclick: () => scoreHere(view) }, "Score here"), " or ",
         h("button", { type: "button", class: "link", title: "Steps that an agent can follow with the difflens command", onclick: async () => { if (await FL.copyText(agentText(run))) view.notify("Copied the instructions", "good"); } }, "copy instructions for an agent"), "."),
       canAdd && (view.isMeasureFormOpen ? form(view)
-        : h("button", { type: "button", class: "btn btn-quiet measure-add", title: "Judge the answers by what matters to you: a question, or a rule such as the number of words", onclick: () => { view.isMeasureFormOpen = true; view.renderDetail(); view.els.detail.querySelector(".measure-form input")?.focus(); } }, icon("plus"), "Add measure")));
+        : h("button", { type: "button", class: "btn btn-quiet measure-add", title: "Judge the answers by what matters to you: a question, or a rule such as the number of words", onclick: () => { view.isMeasureFormOpen = true; view.renderDetail(); view.els.detail.querySelector(".measure-form input")?.focus(); } }, icon("plus"), "Add metric")));
   }
 
   /** Remove at once for a rule, which can score again. A measure with scores asks first, because they go too. */
@@ -523,7 +523,7 @@ FL.measures = (() => {
       }
       const taken = list(view.run).find((m) => sameName(m.name, spec.name));
       if (taken) {
-        error.textContent = `This run has a measure named ${taken.name} already.`;
+        error.textContent = `This run has a metric named ${taken.name} already.`;
         formEl.querySelector('[name="name"]').focus();
         return;
       }
@@ -558,7 +558,7 @@ FL.measures = (() => {
       h("label", { class: "switch measure-remember" }, h("input", { type: "checkbox", role: "switch", checked: draft.remember, onchange: (ev) => { draft.remember = ev.target.checked; } }), "Use in new comparisons too"),
       h("p", { class: "form-error is-bad", role: "alert" }),
       h("div", { class: "form-actions" },
-        h("button", { type: "submit", class: "btn btn-primary" }, "Add measure"),
+        h("button", { type: "submit", class: "btn btn-primary" }, "Add metric"),
         h("button", { type: "button", class: "btn", onclick: () => { view.measureDraft = null; view.isMeasureFormOpen = false; redraw(".measure-add"); } }, "Cancel")));
   }
 

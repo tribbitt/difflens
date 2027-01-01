@@ -144,12 +144,12 @@
 
   // ---------------------------------------------------------------- sidebar: machine
 
-  let machine = { name: "This computer", gpus: [] };
+  let machine = { name: "local", gpus: [] };
   let version = "";
 
   async function loadHosts() {
     const { hosts, local_gpus: gpus } = await api("/api/hosts");
-    machine = { name: gpus.some((g) => g.backend === "mps") ? "This Mac" : "This computer", gpus };
+    machine = { name: "local", gpus };
     renderHost();
     launcher.setHosts(hosts, machine.name);
   }
@@ -188,7 +188,7 @@
         packages,
         version && [h("dt", null, "DiffLens"), h("dd", null, version)]),
       h("div", { class: "host-actions" }, unloadButton),
-      h("p", { class: "hint" }, "X-ray keeps both models in memory."));
+      h("p", { class: "hint" }, "Rebranch and internals keep both models in memory."));
   }
 
   function updateHostPanel() {

@@ -45,12 +45,14 @@ FL.explain = (() => {
     return `${cut.slice(0, space > max * 0.6 ? space : cut.length)}…`;
   }
 
-  /** Whole percent. Never shows 0% or 100%, because the engine rounds and the true value is in between. */
+  /** A probability. The engine rounds to six digits, so 0 is less than 1e-6. A value that would round to 100% says so. */
   function percent(p) {
     if (!isNum(p)) return "–";
-    if (p < 0.01) return "<1%";
-    if (p > 0.99) return ">99%";
-    return `${Math.round(p * 100)}%`;
+    if (p <= 0) return "<1e-6";
+    if (p < 1e-4) return p.toExponential(1);
+    if (p > 0.9999) return ">99.99%";
+    const isNearEnd = p < 0.01 || p > 0.99;
+    return `${(p * 100).toFixed(isNearEnd ? 2 : 1)}%`;
   }
 
   const STOP_TOKEN = /^(<\|(im_end|endoftext|eot_id|end_of_text|end|eom_id|return)\|>|<\/s>|<eos>|<end_of_turn>|<｜end▁of▁sentence｜>)$/;
@@ -59,7 +61,7 @@ FL.explain = (() => {
   function tokenName(text) {
     const raw = String(text ?? "");
     if (raw === "") return "an empty token";
-    if (STOP_TOKEN.test(raw)) return `the stop token ${raw}`;
+    if (STOP_TOKEN.test(raw)) return `the EOS token ${raw}`;
     if (/^\s+$/.test(raw)) {
       const breaks = (raw.match(/\n/g) || []).length;
       if (breaks) return breaks === 1 ? "a line break" : `${breaks} line breaks`;
@@ -179,11 +181,11 @@ FL.explain = (() => {
     const tokens = p[`token_count_${side}`];
     const isOpenEnded = reason === "loop" || reason === "max_tokens";
     const phrase = isOpenEnded && memo(p, `loop_${side}`, [p[`text_${side}`]], () => repeatedPhrase(p[`text_${side}`]));
-    if (phrase) return { kind: "loop", text: `got stuck repeating "${clip(phrase, 48)}"`, phrase };
-    if (reason === "loop") return { kind: "loop", text: "got stuck in a loop" };
+    if (phrase) return { kind: "loop", text: `got into a repetition loop on "${clip(phrase, 48)}"`, phrase };
+    if (reason === "loop") return { kind: "loop", text: "got into a repetition loop" };
     const exact = p.lockstep_source !== "none" && tokens > 0; // results files only have estimated token counts
-    if (reason === "eos") return { kind: "stopped", text: exact ? `stopped by itself after ${plural(tokens, "token")}` : "stopped by itself" };
-    if (reason === "max_tokens") return { kind: "cut", text: exact ? `kept writing until the ${tokens}-token limit` : "kept writing until its token limit" };
+    if (reason === "eos") return { kind: "stopped", text: exact ? `stopped on EOS after ${plural(tokens, "token")}` : "stopped on EOS" };
+    if (reason === "max_tokens") return { kind: "cut", text: exact ? `hit max_tokens (${tokens})` : "hit max_tokens" };
     return { kind: "unknown", text: "ended for an unknown reason" };
   }
 
@@ -205,8 +207,8 @@ FL.explain = (() => {
       case "regex": return make(`Matches the pattern ${value}`, `does not match the pattern ${value}`, `neither model matches the pattern ${value}`);
       case "exact_match": return make(`Is exactly "${clip(value, 40)}"`, `is not exactly "${clip(value, 40)}"`, `neither model wrote exactly "${clip(value, 40)}"`);
       case "stop_reason": {
-        const why = outcome?.detail === "stop_reason=loop" ? "got stuck in a loop" : "did not stop before the token limit";
-        return make("Stops by itself", why, "neither model stopped by itself");
+        const why = outcome?.detail === "stop_reason=loop" ? "got into a repetition loop" : "hit max_tokens";
+        return make("Stops on EOS", why, "neither model stopped on EOS");
       }
       case "max_length": return make(`Stays within ${value || 500} characters`, `wrote ${length ?? "too many"} characters, over the limit of ${value || 500}`, `both models wrote more than ${value || 500} characters`);
       case "min_length": return make(`Has at least ${value || 1} characters`, `wrote only ${length ?? "a few"} characters, under the minimum of ${value || 1}`, `both models wrote fewer than ${value || 1} characters`);
@@ -245,17 +247,17 @@ FL.explain = (() => {
     return isNum(mean) ? mean : null;
   }
 
-  // The first two steps have no tint. If "Tiny nudge" had one, a normal run would color almost every token.
-  // Each text says what the number is, and no more: "Identical" is only for a KL of exactly 0.
+  // The first step has no tint. A fine-tune can move most tokens by a KL of 0.01 to 0.1, so the second step has a faint one.
+  // The number itself is the text. The steps only choose a tint.
   const LEVELS = [
-    { key: "near_zero", step: 0, label: "Near zero", shortLabel: "Near zero", tintClass: "", detail: "The odds differ, but by less than the noise floor." },
-    { key: "tiny", step: 1, label: "Tiny nudge", shortLabel: "Tiny", tintClass: "", detail: "The odds moved a little." },
-    { key: "noticeable", step: 2, label: "Noticeable shift", shortLabel: "Noticeable", tintClass: "is-moderate", detail: "The odds clearly moved." },
-    { key: "strong", step: 3, label: "Strong difference", shortLabel: "Strong", tintClass: "is-large", detail: "The models give very different odds for the next token." },
+    { key: "near_zero", step: 0, tintClass: "" },
+    { key: "tiny", step: 1, tintClass: "is-small" },
+    { key: "noticeable", step: 2, tintClass: "is-moderate" },
+    { key: "strong", step: 3, tintClass: "is-large" },
   ];
-  const IDENTICAL = { ...LEVELS[0], key: "identical", label: "Identical", shortLabel: "Identical", detail: "The odds are the same." };
-  const UNMEASURED = { key: "unmeasured", step: null, label: "Not measured", shortLabel: "Not measured", tintClass: "is-unknown", detail: "This comparison has no per-token scores.", kl: null, klText: "–" };
-  const INVALID = { key: "invalid", step: null, label: "Invalid numbers", shortLabel: "Invalid", tintClass: "is-unknown", detail: "A model gave NaN or Inf here, so its odds are not real.", kl: null, klText: "–" };
+  const IDENTICAL = { ...LEVELS[0], key: "identical" };
+  const UNMEASURED = { key: "unmeasured", step: null, tintClass: "is-unknown", kl: null, klText: "KL not measured" };
+  const INVALID = { key: "invalid", step: null, tintClass: "is-unknown", kl: null, klText: "NaN/Inf logits" };
 
   /**
    * A KL value in words. This is the only KL scale in the app. `step` is 0 to 3, or null when there is no usable
@@ -263,17 +265,14 @@ FL.explain = (() => {
    * (a disagreement, `is_rank1_flip`). Pass `token` to describe one token, so the detail can say both.
    */
   function explainDivergenceLevel(value, { token = null, noiseFloor = 0 } = {}) {
-    if ((value === null || value === undefined) && !token) return { ...UNMEASURED };
+    if ((value === null || value === undefined) && !token) return { ...UNMEASURED }; // a token without a value has NaN or Inf
     if (!isNum(value) || value === INVALID_KL) return { ...INVALID };
     let level = LEVELS[3];
     if (value <= 0) level = IDENTICAL;
     else if (value <= Math.max(noiseFloor || 0, KL_FLOOR)) level = LEVELS[0];
     else if (value < KL_TINY) level = LEVELS[1];
     else if (value < KL_STRONG) level = LEVELS[2];
-    const detail = token && level.step === 3 && (token.is_rank1_flip
-      ? "The models give very different odds, and put different tokens first."
-      : "Both models put the same token first, but with very different confidence.");
-    return { ...level, ...(detail && { detail }), kl: value, klText: `KL ${klNumber(value)}` };
+    return { ...level, kl: value, klText: `KL ${klNumber(value)}` };
   }
 
   /** The level of a whole prompt, from its mean KL. */
@@ -295,11 +294,11 @@ FL.explain = (() => {
   function tokenParts(tok, nameA, nameB, side) {
     const [a, b] = [{ token: tok.top1_text_a }, { token: tok.top1_text_b }];
     const kind = change(tok);
-    if (kind === "unknown") return { kind, parts: ["Invalid numbers (NaN or Inf) at this token."] };
+    if (kind === "unknown") return { kind, parts: ["NaN/Inf logits at this token."] };
     if (kind === "same") return { kind, parts: ["Both expected ", a, "."] };
     if (kind === "same_choice") {
       const unsure = tok.top1_prob_a < tok.top1_prob_b ? nameA : nameB;
-      return { kind, parts: ["Both expected ", a, `. ${unsure} was less sure.`] };
+      return { kind, parts: ["Both expected ", a, `. ${unsure} gives it less probability.`] };
     }
     // "chose" is only true for the model that wrote the text, and only if it took its top choice.
     const act = (own, id, part) => {
@@ -339,7 +338,7 @@ FL.explain = (() => {
     const [total, lost] = [measured.length, tokens.length - measured.length];
     const same = count(measured, (t) => !t.is_rank1_flip);
     if (!total) return { same, total, lost, text: "Not measured" };
-    return { same, total, lost, text: `${same} of ${total} agree${lost ? ` · ${lost} not measured` : ""}` };
+    return { same, total, lost, text: `Top-1 match ${same} of ${total}${lost ? ` · ${lost} not measured` : ""}` };
   }
 
   /**
@@ -349,10 +348,10 @@ FL.explain = (() => {
    */
   function lockstepFormatNote(p, run, { isShort = false } = {}) {
     if (p.lockstep_source === "none" || !p.lockstep_tokens?.length || p.rendered_prompt_match !== false) return null;
-    if (isShort) return `Both models read ${p.lockstep_source === "a" ? "A" : "B"}'s chat format here.`;
+    if (isShort) return `Both models read ${p.lockstep_source === "a" ? "A" : "B"}'s chat template here.`;
     const n = speakers(run);
     const [writer, reader] = p.lockstep_source === "a" ? [n.a, n.b] : [n.b, n.a];
-    return `Both models read ${writer}'s chat format here. ${reader} wrote its own answer in its own format.`;
+    return `Both models read ${writer}'s chat template here. ${reader} wrote its own answer with its own template.`;
   }
 
   /** How the chat format differs between the models, or null if both read the same text. */
@@ -367,7 +366,7 @@ FL.explain = (() => {
     const oneSided = (tagged, plain, tag) => `${tagged} read this prompt inside chat tags such as ${tag}. ${plain} read the plain text (${size}).`;
     if (b.length && !a.length) return oneSided(n.b, n.a, b[0]);
     if (a.length && !b.length) return oneSided(n.a, n.b, a[0]);
-    return `The two models read this prompt in different formats (${size}).`;
+    return `The two models read this prompt with different chat templates (${size}).`;
   }
 
   const PURE_SSM = /^(mamba2?|falcon_mamba)$/;
@@ -396,7 +395,7 @@ FL.explain = (() => {
   // ---------------------------------------------------------------- prompts
 
   const STATUS = {
-    unreliable: { label: "Invalid numbers", tone: "bad", hint: "A model gave NaN or Inf" },
+    unreliable: { label: "NaN/Inf logits", tone: "bad", hint: "The logits of a model have NaN or Inf" },
     broke: { label: "Regressed", tone: "bad", hint: "Passed in A, failed in B" },
     fixed: { label: "Fixed", tone: "good", hint: "Failed in A, passed in B" },
     both_failed: { label: "Both failed", tone: "warn", hint: "Failed in A and in B" },
@@ -426,7 +425,7 @@ FL.explain = (() => {
     let text;
     if (status.key === "unreliable") {
       const who = { a: n.a, b: n.b, both: "Both models" }[p.non_finite_side] || "A model";
-      text = `${who} gave invalid numbers (NaN or Inf). Do not trust these scores.`;
+      text = `${who} has NaN/Inf logits. Do not trust these scores.`;
     } else if (sampled && status.key !== "same" && status.key !== "changed") {
       text = rates;
     } else if (status.key === "broke") {
@@ -467,9 +466,9 @@ FL.explain = (() => {
     LORA_NOOP_ADAPTER: ["blocks", (m) => `The adapter in ${m} does nothing`, "Its weights or its scale are zero, so both models would give the same output. Check that training updated the adapter."],
     LORA_BASE_MISMATCH: ["comparison", () => "The adapter was trained on a different base model", "Changes can come from the base model and not from the adapter. Compare the adapter with the base it was trained on."],
     LORA_BASE_REVISION_MISMATCH: ["comparison", () => "The adapter was trained on another revision of the base", "The base here is another version of the same Hub model. Changes can come from that version and not from the adapter. Use the revision that the adapter was trained on."],
-    CHAT_TEMPLATE_MISMATCH: ["comparison", (m, r) => (r?.model_a?.has_chat_template === false ? "Only Model B uses a chat format" : r?.model_b?.has_chat_template === false ? "Only Model A uses a chat format" : "The models use different chat formats"),
+    CHAT_TEMPLATE_MISMATCH: ["comparison", (m, r) => (r?.model_a?.has_chat_template === false ? "Only Model B has a chat template" : r?.model_b?.has_chat_template === false ? "Only Model A has a chat template" : "The models have different chat templates"),
       "One model reads your prompt inside chat tags that the other does not get. This alone can cause large differences, even with the same weights."],
-    EOS_TOKEN_DRIFT: ["comparison", () => "The models stop on different tokens", "One model can stop early or keep writing because of this setting, not because of what it learned."],
+    EOS_TOKEN_DRIFT: ["comparison", () => "The models have different EOS tokens", "One model can stop early or keep writing because of this setting, not because of what it learned."],
     VOCAB_SIZE_MISMATCH: ["comparison", () => "The models have different vocabularies", "DiffLens compares the tokens that both models have. Tokens that only one model has are counted apart."],
     DOUBLE_BOS_HAZARD: ["training", (m) => `${m} can get two start tokens`, "DiffLens handles this. Your own serving code can still add the start token twice, which lowers quality."],
     PAD_EQUALS_EOS_WARNING: ["training", (m) => `${m} uses one token for padding and for stopping`, "This does not affect the comparison. If you fine-tuned this model, it may not have learned when to stop."],
@@ -502,7 +501,7 @@ FL.explain = (() => {
     return { code: finding.code, scope, title: entry ? upper(entry[1](who, report, finding)) : finding.message, meaning, raw: finding.message, fix: finding.fix_hint || "" };
   }
 
-  const SCOPES = [["blocks", "Fix first"], ["comparison", "Can change answers"], ["training", "For your training"], ["speed", "Loading"]];
+  const SCOPES = [["blocks", "Blocking"], ["comparison", "Confounders"], ["training", "Training warnings"], ["speed", "Execution"]];
 
   /** The setup check in one headline, with its findings in groups. Empty groups are left out. */
   function summarizePreflight(report) {
@@ -511,7 +510,7 @@ FL.explain = (() => {
     const findings = [...(report.findings || []), memory].filter(Boolean).map((f) => explainFinding(f, report));
     const groups = SCOPES.map(([scope, title]) => ({ scope, title, findings: findings.filter((f) => f.scope === scope) }));
     const counts = Object.fromEntries(groups.map((g) => [g.scope, g.findings.length]));
-    const [tone, headline] = counts.blocks ? ["bad", `${plural(counts.blocks, "thing")} to fix first`]
+    const [tone, headline] = counts.blocks ? ["bad", `${plural(counts.blocks, "blocking finding")}`]
       : report.ok === false ? ["bad", "The check failed"]
         : counts.comparison ? ["warn", `Ready · ${plural(counts.comparison, "note")}`]
           : ["neutral", "Ready"];
@@ -523,8 +522,8 @@ FL.explain = (() => {
     const codes = new Set((run.preflight?.findings || []).map((f) => f.code));
     const formatted = (run.prompts || []).some((p) => p.rendered_prompt_match === false);
     return [
-      codes.has("CHAT_TEMPLATE_MISMATCH") && formatted && "chat format",
-      codes.has("EOS_TOKEN_DRIFT") && "stop token",
+      codes.has("CHAT_TEMPLATE_MISMATCH") && formatted && "chat template",
+      codes.has("EOS_TOKEN_DRIFT") && "EOS token",
       codes.has("VOCAB_SIZE_MISMATCH") && "vocabulary",
       codes.has("LORA_BASE_MISMATCH") && "base model",
     ].filter(Boolean);
@@ -536,8 +535,8 @@ FL.explain = (() => {
     OUT_OF_MEMORY: "Out of GPU memory",
     VRAM_INSUFFICIENT: "Not enough GPU memory",
     GPU_LEASE_CONFLICT: "Another run is using the GPU",
-    PREFLIGHT_FAILED: "The setup check found a problem",
-    PREFLIGHT_ERROR: "The setup check could not run",
+    PREFLIGHT_FAILED: "Preflight found a problem",
+    PREFLIGHT_ERROR: "Preflight could not run",
     CROSS_HOST_REFUSED: "The models are on different machines",
     SSH_UNREACHABLE: "DiffLens could not reach the remote machine",
     REMOTE_SSH_FAILED: "DiffLens could not reach the remote machine",
@@ -611,7 +610,7 @@ FL.explain = (() => {
     return null;
   }
 
-  const STAGES = { queued: "Waiting to start", preflight: "Checking the setup", loading: "Loading the models", running: "Comparing", internals: "Reading the layers", completed: "Finishing" };
+  const STAGES = { queued: "Waiting to start", preflight: "Running preflight", loading: "Loading the models", running: "Comparing", internals: "Reading the layers", completed: "Finishing" };
 
   /** Whether `progress` says which pass of one model at a time it is in. Older and remote workers leave this out. */
   const isPass = (p) => p.pass_count > 1 && p.pass_index >= 1 && p.pass_index <= p.pass_count && isNum(p.pass_completed) && p.total_prompts > 0;
@@ -743,7 +742,7 @@ FL.explain = (() => {
     let tone;
     let headline;
     if (counts.unreliable) {
-      [level, tone, headline] = ["unreliable", "bad", `Invalid numbers on ${share(counts.unreliable, total)}`];
+      [level, tone, headline] = ["unreliable", "bad", `NaN/Inf logits on ${share(counts.unreliable, total)}`];
     } else if (broke.length) {
       [level, tone, headline] = ["regression", "bad", `${n.b} failed ${broke.length === passedA ? every(passedA) : `${broke.length} of the ${passedA} prompts`} that ${n.a} passed`];
     } else if (checked.length && counts.both_failed === checked.length) {
@@ -764,7 +763,7 @@ FL.explain = (() => {
     } else if (different.length) {
       [level, tone, headline] = ["minor_shift", "neutral", passed(`Most words match, on ${share(different.length, total)}`)];
     } else if (!quiet) {
-      [level, tone, headline] = ["minor_shift", "neutral", "Same answers, odds shifted"];
+      [level, tone, headline] = ["minor_shift", "neutral", "Same answers, probabilities shifted"];
     } else {
       [level, tone, headline] = ["identical", "neutral", `Same answers on ${every(total)}`];
     }
@@ -809,7 +808,7 @@ FL.explain = (() => {
       // From the stop reasons, so an answer that loops until the limit counts too.
       const cut = count(prompts, (p) => p.stop_reason_a === "max_tokens" && p.stop_reason_b === "max_tokens");
       if (cut) {
-        const limit = run.mode === "results_diff" || !run.sampling?.max_new_tokens ? "their token limit" : `the ${run.sampling.max_new_tokens}-token limit`;
+        const limit = run.mode === "results_diff" || !run.sampling?.max_new_tokens ? "max_tokens" : `max_tokens (${run.sampling.max_new_tokens})`;
         list.push(takeaway("cut", `${cut === total ? `On ${total === 1 ? "the only prompt" : "every prompt"}, both models hit` : `On ${cut} of ${total} prompts, both models hit`} ${limit}. Later differences are not shown.`));
       }
       // A small run always says so, so it never gets cut by the limit.
@@ -851,7 +850,7 @@ FL.explain = (() => {
     if (c.both_failed === total) return done("all_failing", "warn", `Both failed ${every(total)}`);
     if (c.fixed) return done("behavior_changed", "good", counts);
     if (c.same === total) {
-      return difference.step > 0 ? done("minor_shift", "neutral", "Same answers, odds shifted")
+      return difference.step > 0 ? done("minor_shift", "neutral", "Same answers, probabilities shifted")
         : done("identical", "neutral", `Same answers on ${every(total)}`);
     }
     const moved = c.changed || difference.step > 0;
@@ -862,15 +861,15 @@ FL.explain = (() => {
 
   /** Text of the "?" cards. `technical` is the name that experts and the CLI use. */
   const GLOSSARY = {
-    lockstep: { title: "Token agreement", text: "Both models read B's answer (A's when B wrote none), one token at a time. The count is how often they put the same token first. Where they did not, that is a disagreement, and the token has a line under it. Point at a token to see what each model expected, and click it for the X-ray. The color shows how far apart their odds are.", technical: "Teacher forcing, mean KL(A‖B)" },
-    answers: { title: "Answers", text: "What each model wrote on its own. One early difference can lead to a very different answer, so small changes can look large here.", technical: "Free-run generation" },
-    xray: { title: "X-ray", text: "What happens inside both models at one token. It shows where a difference is visible. It does not prove what caused it.", technical: "Internals, observational evidence" },
-    layers: { title: "Layer by layer", text: "What each model would choose between the two tokens if it stopped after each layer. Early layers are a rough guide, because the model is not finished there. The split is the first layer from which A favors its own token and B favors its own, up to the last layer. A combined gap of less than 0.25 logit between the models counts as a tie. One model can be close to a tie if the other is clear. There is no split when the models have different numbers of layers, agree at the last layer, or end close to a tie.", technical: "Logit lens, delta logit lens, split layer (inflection_layer)" },
-    blocks: { title: "Layer differences", text: "Each layer has a part that moves information between tokens (attention or a state-space block), and usually an MLP that works on one token. Each bar is how much more that part pushes B toward a token than the same part pushes A, in logits. It shows where the models differ, not what one model does.", technical: "Direct logit attribution (DLA), B minus A" },
-    keep: { title: "Must keep working", text: "Things that must still pass after your change. A regression here is the most serious result.", technical: "tag: guard" },
-    improve: { title: "Should improve", text: "Things that your change is meant to make better.", technical: "tag: target" },
-    setup: { title: "Setup", text: "DiffLens reads the model files before it loads them, to find problems that would make the comparison fail or mislead.", technical: "Preflight" },
-    adapter: { title: "Adapter", text: "A small set of changes on top of a base model.", technical: "LoRA" },
+    lockstep: { title: "Top-1 match", text: "Both models score B's answer (A's when B wrote none) by teacher forcing. The count is how often their most likely token is the same. Where it is not, that is a top-1 flip, and the token has a line under it. The color is KL(A‖B) at each token, in nats. Point at a token for the probabilities, and click it for its details." },
+    answers: { title: "Answers", text: "What each model wrote on its own. One early difference can lead to a very different answer, so small changes can look large here.", technical: "Free generation" },
+    xray: { title: "Token details", text: "The next-token probabilities of both models at one token. From here you can rebranch, which forces another token and lets both models go on from it, and open the internals." },
+    layers: { title: "Logit lens", text: "The final norm and the output layer, applied to the state after each layer, as a share between the two tokens. Early layers are a rough guide, because their states are not in the basis of the last one. The inflection layer is the first layer from which A favors its own token and B favors its own, up to the last layer. A combined gap of less than 0.25 logit between the models counts as a tie. One model can be close to a tie if the other is clear. There is none when the models have different numbers of layers, agree at the last layer, or end close to a tie.", technical: "inflection_layer" },
+    blocks: { title: "Block DLA", text: "Direct logit attribution: what attention (or a state-space block) and the MLP of each layer add to the logit of a token. Each bar is B minus A. A layer that did not change can have a large bar, because it reads what an earlier layer wrote.", technical: "block_dla" },
+    keep: { title: "guard", text: "Prompts that must still pass after your change. A regression here is the most serious result." },
+    improve: { title: "target", text: "Prompts that your change is meant to make better." },
+    setup: { title: "Preflight", text: "DiffLens reads the model files before it loads them, to find what would stop the comparison or confound it." },
+    adapter: { title: "Adapter", text: "LoRA weights on top of a base model." },
   };
 
 
