@@ -157,8 +157,8 @@ FL.explain = (() => {
   }
 
   /**
-   * The phrase that an answer repeats until its end, or null. The engine only reports a loop after about
-   * 100 characters, so short runs need this.
+   * The phrase that an answer repeats until its end, or null. It names the loop, and it finds a short one that the
+   * engine did not report. Only for an answer that did not stop on its own: a list or a table can repeat on purpose.
    */
   function repeatedPhrase(text) {
     const words = String(text ?? "").match(/\S+/g) || [];
@@ -177,7 +177,8 @@ FL.explain = (() => {
   function ending(p, side) {
     const reason = p[`stop_reason_${side}`];
     const tokens = p[`token_count_${side}`];
-    const phrase = memo(p, `loop_${side}`, [p[`text_${side}`]], () => repeatedPhrase(p[`text_${side}`]));
+    const isOpenEnded = reason === "loop" || reason === "max_tokens";
+    const phrase = isOpenEnded && memo(p, `loop_${side}`, [p[`text_${side}`]], () => repeatedPhrase(p[`text_${side}`]));
     if (phrase) return { kind: "loop", text: `got stuck repeating "${clip(phrase, 48)}"`, phrase };
     if (reason === "loop") return { kind: "loop", text: "got stuck in a loop" };
     const exact = p.lockstep_source !== "none" && tokens > 0; // results files only have estimated token counts

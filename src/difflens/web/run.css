@@ -247,8 +247,11 @@
 .saved-tokens { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
 .saved-tokens .hint { flex-basis: 100%; }
 .saved-tokens .btn { font-weight: 400; }
-.caveat { padding: var(--s3) var(--s4); font-size: var(--fs-small); line-height: 16px; color: var(--ink-3); border-bottom: 1px solid var(--line); }
 .fold-section { display: block; }
+/* The layers have sections of their own inside the closed part. The part has the padding. */
+.internals .xray-section { padding: 0; border: 0; }
+.internals .xray-state { padding: 0; border: 0; }
+.internals .xray-section + .xray-section { margin-top: var(--s5); }
 .fold-section > :not(summary) { margin-top: var(--s3); }
 .fold-section .facts { font-size: var(--fs-small); line-height: 18px; }
 .detail-charts { display: grid; gap: var(--s4); }

@@ -81,7 +81,7 @@ FL.measures = (() => {
 
   /**
    * A measure over the run, in a few words: `{ values, move, tone, toScore, title }`. "polite 4.2 → 3.1, worse on 9 of 15".
-   * `tone` is "bad" or "good" only when the measure says which side is better.
+   * `tone` is "bad" or "good" only when `direction` is sure.
    */
   function line(m) {
     const s = m.summary || {};
@@ -98,25 +98,37 @@ FL.measures = (() => {
     let tone = "";
     const changed = (s.worse || 0) + (s.improved || 0) + (s.changed || 0);
     if (!n) move = toScore ? `${toScore} not scored` : "no values";
-    else if (m.better !== null && m.better !== undefined && s.worse > s.improved) [move, tone] = [`worse on ${s.worse} of ${n}`, "bad"];
-    else if (m.better !== null && m.better !== undefined && s.improved > s.worse) [move, tone] = [`better on ${s.improved} of ${n}`, "good"];
-    else if (s.worse) move = `worse on ${s.worse}, better on ${s.improved}`;
+    else if (s.worse && s.improved) move = `worse on ${s.worse}, better on ${s.improved} of ${n}`;
+    else if (s.worse || s.improved) move = s.worse ? `worse on ${s.worse} of ${n}` : `better on ${s.improved} of ${n}`;
     else if (changed) move = `changed on ${changed} of ${n}`;
     else move = n === 1 ? "same" : `same on all ${n}`;
+    if (n) tone = { worse: "bad", better: "good" }[direction(m)] || "";
     const counts = [["worse", s.worse], ["better", s.improved], ["changed", s.changed], ["same", s.same]].filter(([, k]) => k > 0).map(([word, k]) => `${word} on ${k}`).join(", ");
     const what = m.kind === "number" ? "Mean" : m.kind === "yes_no" ? "Share of yes" : "Labels";
     const labels = m.kind === "choice" && n ? `\nA: ${(m.choices || []).map((c) => `${c} ${s.a?.[c] || 0}`).join(", ")}\nB: ${(m.choices || []).map((c) => `${c} ${s.b?.[c] || 0}`).join(", ")}` : "";
     const title = [`${m.name}: ${howText(m)}. ${betterText(m)}.`,
       n ? `${what} over ${plural(n, "prompt")} where both answers have a value${counts ? `: ${counts}` : ""}.${labels}` : "",
+      !tone && (s.worse || s.improved) ? "Too few prompts moved one way to call it worse or better (sign test, p ≥ 0.05)." : "",
       toScore ? `${plural(toScore, "answer")} without a score.` : ""].filter(Boolean).join("\n");
     return { values, move, tone, toScore, title };
   }
 
-  /** Whether a measure got worse or better over the run: more prompts moved that way than the other way. */
+  /** The two-sided p-value of a sign test: how likely a split of `n` moved prompts is at least as uneven as `k` to `n - k` by chance. */
+  function signTest(k, n) {
+    let term = -n * Math.LN2; // log of the chance of 0 of n
+    let tail = 0;
+    for (let i = 0; i <= Math.min(k, n - k); i++) {
+      tail += Math.exp(term);
+      term += Math.log((n - i) / (i + 1));
+    }
+    return Math.min(1, 2 * tail);
+  }
+
+  /** "worse" or "better" over the run, or null when the measure has no better side or the prompts moved both ways about as often. */
   function direction(m) {
-    const s = m.summary || {};
-    if (m.better === null || m.better === undefined || !s.compared) return null;
-    return s.worse > s.improved ? "worse" : s.improved > s.worse ? "better" : null;
+    const { worse = 0, improved = 0 } = m.summary || {};
+    if (m.better === null || m.better === undefined || worse === improved || signTest(worse, worse + improved) >= 0.05) return null;
+    return worse > improved ? "worse" : "better";
   }
 
   /** "worse on polite in 9 of 15 prompts", "worse on polite and tone", "worse on 3 measures". */
@@ -219,6 +231,11 @@ FL.measures = (() => {
       spec.rule = fields.way;
     }
     if (better) spec.better = better;
+    if (way.kind === "number" && String(fields.margin ?? "").trim() !== "") {
+      const margin = Number(fields.margin);
+      if (!isNum(margin) || margin < 0) return { error: "The margin is 0 or more.", field: "margin" };
+      if (margin > 0) spec.margin = margin;
+    }
     return { spec };
   }
 
@@ -487,7 +504,7 @@ FL.measures = (() => {
   /** The form to add a measure. It keeps what was typed while the page draws again. */
   function form(view) {
     const { controls } = FL;
-    const draft = view.measureDraft ||= { name: "", way: "ask_scale", text: "", ask: "", low: "1", high: "5", labels: "", better: "higher", remember: true };
+    const draft = view.measureDraft ||= { name: "", way: "ask_scale", text: "", ask: "", low: "1", high: "5", labels: "", better: "higher", margin: "", remember: true };
     const way = WAYS[draft.way];
     const field = (label, control, cls = "") => h("label", { class: `field ${cls}` }, h("span", { class: "field-label" }, label), control);
     const input = (key, props = {}) => h("input", { class: "input", name: key, value: draft[key], autocomplete: "off", spellcheck: "false", oninput: (ev) => { draft[key] = ev.target.value; ev.target.form.querySelector(".form-error").textContent = ""; }, ...props });
@@ -537,6 +554,7 @@ FL.measures = (() => {
       ["text", "after"].includes(way.value) && field(way.value === "after" ? "After this text" : "Text", input("text", { placeholder: way.placeholder }), "is-wide"),
       h("div", { class: "field", "data-field": "better" }, h("span", { class: "field-label" }, "Better is"),
         controls.select({ label: "Better is", value: draft.better, options: better, onChange: (next) => { draft.better = next; } })),
+      way.kind === "number" && field("Margin", input("margin", { type: "number", min: 0, step: "any", placeholder: "0", title: "A change up to this much counts as the same" })),
       h("label", { class: "switch measure-remember" }, h("input", { type: "checkbox", role: "switch", checked: draft.remember, onchange: (ev) => { draft.remember = ev.target.checked; } }), "Use in new comparisons too"),
       h("p", { class: "form-error is-bad", role: "alert" }),
       h("div", { class: "form-actions" },
@@ -545,7 +563,7 @@ FL.measures = (() => {
   }
 
   return {
-    NUMBER, WAYS, escapeText, plainOf, isJudged, list, valueText, howText, betterText, line, direction, phrase, verdict,
+    NUMBER, WAYS, escapeText, plainOf, isJudged, list, valueText, howText, betterText, line, signTest, direction, phrase, verdict,
     cellOf, hasMoved, moveOrder, specOf, sameName, buildSpec, betterOptions, labelsOf, agentText, waitingText,
     loadDefaults, saveDefaults, remember, refresh, editScore, leaveEditor, section, rows, rowMark,
   };

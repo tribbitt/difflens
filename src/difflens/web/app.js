@@ -641,6 +641,18 @@
     refreshTimer ??= setTimeout(() => { refreshTimer = null; refreshRun(); }, delay);
   }
 
+  /** Add a prompt that is done to the live run. The whole run can be large, so it loads again only at the end. */
+  async function addPrompt(source, promptId) {
+    const isKnown = () => (current.prompts || []).some((p) => p.prompt_id === promptId);
+    if (isKnown()) return;
+    try {
+      const prompt = await api(`/api/runs/${encodeURIComponent(current.run_id)}/prompts/${encodeURIComponent(promptId)}`);
+      if (stream === source && !isKnown()) setRun({ ...current, prompts: [...(current.prompts || []), prompt] });
+    } catch {
+      if (stream === source) refreshSoon(); // it is not saved yet
+    }
+  }
+
   function subscribe(runId) {
     const source = stream = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events${token ? `?token=${encodeURIComponent(token)}` : ""}`);
     source.addEventListener("progress", (ev) => {
@@ -653,7 +665,7 @@
     source.addEventListener("prompt", (ev) => {
       const { prompt_id: id } = JSON.parse(ev.data);
       if (document.hidden) isBehind = true;
-      else if (stream === source && !(current.prompts || []).some((p) => p.prompt_id === id)) refreshSoon();
+      else if (stream === source) addPrompt(source, id);
     });
     source.addEventListener("done", () => { if (stream === source) { stopStream(); refreshRun(); } });
     source.addEventListener("error", () => {

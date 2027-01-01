@@ -21,7 +21,7 @@ FL.insights = (() => {
   const SAME_LEAN = 0.05;
   /** Hidden states closer than this (L2 distance / size of A) count as matching. */
   const STATE_MATCH = 0.005;
-  const CAVEAT = "Shows where the models differ, not why.";
+  const CAVEAT = "Observational: a layer where the difference can be seen. What caused it can be in an earlier layer.";
 
   // ---------------------------------------------------------------- difference
 
@@ -309,47 +309,10 @@ FL.insights = (() => {
     return view("apart", [`${apart(first.distance)} apart at layer ${first.layer}${ends}.`], null, peak);
   }
 
-  /**
-   * The short summary of one token's internals, made from the same views as the charts.
-   *
-   * `kind` is "located", "unclear", "no_change", "not_aligned", "not_available" or "unreliable". `text` is `where`
-   * and `how` as one string, and `parts` is the same text with token chips. Always show `caveat` with it.
-   * If `sameChoice`, never draw an arrow from token A to token B: `token_b` is only B's second choice.
-   */
-  function summarizeInternals(internals, run) {
-    const { token, sameChoice } = context(internals, run);
-    const [A, B] = [{ token: internals.token_a_text }, { token: internals.token_b_text }];
-    const seen = leans(internals, run);
-    const result = (kind, where, how) => {
-      const parts = how.length ? [...where, " ", ...how] : where;
-      return { kind, where: plainText(where), how: plainText(how), text: plainText(parts), parts, caveat: CAVEAT, sameChoice, splitLayer: seen.splitLayer, mover: seen.mover };
-    };
-    if (seen.kind === "unreliable") return result("unreliable", UNRELIABLE, []);
-
-    const saved = (internals.top_k_delta || []).find((r) => r.token_id === internals.token_a_id);
-    const [pa, pb] = [token?.top1_prob_a ?? saved?.prob_a, token?.top1_prob_b ?? saved?.prob_b];
-    const odds = isNum(pa) && isNum(pb) ? ` (${percent(pa)} and ${percent(pb)})` : "";
-    const outcome = sameChoice ? ["Both chose ", A, `${odds}.`] : ["A favored ", A, " and B favored ", B, "."];
-    if (seen.kind === "not_aligned") return result("not_aligned", outcome, seen.headline);
-    if (!seen.comparable) return result("not_available", outcome, seen.headline);
-
-    const states = drift(internals, run);
-    if (sameChoice) {
-      const how = states.kind === "matched" ? states.headline
-        : states.kind === "late" ? [`Internal state: ${lateDrift(states.matchedThrough, states.peak).toLowerCase()}.`]
-          : states.kind === "apart" ? ["Their internal states differ, but the choice does not."] : [];
-      return result("no_change", outcome, how);
-    }
-    const lead = states.matchedThrough === null ? [] : [`Internal state is within ${STATE_MATCH * 100}% through layer ${states.matchedThrough}. `];
-    const push = pushes(internals, run);
-    const how = push.kind === "unavailable" ? [] : push.comparable ? push.headline : [];
-    return result(seen.kind === "unclear" ? "unclear" : "located", [...lead, ...seen.headline], how);
-  }
-
   return {
     level, klFraction,
     firstDisagreement, segments, reasoningHeadline, tokenLine, choices,
-    leans, pushes, drift, summarizeInternals,
+    leans, pushes, drift, CAVEAT,
     // The same functions as in explainer.js, so chart code needs only this namespace.
     change, plainText, promptKl, tokenKl,
   };

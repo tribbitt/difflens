@@ -238,8 +238,96 @@ const FL = (() => {
 
   const DIFF_WORD = /<\|[^|>\n]*\|>|<\/?[\w]+>|\n|[^\S\n]+|[\p{L}\p{N}_]+|[^\p{L}\p{N}_\s]/gu;
   const MAX_DIFF_CELLS = 2_000_000;
+  const MAX_DIFF_EDITS = 1500;
   const diffCache = new Map();
   const MAX_DIFF_CACHE = 40;
+
+  /** The longest common words of two short parts, by table. */
+  function diffWords(left, right, a0, a1, b0, b1, push) {
+    const [n, m] = [a1 - a0, b1 - b0];
+    const width = m + 1;
+    const lcs = new Uint32Array((n + 1) * width);
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        lcs[i * width + j] = left[a0 + i] === right[b0 + j] ? lcs[(i + 1) * width + j + 1] + 1 : Math.max(lcs[(i + 1) * width + j], lcs[i * width + j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && left[a0 + i] === right[b0 + j]) { push("=", left, a0 + i, a0 + i + 1); i++; j++; }
+      else if (j >= m || (i < n && lcs[(i + 1) * width + j] >= lcs[i * width + j + 1])) { push("-", left, a0 + i, a0 + i + 1); i++; }
+      else { push("+", right, b0 + j, b0 + j + 1); j++; }
+    }
+  }
+
+  /**
+   * The matching words of two long parts that differ in few words, in order, as `[index in left, index in right]`, or null
+   * when there are more than `MAX_DIFF_EDITS` edits. The greedy diff of Myers: its time grows with the edits and not with
+   * the square of the length.
+   */
+  function commonByEdits(left, right, a0, a1, b0, b1) {
+    const [n, m] = [a1 - a0, b1 - b0];
+    const middle = MAX_DIFF_EDITS + 1;
+    const far = new Int32Array(2 * middle + 1); // how far each diagonal reaches in `left`
+    const steps = []; // `far` before each round, only the part that the round reads
+    for (let edits = 0; edits <= MAX_DIFF_EDITS; edits++) {
+      steps.push(far.slice(middle - edits - 1, middle + edits + 2));
+      for (let k = -edits; k <= edits; k += 2) {
+        let x = k === -edits || (k !== edits && far[middle + k - 1] < far[middle + k + 1]) ? far[middle + k + 1] : far[middle + k - 1] + 1;
+        while (x < n && x - k < m && left[a0 + x] === right[b0 + x - k]) x++;
+        far[middle + k] = x;
+        if (x < n || x - k < m) continue;
+        // Back from the end, one edit at a time.
+        const pairs = [];
+        let y = x - k;
+        for (let round = edits; round >= 0; round--) {
+          const before = steps[round];
+          const at = (diagonal) => before[diagonal + round + 1];
+          const diagonal = x - y;
+          const from = diagonal === -round || (diagonal !== round && at(diagonal - 1) < at(diagonal + 1)) ? diagonal + 1 : diagonal - 1;
+          const [px, py] = round ? [at(from), at(from) - from] : [0, 0];
+          while (x > px && y > py) { x--; y--; pairs.push([a0 + x, b0 + y]); }
+          [x, y] = [px, py];
+        }
+        return pairs.reverse();
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Places where two long parts surely match, in order, as `[index in left, index in right]`: words, or else groups of
+   * words, that each part has once (patience diff). The parts between them are then short enough for a table.
+   */
+  function commonAnchors(left, right, a0, a1, b0, b1) {
+    for (const size of [1, 5, 15]) {
+      /** Each group that is there once, with its place. */
+      const once = (words, from, to) => {
+        const places = new Map();
+        for (let i = from; i + size <= to; i++) {
+          const group = size === 1 ? words[i] : words.slice(i, i + size).join("\0");
+          places.set(group, places.has(group) ? -1 : i);
+        }
+        return places;
+      };
+      const inRight = once(right, b0, b1);
+      const pairs = [...once(left, a0, a1)].filter(([group, i]) => i >= 0 && inRight.get(group) >= 0).map(([group, i]) => [i, inRight.get(group)]);
+      if (!pairs.length) continue;
+      // The longest run of pairs that go up on both sides.
+      const tails = [];
+      const before = pairs.map((pair, at) => {
+        let [low, high] = [0, tails.length];
+        while (low < high) { const mid = (low + high) >> 1; if (pairs[tails[mid]][1] < pair[1]) low = mid + 1; else high = mid; }
+        tails[low] = at;
+        return low ? tails[low - 1] : -1;
+      });
+      const run = [];
+      for (let at = tails[tails.length - 1]; at >= 0; at = before[at]) run.push(pairs[at]);
+      return run.reverse();
+    }
+    return [];
+  }
 
   /** Word diff. Returns `[op, text]` runs where op is "=", "-" (A only) or "+" (B only). */
   function diffText(a, b) {
@@ -255,44 +343,33 @@ const FL = (() => {
     }
     const left = sa.match(DIFF_WORD) || [];
     const right = sb.match(DIFF_WORD) || [];
-    let start = 0;
-    while (start < left.length && start < right.length && left[start] === right[start]) start++;
-    let endL = left.length;
-    let endR = right.length;
-    while (endL > start && endR > start && left[endL - 1] === right[endR - 1]) { endL--; endR--; }
-
     const runs = [];
-    const push = (op, text) => {
-      if (!text) return;
+    const push = (op, words, from, to) => {
+      if (from >= to) return;
+      const text = words.slice(from, to).join("");
       if (runs.length && runs[runs.length - 1][0] === op) runs[runs.length - 1][1] += text;
       else runs.push([op, text]);
     };
-    push("=", left.slice(0, start).join(""));
-
-    const n = endL - start;
-    const m = endR - start;
-    if (n * m > MAX_DIFF_CELLS) {
-      push("-", left.slice(start, endL).join(""));
-      push("+", right.slice(start, endR).join(""));
-    } else {
-      const width = m + 1;
-      const lcs = new Uint32Array((n + 1) * width);
-      for (let i = n - 1; i >= 0; i--) {
-        for (let j = m - 1; j >= 0; j--) {
-          lcs[i * width + j] = left[start + i] === right[start + j]
-            ? lcs[(i + 1) * width + j + 1] + 1
-            : Math.max(lcs[(i + 1) * width + j], lcs[i * width + j + 1]);
-        }
-      }
-      let i = 0;
-      let j = 0;
-      while (i < n || j < m) {
-        if (i < n && j < m && left[start + i] === right[start + j]) { push("=", left[start + i]); i++; j++; }
-        else if (j >= m || (i < n && lcs[(i + 1) * width + j] >= lcs[i * width + j + 1])) push("-", left[start + i++]);
-        else push("+", right[start + j++]);
-      }
+    // Parts that are left to compare, the first one on top. A list and not a recursion, so a long text cannot fill the stack.
+    const todo = [[0, left.length, 0, right.length]];
+    while (todo.length) {
+      const part = todo.pop();
+      if (part.length === 2) { push("=", left, ...part); continue; } // a word that both have
+      let [a0, a1, b0, b1] = part;
+      const start = a0;
+      while (a0 < a1 && b0 < b1 && left[a0] === right[b0]) { a0++; b0++; }
+      push("=", left, start, a0);
+      const end = a1;
+      while (a1 > a0 && b1 > b0 && left[a1 - 1] === right[b1 - 1]) { a1--; b1--; }
+      if (a1 < end) todo.push([a1, end]);
+      if ((a1 - a0) * (b1 - b0) <= MAX_DIFF_CELLS) { diffWords(left, right, a0, a1, b0, b1, push); continue; }
+      const anchors = commonByEdits(left, right, a0, a1, b0, b1) ?? commonAnchors(left, right, a0, a1, b0, b1);
+      if (!anchors.length) { push("-", left, a0, a1); push("+", right, b0, b1); continue; }
+      const parts = [];
+      for (const [i, j] of anchors) { parts.push([a0, i, b0, j], [i, i + 1]); a0 = i + 1; b0 = j + 1; }
+      parts.push([a0, a1, b0, b1]);
+      todo.push(...parts.reverse());
     }
-    push("=", left.slice(endL).join(""));
     if (key !== null) {
       diffCache.set(key, runs);
       if (diffCache.size > MAX_DIFF_CACHE) diffCache.delete(diffCache.keys().next().value);

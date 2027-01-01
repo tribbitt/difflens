@@ -85,7 +85,7 @@ FL.XrayPanel = class XrayPanel {
         h("div", { class: "spacer" }),
         h("button", { type: "button", class: "btn btn-icon xray-close", "aria-label": "Close X-ray", title: "Close (Esc)", onclick: () => view.closeXray() }, icon("close"))),
       h("div", { class: "xray-body" }, this.snippetBlock(ref), this.oddsSection(odds), this.rebranchSection(ref, odds),
-        data ? this.layerSections(data) : this.missingLayers(ref), this.technicalDetail(t, ref, data)),
+        this.tokenFacts(t, ref, data), this.internalsSection(ref, data)),
       view.isLiveHost && h("div", { class: "xray-foot" },
         h("div", { class: "spacer" }),
         h("button", { type: "button", class: "btn btn-quiet", title: "Copy Python code that repeats this measurement", onclick: () => this.copySnippet(ref) }, icon("copy"), "Copy Python")));
@@ -101,11 +101,43 @@ FL.XrayPanel = class XrayPanel {
       h("div", { class: "section-head" }, h("h3", { title: technical }, title), help && FL.helpButton(help), h("div", { class: "spacer" }), control), body);
   }
 
-  /** A closed part of the panel. It stays open for the next token once the user opens it. */
-  fold(key, cls, summary, ...body) {
+  /** A closed part of the panel. It stays open for the next token once the user opens it. `build` makes its content when it opens. */
+  fold(key, cls, summary, build) {
     const { h, icon } = FL;
-    return h("details", { class: cls, open: this.openParts.has(key), ontoggle: (ev) => { if (ev.target.open) this.openParts.add(key); else this.openParts.delete(key); } },
-      h("summary", null, icon("chevron", "twist"), summary), body);
+    const isOpen = this.openParts.has(key);
+    const part = h("details", { class: cls, open: isOpen }, h("summary", null, icon("chevron", "twist"), summary), isOpen && build());
+    part.addEventListener("toggle", () => {
+      if (part.open === this.openParts.has(key)) return;
+      if (!part.open) { this.openParts.delete(key); return; }
+      this.openParts.add(key);
+      if (part.childElementCount === 1) part.append(...[build()].flat(Infinity).filter(Boolean));
+    });
+    return part;
+  }
+
+  /**
+   * The layers of both models at this token, closed at first. Opening it loads them, because that can take a minute and
+   * needs both models in memory. What it shows is where a difference can be seen, which is often later than its cause.
+   */
+  internalsSection(ref, data) {
+    const { h } = FL;
+    const part = this.fold("internals", "xray-section fold-section", h("h3", null, "Internals"), () => [
+      h("p", { class: "hint" }, FL.insights.CAVEAT), data ? this.layerSections(data) : this.missingLayers(ref)]);
+    part.querySelector("summary").addEventListener("click", (ev) => {
+      if (part.open || data || this.request || !this.view.canCompute) return;
+      ev.preventDefault(); // `load` draws the panel again, with this part open
+      this.openParts.add("internals");
+      this.load();
+      this.el.querySelector(".internals > summary")?.focus({ preventScroll: true });
+    });
+    part.classList.add("internals");
+    return part;
+  }
+
+  /** Load the layers of the selected token if the user has that part open and they are not there yet. */
+  loadIfOpen() {
+    const { view } = this;
+    if (this.openParts.has("internals") && !this.request && view.token && !view.internalsOf(view.refOf(view.token))) this.load();
   }
 
   oddsSection(odds) {
@@ -169,7 +201,7 @@ FL.XrayPanel = class XrayPanel {
     return [
       this.lensSection(lens, scope),
       this.pushSection(d, push, scope),
-      FL.h("p", { class: "caveat" }, insights.summarizeInternals(d, run).caveat),
+      this.fold("numbers", "fold", "More charts and the table", () => this.layerDetail(d, scope)),
     ];
   }
 
@@ -178,9 +210,9 @@ FL.XrayPanel = class XrayPanel {
     const { h, icon, charts } = FL;
     return this.section("Layer by layer", { help: "layers" },
       h("p", { class: "notice is-info" }, icon("info"), h("span", null, charts.parts(lens.headline))),
-      this.fold("unaligned", "fold", "Show anyway",
+      this.fold("unaligned", "fold", "Show anyway", () => [
         h("p", { class: "hint" }, `Shows layers 0 to ${lens.points[lens.points.length - 1].layer} of both models.`),
-        this.lensChart(lens, scope), push.layers.length > 0 && this.pushChart(d, push, scope)));
+        this.lensChart(lens, scope), push.layers.length > 0 && this.pushChart(d, push, scope), this.layerDetail(d, scope)]));
   }
 
   readout(scope, points, cells) {
@@ -200,8 +232,8 @@ FL.XrayPanel = class XrayPanel {
   chartOrReason(key, view, count, draw) {
     const { h, icon } = FL;
     if (view.comparable) return draw();
-    const reason = view.reason && this.fold(`${key}-reason`, "fold", "Why", h("p", { class: "hint mono" }, view.reason));
-    const anyway = !view.reason && count > 0 && this.fold(`${key}-chart`, "fold", "Show anyway", draw());
+    const reason = view.reason && this.fold(`${key}-reason`, "fold", "Why", () => h("p", { class: "hint mono" }, view.reason));
+    const anyway = !view.reason && count > 0 && this.fold(`${key}-chart`, "fold", "Show anyway", draw);
     return [h("p", { class: "notice is-info" }, icon("info"), h("span", null, FL.charts.parts(view.headline))), reason, anyway];
   }
 
@@ -223,7 +255,7 @@ FL.XrayPanel = class XrayPanel {
     const chart = () => this.lensChart(view, scope);
     return this.section("Layer by layer", { technical: "Logit lens", help: "layers" },
       view.comparable && charts.headline(view.headline),
-      view.comparable && view.kind !== "split" ? this.fold("lens-chart", "fold", "Show by layer", chart()) : this.chartOrReason("lens", view, view.points.length, chart));
+      view.comparable && view.kind !== "split" ? this.fold("lens-chart", "fold", "Show by layer", chart) : this.chartOrReason("lens", view, view.points.length, chart));
   }
 
   /** Delta logit lens: the gap between the two lines of the layer chart, in logits. In Details. */
@@ -272,38 +304,36 @@ FL.XrayPanel = class XrayPanel {
     ];
   }
 
-  // ---------------------------------------------------------------- technical detail
+  // ---------------------------------------------------------------- numbers
 
-  /** Closed at first. Its charts and its table are built when it opens, so a token change stays fast. */
-  technicalDetail(t, ref, d) {
+  /** What is known about the token itself. */
+  tokenFacts(t, ref, d) {
     const { h, kl, pct, insights } = FL;
     const { run } = this.view;
     const shape = d && insights.leans(d, run).shape;
     const pair = (a, b) => `A ${a ?? "unknown"}, B ${b ?? "unknown"}`;
     const rows = [
       ["Token", `${ref}, ID ${t.token_id}`],
-      ["KL(A‖B)", `${kl(insights.tokenKl(t))} (${this.view.levelOf(t).label.toLowerCase()}). Noise floor ${kl(run.noise_floor_kl)}.`],
+      ["KL(A‖B)", `${kl(insights.tokenKl(t))}. Noise floor ${kl(run.noise_floor_kl)}.`],
       ["A's lead", `${pct(t.margin_a)} between its first and second choice`],
       t.is_rank1_flip && ["Rank", `A's first choice is number ${t.rank_of_a_top1_in_b ?? "–"} for B. B's first choice is number ${t.rank_of_b_top1_in_a ?? "–"} for A.`],
       shape && ["Layers", pair(shape.layersA, shape.layersB)],
       shape && ["Hidden size", pair(shape.hiddenA, shape.hiddenB)],
-      // Only when it matters: the parts of the layers then do not add up to the whole push.
-      d?.dla_available !== false && d?.dla_residual_rel_error >= 0.05 && ["Layer parts", `Their sum is off by ${pct(d.dla_residual_rel_error)} from the whole, so read that chart as rough.`],
     ].filter(Boolean);
-    const slot = d && h("div", { class: "detail-charts" });
-    const { scope } = this;
-    const build = () => {
-      if (!slot || slot.childElementCount) return;
-      const lens = insights.leans(d, run);
-      const table = this.rawTable(d);
-      slot.append(...[lens.comparable && h("div", { class: "detail-chart" }, this.gapChart(lens, scope)),
-        h("div", { class: "detail-chart" }, this.driftChart(insights.drift(d, run), scope)), table].filter(Boolean).flat());
-    };
-    if (this.openParts.has("technical")) build();
-    const details = this.fold("technical", "xray-section fold-section", h("h3", null, "Details"),
-      h("dl", { class: "facts" }, rows.map(([name, value]) => [h("dt", null, name), h("dd", null, value)])), slot);
-    details.addEventListener("toggle", () => { if (details.open) build(); });
-    return details;
+    return this.fold("facts", "xray-section fold-section", h("h3", null, "Details"), () => h("dl", { class: "facts" }, rows.map(([name, value]) => [h("dt", null, name), h("dd", null, value)])));
+  }
+
+  /** The gap and the drift by layer, and the numbers of all charts. */
+  layerDetail(d, scope) {
+    const { h, pct, insights } = FL;
+    const { run } = this.view;
+    const lens = insights.leans(d, run);
+    return h("div", { class: "detail-charts" },
+      lens.comparable && h("div", { class: "detail-chart" }, this.gapChart(lens, scope)),
+      h("div", { class: "detail-chart" }, this.driftChart(insights.drift(d, run), scope)),
+      // Only when it matters. The engine compares the two parts of each layer with what that layer adds.
+      d.dla_available !== false && d.dla_residual_rel_error >= 0.05 && h("p", { class: "hint" }, `In the worst layer, attention and MLP miss ${pct(d.dla_residual_rel_error)} of what the layer adds, so read its bars as rough.`),
+      this.rawTable(d));
   }
 
   /** The numbers behind the three charts, one row per layer. */

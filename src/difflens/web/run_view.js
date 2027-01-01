@@ -1221,8 +1221,9 @@ FL.RunView = class RunView {
   }
 
   /**
-   * Open the X-ray for a token, such as "g2.b.t0". Its odds show at once. Its layers load if they are not saved. The
-   * token stays where it is while the panel opens. Closing the panel puts it back, unless the user scrolled in between.
+   * Open the X-ray for a token, such as "g2.b.t0". Its odds show at once. Its layers load only when the user has that part
+   * open. The token stays where it is while the panel opens. Closing the panel puts it back, unless the user scrolled in
+   * between.
    */
   openToken(ref) {
     const [, promptId, side, pos] = String(ref).match(/^(.+)\.([ab])\.t(\d+)$/) || [];
@@ -1240,7 +1241,7 @@ FL.RunView = class RunView {
     this.setToken(Number(pos), { reveal: true });
     if (this.xrayPlace && !wasOpen) this.xrayPlace.scrollTop = this.els.detail.scrollTop;
     this.host.onSelect?.(promptId, ref);
-    if (!this.internalsOf(ref)) this.xray.load();
+    this.xray.loadIfOpen();
   }
 
   /** While the X-ray is open, it follows to the first token of the next prompt. It never opens by itself. */
